@@ -283,6 +283,60 @@ impl Database {
         Ok(count.max(0) as usize)
     }
 
+    pub fn recent_sessions_for_template(
+        &self,
+        template_id: &str,
+        limit: usize,
+    ) -> Result<Vec<SessionRecord>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, template_id, colab_session_name, endpoint, gpu, state,
+                    current_phase, phase_started_at, started_at, ready_at, stopped_at,
+                    last_use_at, extended_until, spent_cu, stop_reason, error_message, initiator
+             FROM sessions
+             WHERE template_id = ?1 AND state IN ('stopped','failed','lost')
+             ORDER BY started_at DESC
+             LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![template_id, limit as i64], map_session_row)?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn average_startup_secs(&self) -> Result<Option<u64>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT started_at, ready_at
+             FROM sessions
+             WHERE ready_at IS NOT NULL
+             ORDER BY started_at DESC
+             LIMIT 40",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            let s: String = row.get(0)?;
+            let r: String = row.get(1)?;
+            Ok((s, r))
+        })?;
+        let mut sum: i64 = 0;
+        let mut count: i64 = 0;
+        for row in rows {
+            let (s, r) = row?;
+            let dur = (parse_dt(&r) - parse_dt(&s)).num_seconds();
+            if dur >= 0 {
+                sum += dur;
+                count += 1;
+            }
+        }
+        if count == 0 {
+            Ok(None)
+        } else {
+            Ok(Some((sum / count) as u64))
+        }
+    }
+
     pub fn record_setup_phase(
         &self,
         session_id: &str,

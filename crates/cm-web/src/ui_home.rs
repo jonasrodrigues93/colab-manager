@@ -1,15 +1,18 @@
 use std::sync::Arc;
 
-use chrono::{Local, Timelike, Utc};
+use chrono::Utc;
 use cm_core::budget::{check_start_allowed, format_duration_secs, format_rate};
 use cm_core::{EventKind, SessionState, SetupPhase, TemplateView};
 use topcoat::Result;
 use topcoat::context::{Cx, context};
+use topcoat::router::href;
 use topcoat::runtime::{Event, Signal, connected, procedure, record, shard, signal};
 use topcoat::view::{View, component, emit, live, view};
 
+use crate::history::{event_badge, spend_chart, tint_css_var};
 use crate::manager::ManagerState;
-use crate::ui_icons::{chevron, template_icon};
+use crate::templates::backup_now_proc;
+use crate::ui_icons::{chevron, template_icon, template_icon_sm};
 
 #[record]
 #[derive(Clone)]
@@ -21,10 +24,10 @@ struct HomeViewArgs {
 }
 
 #[component]
-pub async fn home_page(cx: &Cx) -> Result<impl View> {
+pub async fn home_page(cx: &Cx, initial_start_open: bool) -> Result<impl View> {
     let open_card = signal(cx, String::new);
     let tech_card = signal(cx, String::new);
-    let dialog_open = signal(cx, || false);
+    let dialog_open = signal(cx, || initial_start_open);
     let picked = signal(cx, String::new);
     let toast = signal(cx, || None::<String>);
 
@@ -88,15 +91,15 @@ async fn home_live(
             let picked = picked.clone();
             let toast = toast.clone();
             let snap = mgr.snapshot()?;
-            let local_now = Local::now();
-            let part_of_day = match local_now.hour() {
-                5..=11 => "morning",
-                12..=17 => "afternoon",
-                _ => "evening",
-            };
-            let greeting = format!("{} {}", local_now.format("%A"), part_of_day);
-            let gauge_pct = ((snap.today_spent_cu / snap.limits.daily_limit_cu) * 100.0)
+            let hist = mgr.history_snapshot()?;
+
+            let month_name = Utc::now().format("%B").to_string();
+            let day_pct = ((snap.today_spent_cu / snap.limits.daily_limit_cu.max(1.0)) * 100.0)
                 .clamp(0.0, 100.0);
+            let month_pct = snap
+                .monthly_limit_cu
+                .map(|m| ((snap.month_spent_cu / m.max(1.0)) * 100.0).clamp(0.0, 100.0))
+                .unwrap_or(0.0);
             let has_templates = !snap.templates.is_empty();
 
             let active_views: Vec<TemplateView> = snap
@@ -111,6 +114,15 @@ async fn home_live(
                 .filter(|tv| tv.active_session.is_none())
                 .cloned()
                 .collect();
+
+            let running_count = active_views
+                .iter()
+                .filter(|tv| {
+                    tv.active_session
+                        .as_ref()
+                        .is_some_and(|s| s.state != SessionState::Stopping)
+                })
+                .count();
 
             let default_pick = if !cur_picked.is_empty()
                 && off_views.iter().any(|tv| tv.template.id == cur_picked)
@@ -135,35 +147,21 @@ async fn home_live(
                 snap.limits,
             );
 
+            let max_share_spend = hist
+                .template_summaries
+                .iter()
+                .map(|s| s.spent_cu)
+                .fold(0.0_f64, f64::max)
+                .max(1.0);
+
             let token = emit! {
-                <section aria-labelledby="headline">
-                    <p class="hello">(greeting)</p>
-                    <h1 class="headline" id="headline">
-                        if let Some(bal) = snap.balance_cu {
-                            "You have "
-                            <em>(bal.floor() as i64) " credits"</em>
-                            ". "
-                            if let Some(hours) = snap.forecast_hours {
-                                if hours >= 48.0 {
-                                    "That's about " ((hours / 24.0).round() as i64) " days at the current pace."
-                                } else {
-                                    "That's about " (hours.round().max(1.0) as i64) " hours at the current pace."
-                                }
-                            } else {
-                                "Nothing is on, so nothing is being spent."
-                            }
-                        } else {
-                            "Colab credits "
-                            <em>"unavailable"</em>
-                            "."
-                        }
-                    </h1>
+                <section aria-label="Dashboard">
                     if !snap.auth_authenticated {
                         auth_card(toast: toast.clone())
                     } else if snap.balance_cu.is_none() {
-                        <div class="tipbox" style="margin-top:16px">
+                        <div class="tipbox" style="margin-bottom:18px;margin-top:0">
                             <div>
-                                <b>"Could not read credits from `colab usage`. "</b>
+                                <b>"Could not read credits from Colab. "</b>
                                 if let Some(ref err) = snap.usage_error {
                                     (err.clone())
                                 }
@@ -181,145 +179,345 @@ async fn home_live(
                         </div>
                     }
 
-                    <div class="gauge" aria-hidden="true">
-                        <span style=(format!("width:{gauge_pct:.1}%"))></span>
-                    </div>
-                    <div class="gauge-cap">
-                        <span>
-                            if snap.live_rate_cu_h > 0.0 {
-                                "Spending "
-                                <b>(format_rate(snap.live_rate_cu_h))</b>
-                                " credits an hour right now"
-                            } else {
-                                "Nothing is spending credits"
-                            }
-                        </span>
-                        <span>
-                            "Today "
-                            <b>(format!("{:.1}", snap.today_spent_cu))</b>
-                            " of your "
-                            (format!("{:.0}", snap.limits.daily_limit_cu))
-                            "-credit daily limit"
-                            " · "
-                            if let Some(m_lim) = snap.monthly_limit_cu {
-                                "This month: " (format!("{:.1}", snap.month_spent_cu)) " / " (format!("{m_lim:.0}")) " credits"
-                            } else {
-                                "This month: " (format!("{:.1}", snap.month_spent_cu)) " credits"
-                            }
-                        </span>
-                    </div>
-
-                    <div class="sec">
-                        <h2>"Running now"</h2>
-                        if has_templates {
-                            <button
-                                type="button"
-                                class="btn"
-                                @click=$(|_e| {
-                                    picked.set("".to_owned());
-                                    dialog_open.set(true);
-                                })
-                            >
-                                "Start a machine"
-                            </button>
-                        }
-                    </div>
-
-                    <div class="list">
-                        if !has_templates {
-                            <div class="card empty">
-                                "No templates registered yet. Agents create templates via "
-                                <code>"cm template create"</code>
-                                " or YAML files in "
-                                <code>"~/.config/colab-manager/templates/"</code>
-                                "."
-                            </div>
-                        } else if active_views.is_empty() {
-                            <div class="card empty">
-                                "Nothing is on right now. Machines only cost credits while they are on."
-                            </div>
-                        } else {
-                            #[key(tv.template.id)]
-                            for tv in &active_views {
-                                active_machine_card(
-                                    tv: tv.clone(),
-                                    is_open: cur_open == tv.template.id,
-                                    is_tech_open: cur_tech == tv.template.id,
-                                    open_card: open_card.clone(),
-                                    tech_card: tech_card.clone(),
-                                    toast: toast.clone(),
-                                )
-                            }
-                        }
-                    </div>
-
-                    <div class="off-list">
-                        #[key(tv.template.id)]
-                        for tv in &off_views {
-                            let tid = tv.template.id.clone();
-                            <div class="off">
-                                template_icon(icon: tv.template.icon.clone(), tint: tv.template.tint.clone())
-                                <span class="txt">
-                                    <b>(tv.template.name.clone())</b>
-                                    " is off. "
-                                    if tv.last_outcome == Some(SessionState::Lost) {
-                                        "Ended by Colab. "
+                    <div class="kpi-grid">
+                        <div class="card kpi">
+                            <div>
+                                <div class="kpi-top">
+                                    <span class="eyebrow">"Available credits"</span>
+                                    <span class="muted" style="font-size:13px">
+                                        "Cycle day " (snap.limits.month_start_day)
+                                    </span>
+                                </div>
+                                <div class="kpi-big">
+                                    if let Some(bal) = snap.balance_cu {
+                                        <em>(format!("{bal:.1}"))</em>
+                                        <small>"credits"</small>
+                                    } else {
+                                        <em>"Unavailable"</em>
                                     }
-                                    if let Some(ref last) = tv.last_used_label {
-                                        "Last used " (last.clone()) "."
+                                </div>
+                                <div class="kpi-sub">
+                                    if snap.balance_cu.is_some() {
+                                        if let Some(hours) = snap.forecast_hours {
+                                            if hours >= 48.0 {
+                                                "Lasts about " ((hours / 24.0).round() as i64) " days at current pace"
+                                            } else {
+                                                "Lasts about " (hours.round().max(1.0) as i64) " hours at current pace"
+                                            }
+                                        } else {
+                                            "Nothing is running, balance untouched"
+                                        }
+                                    } else {
+                                        "Sign in or retry to fetch balance"
                                     }
-                                    if !tv.template.user_folders.is_empty() {
-                                        " "
-                                        (format_backup_label(tv.last_backup_at, tv.last_backup_bytes))
-                                        "."
-                                    }
-                                </span>
-                                <button
-                                    type="button"
-                                    class="btn soft small"
-                                    @click=$(|_e| {
-                                        picked.set(tid.clone());
-                                        dialog_open.set(true);
-                                    })
-                                >
-                                    "Start"
-                                </button>
+                                </div>
                             </div>
-                        }
-                    </div>
+                            <div class="kpi-bars">
+                                <div>
+                                    <div class="mini-bar-head">
+                                        <span>"Today's limit"</span>
+                                        <b>(format!("{:.1}", snap.today_spent_cu)) " / " (format!("{:.0}", snap.limits.daily_limit_cu))</b>
+                                    </div>
+                                    <div class="track">
+                                        <span style=(format!("width:{day_pct:.1}%;background:var(--warm)"))></span>
+                                    </div>
+                                </div>
+                                <div>
+                                    <div class="mini-bar-head">
+                                        <span>(month_name.clone()) " allowance"</span>
+                                        <b>
+                                            if let Some(m_lim) = snap.monthly_limit_cu {
+                                                (format!("{:.1}", snap.month_spent_cu)) " / " (format!("{m_lim:.0}"))
+                                            } else {
+                                                (format!("{:.1}", snap.month_spent_cu)) " / off"
+                                            }
+                                        </b>
+                                    </div>
+                                    <div class="track">
+                                        <span style=(format!("width:{month_pct:.1}%;background:var(--ink)"))></span>
+                                    </div>
+                                </div>
+                            </div>
+                        </div>
 
-                    <p class="safety">
-                        <span
-                            class=(if snap.watchdog.connected { "dot" } else { "dot warn" })
-                            aria-hidden="true"
-                        ></span>
-                        <span>
-                            if snap.watchdog.connected {
-                                "Connected"
-                                if let Some(ref email) = snap.auth_email {
-                                    " as " <b>(email.clone())</b>
+                        <div class="card kpi">
+                            <div>
+                                <span class="eyebrow">"Spending right now"</span>
+                                <div class="kpi-big">
+                                    if snap.live_rate_cu_h > 0.0 {
+                                        (format_rate(snap.live_rate_cu_h))
+                                    } else {
+                                        "0"
+                                    }
+                                    <small>"credits / h"</small>
+                                </div>
+                                <div class="kpi-sub">
+                                    if running_count > 0 {
+                                        "Across " (running_count) " active machine" (if running_count > 1 { "s" } else { "" })
+                                    } else {
+                                        "All machines off"
+                                    }
+                                </div>
+                            </div>
+                            <div class="burn-list">
+                                if active_views.is_empty() {
+                                    <div class="burn-item">
+                                        <span class="muted">"Start a template below when you need a GPU."</span>
+                                    </div>
+                                } else {
+                                    #[key(tv.template.id)]
+                                    for tv in &active_views {
+                                        if let Some(ref sess) = tv.active_session {
+                                            let dot_color = tint_css_var(&tv.template.tint);
+                                            <div class="burn-item">
+                                                <span class="name">
+                                                    <i class="dot" style=(format!("background:{dot_color}"))></i>
+                                                    (tv.template.name.clone())
+                                                    " "
+                                                    <span class="muted">"(" (sess.gpu.display_name()) ")"</span>
+                                                </span>
+                                                <b>(format_rate(sess.gpu.rate_cu_per_hour())) "/h"</b>
+                                            </div>
+                                        }
+                                    }
                                 }
-                                ". If this computer goes quiet for 5 minutes, machines turn themselves off."
-                            } else {
-                                "Watchdog warning: last keepalive failed ("
-                                (snap.watchdog.last_error.clone().unwrap_or_else(|| "retrying".into()))
-                                ")."
-                            }
-                        </span>
-                        if snap.auth_authenticated {
-                            <button
-                                type="button"
-                                class="link"
-                                style="margin-left:auto;font-size:13px"
-                                @click=$(async |_e| {
-                                    let msg = logout_proc().await;
-                                    toast.set(Some(msg));
-                                })
-                            >
-                                "Sign out"
-                            </button>
-                        }
-                    </p>
+                            </div>
+                        </div>
+
+                        <div class="card kpi">
+                            <div>
+                                <div class="kpi-top">
+                                    <span class="eyebrow">"Safety & limits"</span>
+                                    <a class="link" href=(href!(crate::settings::page)) style="font-size:13px">"Edit limits →"</a>
+                                </div>
+                                <div class="kpi-big" style="font-size:24px;margin-top:8px">
+                                    if snap.watchdog.connected { "Protected" } else { "Watchdog alert" }
+                                </div>
+                                <div class="kpi-sub">
+                                    if snap.watchdog.connected {
+                                        "Auto-shutoff after 5 min if disconnected"
+                                    } else {
+                                        (snap.watchdog.last_error.clone().unwrap_or_else(|| "Retrying keepalive".into()))
+                                    }
+                                </div>
+                            </div>
+                            <div class="guard-list">
+                                <div class="guard-row">
+                                    <span>"Minimum balance"</span>
+                                    <b>(format!("{:.0}", snap.limits.min_balance_cu)) " credits"</b>
+                                </div>
+                                <div class="guard-row">
+                                    <span>"Daily cap"</span>
+                                    <b>(format!("{:.0}", snap.limits.daily_limit_cu)) " credits / day"</b>
+                                </div>
+                                <div class="guard-row">
+                                    <span>"Monthly cap"</span>
+                                    <b>
+                                        if let Some(m_lim) = snap.monthly_limit_cu {
+                                            (format!("{m_lim:.0}")) " credits / mo"
+                                        } else {
+                                            "Off"
+                                        }
+                                    </b>
+                                </div>
+                                if snap.auth_authenticated {
+                                    <div class="guard-row">
+                                        <span class="muted">
+                                            (snap.auth_email.clone().unwrap_or_else(|| "Signed in".to_owned()))
+                                        </span>
+                                        <button
+                                            type="button"
+                                            class="link"
+                                            style="font-size:12.5px"
+                                            @click=$(async |_e| {
+                                                let msg = logout_proc().await;
+                                                toast.set(Some(msg));
+                                            })
+                                        >
+                                            "Sign out"
+                                        </button>
+                                    </div>
+                                }
+                            </div>
+                        </div>
+                    </div>
+
+                    <div class="dash-grid">
+                        <div class="col">
+                            <div>
+                                <div class="sec">
+                                    <h2>
+                                        "Active machines"
+                                        <span class="sub">"(" (active_views.len()) ")"</span>
+                                    </h2>
+                                    if has_templates {
+                                        <button
+                                            type="button"
+                                            class="btn small"
+                                            @click=$(|_e| {
+                                                picked.set("".to_owned());
+                                                dialog_open.set(true);
+                                            })
+                                        >
+                                            "Start a machine"
+                                        </button>
+                                    }
+                                </div>
+
+                                <div class="list">
+                                    if !has_templates {
+                                        <div class="card empty">
+                                            "No templates registered yet. Create one in "
+                                            <a class="link" href=(href!(crate::templates::page))>"Templates"</a>
+                                            " or via "
+                                            <code>"cm template create"</code>
+                                            "."
+                                        </div>
+                                    } else if active_views.is_empty() {
+                                        <div class="card empty">
+                                            "No machines are running right now. Pick a template below to start."
+                                        </div>
+                                    } else {
+                                        #[key(tv.template.id)]
+                                        for tv in &active_views {
+                                            active_machine_card(
+                                                tv: tv.clone(),
+                                                is_open: cur_open == tv.template.id,
+                                                is_tech_open: cur_tech == tv.template.id,
+                                                open_card: open_card.clone(),
+                                                tech_card: tech_card.clone(),
+                                                toast: toast.clone(),
+                                            )
+                                        }
+                                    }
+                                </div>
+                            </div>
+
+                            <div>
+                                <div class="sec">
+                                    <h2>
+                                        "Ready to start"
+                                        <span class="sub">"cost nothing while off"</span>
+                                    </h2>
+                                </div>
+                                <div class="off-grid">
+                                    if off_views.is_empty() && has_templates {
+                                        <div class="card empty" style="grid-column:1/-1;padding:18px">
+                                            "Every template is currently active."
+                                        </div>
+                                    } else {
+                                        #[key(tv.template.id)]
+                                        for tv in &off_views {
+                                            let tid = tv.template.id.clone();
+                                            let gpu = tv.template.primary_hardware();
+                                            let ready_m = tv.template.typical_ready_minutes();
+                                            <div class="card off-card">
+                                                <div class="off-card-top">
+                                                    template_icon(icon: tv.template.icon.clone(), tint: tv.template.tint.clone())
+                                                    <div style="flex:1;min-width:0">
+                                                        <b>(tv.template.name.clone())</b>
+                                                        <small>(tv.template.description.clone())</small>
+                                                    </div>
+                                                    <button
+                                                        type="button"
+                                                        class="btn soft small"
+                                                        @click=$(|_e| {
+                                                            picked.set(tid.clone());
+                                                            dialog_open.set(true);
+                                                        })
+                                                    >
+                                                        "Start"
+                                                    </button>
+                                                </div>
+                                                <div class="off-meta">
+                                                    <span>
+                                                        (gpu.display_name()) " · " (format_rate(gpu.rate_cu_per_hour())) " cr/h · ~" (ready_m) "m"
+                                                    </span>
+                                                    if tv.last_outcome == Some(SessionState::Lost) {
+                                                        <span class="pill err">"Ended by Colab"</span>
+                                                    } else {
+                                                        <span>
+                                                            (tv.last_used_label.clone().unwrap_or_else(|| "Never used".to_owned()))
+                                                        </span>
+                                                    }
+                                                </div>
+                                            </div>
+                                        }
+                                    }
+                                </div>
+                            </div>
+                        </div>
+
+                        <div class="col">
+                            credits_overview_card(
+                                month_name: month_name.clone(),
+                                month_spent_cu: snap.month_spent_cu,
+                                balance_cu: snap.balance_cu,
+                                live_rate: snap.live_rate_cu_h,
+                            )
+
+                            <div class="card side-card">
+                                <div class="side-head">
+                                    <h3>"This month by template"</h3>
+                                    <span class="muted" style="font-size:13px">
+                                        (format!("{:.1}", hist.month_spent_cu)) " total"
+                                    </span>
+                                </div>
+                                <div class="share-compact">
+                                    if hist.template_summaries.is_empty() {
+                                        <span class="muted" style="font-size:13px">"No templates configured yet."</span>
+                                    } else {
+                                        #[key(row.template_id)]
+                                        for row in &hist.template_summaries {
+                                            let pct = ((row.spent_cu / max_share_spend) * 100.0).clamp(0.0, 100.0);
+                                            let fill_color = tint_css_var(&row.tint);
+                                            <div class="sc-row">
+                                                <div class="sc-top">
+                                                    <div>
+                                                        <b>(row.template_name.clone())</b>
+                                                        <span>(row.sessions_count) " sessions"</span>
+                                                    </div>
+                                                    <b>(format!("{:.1}", row.spent_cu)) " cr"</b>
+                                                </div>
+                                                <div class="track">
+                                                    <span style=(format!("width:{pct:.1}%;background:{fill_color}"))></span>
+                                                </div>
+                                            </div>
+                                        }
+                                    }
+                                </div>
+                            </div>
+
+                            <div class="card side-card">
+                                <div class="side-head">
+                                    <h3>"Recent activity"</h3>
+                                    <a class="link" href=(href!(crate::history::page))>"View all →"</a>
+                                </div>
+                                <div class="ev-mini">
+                                    if hist.events.is_empty() {
+                                        <span class="muted" style="font-size:13px">"No events recorded yet."</span>
+                                    } else {
+                                        #[key(ev.id)]
+                                        for ev in hist.events.iter().take(4) {
+                                            let (badge, badge_cls) = event_badge(ev.kind, &ev.title);
+                                            <div class="ev-mini-row">
+                                                <time>(ev.ts.format("%H:%M").to_string())</time>
+                                                <div>
+                                                    (ev.title.clone())
+                                                    if !badge.is_empty() {
+                                                        <span class=(badge_cls)>(badge)</span>
+                                                    }
+                                                    if !ev.detail.is_empty() {
+                                                        <small>(ev.detail.clone())</small>
+                                                    }
+                                                </div>
+                                            </div>
+                                        }
+                                    }
+                                </div>
+                            </div>
+                        </div>
+                    </div>
 
                     if is_dialog_open {
                         <div class="modal-backdrop">
@@ -346,21 +544,21 @@ async fn home_live(
                                                 checked=(is_selected)
                                                 @change=$(|_e| picked.set(tid.clone()))
                                             >
-                                            template_icon(icon: tv.template.icon.clone(), tint: tv.template.tint.clone())
+                                            template_icon_sm(icon: tv.template.icon.clone(), tint: tv.template.tint.clone())
                                             <span class="t">
                                                 <b>(tv.template.name.clone())</b>
                                                 <small>
-                                                    if busy { "Already on" } else { (tv.template.description.clone()) }
+                                                    if busy { "Already active" } else { (tv.template.description.clone()) }
                                                 </small>
                                             </span>
-                                            <small>(format_rate(tv.template.primary_hardware().rate_cu_per_hour())) " / hour"</small>
+                                            <small>(format_rate(tv.template.primary_hardware().rate_cu_per_hour())) " cr/h"</small>
                                         </label>
                                     }
                                 </div>
 
                                 match (&picked_tv, &start_allowed) {
                                     (None, _) => {
-                                        <div class="estimate">"Everything is already on."</div>
+                                        <div class="estimate">"All templates are already running."</div>
                                     }
                                     (Some(_), Err(err)) => {
                                         <div class="estimate warn">
@@ -373,9 +571,9 @@ async fn home_live(
                                         let ready_min = tv.template.typical_ready_minutes();
                                         <div class="estimate">
                                             "Costs "
-                                            <b>(format_rate(r)) " credits an hour"</b>
+                                            <b>(format_rate(r)) " credits/hour"</b>
                                             " and is usually ready in "
-                                            <b>(ready_min) " min"</b>
+                                            <b>"~" (ready_min) " min"</b>
                                             if let Some(bal) = snap.balance_cu {
                                                 let hours = if total_rate > 0.0 { bal / total_rate } else { 0.0 };
                                                 ". With it on, your credits last "
@@ -385,7 +583,7 @@ async fn home_live(
                                                     <b>"about " (hours.round().max(1.0) as i64) " hours"</b>
                                                 }
                                             }
-                                            ". It turns itself off after "
+                                            ". Auto-closes after "
                                             (tv.template.idle_minutes)
                                             " min unused."
                                         </div>
@@ -435,11 +633,61 @@ async fn home_live(
 }
 
 #[component]
+async fn credits_overview_card(
+    cx: &Cx,
+    month_name: String,
+    month_spent_cu: f64,
+    balance_cu: Option<f64>,
+    live_rate: f64,
+) -> Result<impl View> {
+    let mini_chart_mode = signal(cx, || "daily".to_owned());
+    let cur_mode = mini_chart_mode.get();
+
+    Ok(view! {
+        <div class="card side-card">
+            <div class="side-head">
+                <h3>"Credits overview"</h3>
+                <div class="seg" role="group" aria-label="Dashboard chart">
+                    <button
+                        type="button"
+                        aria-pressed=(if cur_mode == "daily" { "true" } else { "false" })
+                        @click=$(|_e| mini_chart_mode.set("daily".to_owned()))
+                    >
+                        "14 days"
+                    </button>
+                    <button
+                        type="button"
+                        aria-pressed=(if cur_mode == "balance" { "true" } else { "false" })
+                        @click=$(|_e| mini_chart_mode.set("balance".to_owned()))
+                    >
+                        "Forecast"
+                    </button>
+                </div>
+            </div>
+            spend_chart(
+                mode: $(mini_chart_mode.get()),
+                days_window: 14,
+                is_mini: true,
+                balance_cu: balance_cu,
+                live_rate: live_rate,
+            )
+            <div class="side-foot">
+                <span>
+                    (month_name) ": "
+                    <b style="color:var(--ink)">(format!("{month_spent_cu:.1}")) " cr"</b>
+                </span>
+                <a class="link" href=(href!(crate::history::page))>"Full history →"</a>
+            </div>
+        </div>
+    })
+}
+
+#[component]
 async fn auth_card(cx: &Cx, toast: Signal<Option<String>>) -> Result<impl View> {
     let json_input = signal(cx, String::new);
 
     Ok(view! {
-        <div class="card" style="margin-top:20px;padding:22px 24px">
+        <div class="card" style="margin-bottom:20px;padding:22px 24px">
             <h2 style="font-size:18px;font-weight:600;margin-bottom:6px">
                 "Connect your Google Colab account"
             </h2>
@@ -507,130 +755,123 @@ async fn active_machine_card(
     tech_card: Signal<String>,
     toast: Signal<Option<String>>,
 ) -> Result<impl View> {
-    let sess_opt = tv.active_session.clone();
+    let sess = tv.active_session.clone().unwrap();
     let tid = tv.template.id.clone();
     let now = Utc::now();
-    let card_cls = if is_open { "card m open" } else { "card m" };
+    let up_secs = (now - sess.started_at).num_seconds();
+    let card_cls = if is_open { "card m-card open" } else { "card m-card" };
 
-    let total_typical: u64 = tv.typical_phases_secs.iter().sum::<u64>().max(1);
-    let current_step_idx = sess_opt
-        .as_ref()
-        .and_then(|s| s.current_phase)
-        .map(|p| p.index())
-        .unwrap_or(0);
-    let done_secs: u64 = tv.typical_phases_secs.iter().take(current_step_idx).sum();
-    let step_elapsed = sess_opt
-        .as_ref()
-        .and_then(|s| s.phase_started_at)
+    let current_phase = sess.current_phase.unwrap_or(SetupPhase::Allocation);
+    let current_step_idx = current_phase.index();
+    let phase_elapsed = sess
+        .phase_started_at
         .map(|t| (now - t).num_seconds().max(0) as u64)
         .unwrap_or(0);
-    let current_cap = tv.typical_phases_secs[current_step_idx];
-    let progress_pct =
-        (((done_secs + step_elapsed.min(current_cap)) as f64 / total_typical as f64) * 100.0)
-            .clamp(4.0, 98.0);
-    let left_secs = total_typical.saturating_sub(done_secs + step_elapsed.min(current_cap));
-    let left_mins = (left_secs + 30) / 60;
+    let rem_secs: u64 = tv
+        .typical_phases_secs
+        .iter()
+        .skip(current_step_idx)
+        .sum::<u64>()
+        .saturating_sub(phase_elapsed.min(tv.typical_phases_secs[current_step_idx]));
+    let left_mins = (rem_secs + 30) / 60;
 
-    let idle_limit_secs = (tv.template.idle_minutes as i64) * 60;
-    let lease_owners: Vec<String> = tv.leases.iter().map(|l| l.owner.clone()).collect();
+    let idle_secs = (now - sess.last_use_at).num_seconds().max(0);
+    let idle_left_secs = ((tv.template.idle_minutes as i64) * 60 - idle_secs).max(0);
+
+    let users_label = if tv.leases.is_empty() {
+        if sess.state.is_preparing() {
+            format!("{} waiting", sess.initiator)
+        } else {
+            sess.initiator.clone()
+        }
+    } else {
+        tv.leases
+            .iter()
+            .map(|l| l.owner.clone())
+            .collect::<Vec<_>>()
+            .join(" + ")
+    };
+
+    let rule_label = if let Some(lease) = tv.leases.first() {
+        format!("Paused ({} lease)", lease.owner)
+    } else if let Some(ext) = sess.extended_until
+        && ext > now
+    {
+        let mins = ((ext - now).num_minutes()).max(1);
+        format!("Extended ({mins}m)")
+    } else {
+        format!("In {} if idle", format_duration_secs(idle_left_secs))
+    };
+
+    let cap = tv.template.budget_per_session.max(1.0);
+    let cap_pct = ((sess.spent_cu / cap) * 100.0).clamp(0.0, 100.0);
+    let rate_cu_h = sess.gpu.rate_cu_per_hour().max(0.01);
+    let cap_rem_secs = (((cap - sess.spent_cu).max(0.0) / rate_cu_h) * 3600.0).round() as i64;
+    let backup_summary = if tv.template.user_folders.is_empty() {
+        "No user folders configured".to_owned()
+    } else {
+        format!(
+            "{} ({})",
+            tv.template.user_folders.join(", "),
+            format_backup_label(tv.last_backup_at, tv.last_backup_bytes)
+        )
+    };
 
     Ok(view! {
-        if let Some(sess) = sess_opt {
-            let up_secs = (now - sess.started_at).num_seconds();
-            let idle_left_secs = (idle_limit_secs - (now - sess.last_use_at).num_seconds()).max(0);
-            let users_label = if lease_owners.is_empty() {
-                sess.initiator.clone()
-            } else {
-                format!("{} (lease: {})", sess.initiator, lease_owners.join(", "))
-            };
-            let rule_label = if !lease_owners.is_empty() {
-                format!(
-                    "After {} min unused, once leases finish. Or at {:.0} credits.",
-                    tv.template.idle_minutes, tv.template.budget_per_session
-                )
-            } else if let Some(ext) = sess.extended_until.filter(|t| *t > now) {
-                let mins = ((ext - now).num_seconds() / 60).max(1);
-                format!(
-                    "Kept on for {mins} more min. Or at {:.0} credits.",
-                    tv.template.budget_per_session
-                )
-            } else {
-                format!(
-                    "In {} if nobody uses it. Or at {:.0} credits.",
-                    format_duration_secs(idle_left_secs),
-                    tv.template.budget_per_session
-                )
-            };
-            <div class=(card_cls)>
-            <button
-                type="button"
-                class="m-row"
-                aria-expanded=(if is_open { "true" } else { "false" })
-                @click=$(|_e| {
-                    if is_open {
-                        open_card.set("".to_owned());
-                    } else {
-                        open_card.set(tid.clone());
-                    }
-                })
-            >
+        <div class=(card_cls)>
+            <div class="m-head">
                 template_icon(icon: tv.template.icon.clone(), tint: tv.template.tint.clone())
-                <span class="m-main">
-                    <b>(tv.template.name.clone())</b>
-                    match sess.state {
-                        SessionState::Ready | SessionState::Idle => {
-                            <span class="pill on">
-                                <i></i>
-                                "Running for " (format_duration_secs(up_secs))
-                            </span>
+                <div class="m-title">
+                    <div class="m-title-row">
+                        <b>(tv.template.name.clone())</b>
+                        <span class="pill gpu">(sess.gpu.display_name())</span>
+                        match sess.state {
+                            SessionState::Ready | SessionState::Idle => {
+                                <span class="pill on">
+                                    <i></i>
+                                    "Running · " (format_duration_secs(up_secs))
+                                </span>
+                            }
+                            SessionState::Creating | SessionState::Setup => {
+                                <span class="pill prep">
+                                    <i></i>
+                                    "Getting ready · "
+                                    if left_mins < 1 {
+                                        "almost ready"
+                                    } else {
+                                        "~" (left_mins) " min left"
+                                    }
+                                </span>
+                            }
+                            SessionState::Stopping => {
+                                <span class="pill stopping">
+                                    <i></i>
+                                    "Turning off, saving files…"
+                                </span>
+                            }
+                            _ => {}
                         }
-                        SessionState::Creating | SessionState::Setup => {
-                            <span class="pill prep">
-                                <i></i>
-                                "Getting ready, "
-                                if left_mins < 1 {
-                                    "almost there"
-                                } else {
-                                    "about " (left_mins) " min"
-                                }
-                            </span>
-                            <div class="prog">
-                                <span style=(format!("width:{progress_pct:.1}%"))></span>
-                            </div>
-                        }
-                        SessionState::Stopping => {
-                            <span class="pill stopping">
-                                <i></i>
-                                "Turning off, saving your files"
-                            </span>
-                        }
-                        _ => {}
-                    }
-                </span>
-                <span class="m-side">
-                    <b>(format!("{:.1}", sess.spent_cu)) " credits"</b>
-                    if sess.state.is_preparing() { "so far" } else { "this session" }
-                </span>
-                chevron()
-            </button>
+                    </div>
+                    <div class="m-desc">(tv.template.description.clone())</div>
+                </div>
+                <div class="m-cost">
+                    <b>(format!("{:.1}", sess.spent_cu)) " cr"</b>
+                    <small>(format_rate(sess.gpu.rate_cu_per_hour())) " cr/h"</small>
+                </div>
+            </div>
 
-            <div class="more">
-                <div>
-                    <div class="det">
-                    match sess.state {
-                        SessionState::Ready | SessionState::Idle => {
-                            <div class="line mob-only">
-                                <span>"This session"</span>
-                                <span>(format!("{:.1}", sess.spent_cu)) " credits"</span>
-                            </div>
-                            <div class="line">
-                                <span>"Open it at"</span>
-                                if let Some(port) = tv.template.contract.local_port {
-                                    let addr = format!("localhost:{port}");
-                                    let copied_msg = format!("Copied localhost:{port}");
+            match sess.state {
+                SessionState::Ready | SessionState::Idle => {
+                    <div class="m-strip">
+                        <div class="m-kv">
+                            <span>"Open at"</span>
+                            if let Some(port) = tv.template.contract.local_port {
+                                let addr = format!("localhost:{port}");
+                                let copied_msg = format!("Copied localhost:{port}");
+                                <span class="inline-act">
                                     <button
                                         type="button"
-                                        class="code"
+                                        class="mini-copy"
                                         data-copy=(addr)
                                         @click=$(|_e| {
                                             toast.set(Some(copied_msg.clone()));
@@ -638,56 +879,191 @@ async fn active_machine_card(
                                     >
                                         "localhost:" (port)
                                     </button>
+                                </span>
+                            } else {
+                                <strong>"cm ssh " (tid.clone())</strong>
+                            }
+                        </div>
+                        <div class="m-kv">
+                            <span>"Who's using it"</span>
+                            <strong>(users_label.clone())</strong>
+                        </div>
+                        <div class="m-kv">
+                            <span>"Auto turn-off"</span>
+                            <strong>(rule_label)</strong>
+                        </div>
+                    </div>
+                    <div class="m-foot">
+                        if let Some(port) = tv.template.contract.local_port
+                            && tv.template.contract.service.as_str() == "comfyui"
+                        {
+                            let url = format!("http://localhost:{port}");
+                            <a class="btn small" href=(url) target="_blank" rel="noreferrer">
+                                "Open ComfyUI"
+                            </a>
+                        }
+                        let tid_ext = tid.clone();
+                        <button
+                            type="button"
+                            class="btn soft small"
+                            @click=$(async |_e| {
+                                let msg = extend_machine_proc(tid_ext.clone()).await;
+                                toast.set(Some(msg));
+                            })
+                        >
+                            "Keep +1h"
+                        </button>
+                        if !tv.template.user_folders.is_empty() {
+                            let tid_bk = tid.clone();
+                            <button
+                                type="button"
+                                class="btn soft small"
+                                @click=$(async |_e| {
+                                    let res = backup_now_proc(tid_bk.clone()).await;
+                                    if res.is_ok() {
+                                        toast.set(Some(res.unwrap()));
+                                    } else {
+                                        toast.set(Some(res.unwrap_err()));
+                                    }
+                                })
+                            >
+                                "Back up now"
+                            </button>
+                        }
+                        let tid_stop = tid.clone();
+                        <button
+                            type="button"
+                            class="btn quiet-danger"
+                            @click=$(async |_e| {
+                                let msg = stop_machine_proc(tid_stop.clone()).await;
+                                open_card.set("".to_owned());
+                                toast.set(Some(msg));
+                            })
+                        >
+                            "Turn off"
+                        </button>
+                        let tid_det = tid.clone();
+                        <button
+                            type="button"
+                            class="toggle-det"
+                            aria-expanded=(if is_open { "true" } else { "false" })
+                            @click=$(|_e| {
+                                if is_open {
+                                    open_card.set("".to_owned());
                                 } else {
-                                    <span>"From the terminal: " <b>"cm ssh " (tid.clone())</b></span>
+                                    open_card.set(tid_det.clone());
                                 }
-                            </div>
-                            <div class="line">
-                                <span>"Who's using it"</span>
-                                <span>(users_label)</span>
-                            </div>
-                            <div class="line">
-                                <span>"Turns itself off"</span>
-                                <span>(rule_label)</span>
-                            </div>
-                            if !tv.template.user_folders.is_empty() {
-                                <div class="line">
-                                    <span>"Backup"</span>
-                                    <span>(format_backup_label(tv.last_backup_at, tv.last_backup_bytes))</span>
+                            })
+                        >
+                            "Details "
+                            chevron()
+                        </button>
+                    </div>
+                }
+                SessionState::Creating | SessionState::Setup => {
+                    <div class="prep-strip">
+                        <div class="prep-top">
+                            <span>"Step " (current_step_idx + 1) " of 4: " (current_phase.label())</span>
+                            <span>
+                                if left_mins < 1 {
+                                    "almost ready"
+                                } else {
+                                    "~" (left_mins) " min left"
+                                }
+                            </span>
+                        </div>
+                        <div class="prep-steps">
+                            #[key(phase.as_str())]
+                            for phase in SetupPhase::ALL {
+                                let idx = phase.index();
+                                let typ = tv.typical_phases_secs[idx].max(1);
+                                let pct = if idx < current_step_idx {
+                                    100.0
+                                } else if idx == current_step_idx {
+                                    ((phase_elapsed as f64 / typ as f64) * 100.0).clamp(5.0, 95.0)
+                                } else {
+                                    0.0
+                                };
+                                let cls = if idx < current_step_idx {
+                                    "prep-step done"
+                                } else if idx == current_step_idx {
+                                    "prep-step now"
+                                } else {
+                                    "prep-step"
+                                };
+                                <div class=(cls)>
+                                    <div class="prep-bar">
+                                        <i style=(format!("width:{pct:.0}%"))></i>
+                                    </div>
+                                    <span>(idx + 1) ". " (phase.label())</span>
                                 </div>
                             }
-                            <div class="acts">
-                                if let Some(port) = tv.template.contract.local_port
-                                    && tv.template.contract.service.as_str() == "comfyui"
-                                {
-                                    let url = format!("http://localhost:{port}");
-                                    <a class="btn small" href=(url) target="_blank" rel="noreferrer">
-                                        "Open ComfyUI"
-                                    </a>
+                        </div>
+                    </div>
+                    <div class="m-foot">
+                        if let Some(port) = tv.template.contract.local_port {
+                            <span class="muted" style="font-size:13px">
+                                "Will be at "
+                                <span class="mini-copy">"localhost:" (port)</span>
+                            </span>
+                        }
+                        let tid_cancel = tid.clone();
+                        <button
+                            type="button"
+                            class="btn soft small"
+                            @click=$(async |_e| {
+                                let msg = stop_machine_proc(tid_cancel.clone()).await;
+                                open_card.set("".to_owned());
+                                toast.set(Some(msg));
+                            })
+                        >
+                            "Cancel"
+                        </button>
+                        let tid_det = tid.clone();
+                        <button
+                            type="button"
+                            class="toggle-det"
+                            aria-expanded=(if is_open { "true" } else { "false" })
+                            @click=$(|_e| {
+                                if is_open {
+                                    open_card.set("".to_owned());
+                                } else {
+                                    open_card.set(tid_det.clone());
                                 }
-                                let tid_ext = tid.clone();
-                                <button
-                                    type="button"
-                                    class="btn soft small"
-                                    @click=$(async |_e| {
-                                        let msg = extend_machine_proc(tid_ext.clone()).await;
-                                        toast.set(Some(msg));
-                                    })
-                                >
-                                    "Keep on 1 more hour"
-                                </button>
-                                let tid_stop = tid.clone();
-                                <button
-                                    type="button"
-                                    class="btn quiet-danger small"
-                                    @click=$(async |_e| {
-                                        let msg = stop_machine_proc(tid_stop.clone()).await;
-                                        open_card.set("".to_owned());
-                                        toast.set(Some(msg));
-                                    })
-                                >
-                                    "Turn off"
-                                </button>
+                            })
+                        >
+                            "Details "
+                            chevron()
+                        </button>
+                    </div>
+                }
+                _ => {}
+            }
+
+            <div class="more">
+                <div>
+                    <div class="det">
+                        if sess.state.is_running_or_ready() {
+                            <div class="det-grid">
+                                <div class="det-box">
+                                    <span>
+                                        "Session budget (" (format!("{:.1}", sess.spent_cu)) " of " (format!("{:.0}", cap)) " credits)"
+                                    </span>
+                                    <div class="track" style="margin:6px 0 4px;background:#fff">
+                                        <span style=(format!("width:{cap_pct:.1}%;background:var(--warm)"))></span>
+                                    </div>
+                                    <b>"~" (format_duration_secs(cap_rem_secs)) " remaining before cap"</b>
+                                </div>
+                                <div class="det-box">
+                                    <span>"User folder backup"</span>
+                                    <b>(backup_summary)</b>
+                                </div>
+                            </div>
+                            <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap">
+                                <span>
+                                    "Machine: "
+                                    <b>(sess.gpu.friendly_label()) " (" (sess.gpu.display_name()) ")"</b>
+                                </span>
                                 let tid_tech = tid.clone();
                                 <button
                                     type="button"
@@ -700,7 +1076,7 @@ async fn active_machine_card(
                                         }
                                     })
                                 >
-                                    if is_tech_open { "Hide details" } else { "Technical details" }
+                                    if is_tech_open { "Hide technical details" } else { "Technical details" }
                                 </button>
                             </div>
                             if is_tech_open {
@@ -710,7 +1086,10 @@ async fn active_machine_card(
                                         <b>(sess.gpu.display_name())</b>
                                         " (" (format_rate(sess.gpu.rate_cu_per_hour())) " credits/h)"
                                         if let (Some(lp), Some(vp)) = (tv.template.contract.local_port, tv.template.contract.vm_port) {
-                                            ", bridged localhost:" (lp) " -> machine port " (vp)
+                                            " · Bridged " <b>"localhost:" (lp) " → vm:" (vp)</b>
+                                        }
+                                        if let Some(ref health) = tv.template.contract.health {
+                                            " · Health " <b>(health.clone())</b>
                                         }
                                     </div>
                                     <pre>
@@ -721,69 +1100,33 @@ async fn active_machine_card(
                                         }
                                     </pre>
                                     <div class="cmds">
-                                        <span class="cmd" data-copy=(format!("cm status {} --json", tid))>"cm status " (tid.clone()) " --json"</span>
-                                        <span class="cmd" data-copy=(format!("cm logs {} -f", tid))>"cm logs " (tid.clone()) " -f"</span>
-                                        <span class="cmd" data-copy=(format!("cm down {}", tid))>"cm down " (tid.clone())</span>
+                                        <button type="button" class="cmd" data-copy=(format!("cm status {} --json", tid))>"cm status " (tid.clone()) " --json"</button>
+                                        <button type="button" class="cmd" data-copy=(format!("cm logs {} -f", tid))>"cm logs " (tid.clone()) " -f"</button>
+                                        <button type="button" class="cmd" data-copy=(format!("cm down {}", tid))>"cm down " (tid.clone())</button>
                                     </div>
                                 </div>
                             }
-                        }
-                        SessionState::Creating | SessionState::Setup => {
-                            <div class="line" style="display:block">
-                                <ul class="steps">
-                                    #[key(phase.as_str())]
-                                    for phase in SetupPhase::ALL {
-                                        if tv.typical_phases_secs[phase.index()] > 0 || phase.index() <= current_step_idx {
-                                            let cls = if phase.index() < current_step_idx {
-                                                "done"
-                                            } else if phase.index() == current_step_idx {
-                                                "now"
-                                            } else {
-                                                ""
-                                            };
-                                            let typical_m = (tv.typical_phases_secs[phase.index()] + 30) / 60;
-                                            <li class=(cls)>
-                                                <span>(phase.label())</span>
-                                                if phase.index() == current_step_idx {
-                                                    <span>"usually " (typical_m.max(1)) " min"</span>
-                                                }
-                                            </li>
-                                        }
-                                    }
-                                </ul>
+                        } else if sess.state.is_preparing() {
+                            <div class="det-grid">
+                                <div class="det-box">
+                                    <span>"Who's waiting"</span>
+                                    <b>(users_label)</b>
+                                </div>
+                                <div class="det-box">
+                                    <span>"Allocated machine"</span>
+                                    <b>(sess.gpu.display_name()) " (" (sess.gpu.friendly_label()) ")"</b>
+                                </div>
                             </div>
-                            <div class="line">
-                                <span>"Who's waiting"</span>
-                                <span>(users_label)</span>
-                            </div>
-                            if let Some(port) = tv.template.contract.local_port {
-                                <div class="line">
-                                    <span>"It will be at"</span>
-                                    <span class="code">"localhost:" (port)</span>
+                            if !tv.recent_logs.is_empty() {
+                                <div class="tech">
+                                    <pre>(tv.recent_logs.join("\n"))</pre>
                                 </div>
                             }
-                            <div class="acts">
-                                let tid_cancel = tid.clone();
-                                <button
-                                    type="button"
-                                    class="btn soft small"
-                                    @click=$(async |_e| {
-                                        let msg = stop_machine_proc(tid_cancel.clone()).await;
-                                        open_card.set("".to_owned());
-                                        toast.set(Some(msg));
-                                    })
-                                >
-                                    "Cancel"
-                                </button>
-                            </div>
                         }
-                        _ => {}
-                    }
                     </div>
                 </div>
             </div>
         </div>
-        }
     })
 }
 
@@ -880,7 +1223,7 @@ pub async fn import_credentials_proc(cx: &Cx, raw_json: String) -> Result<Result
 pub async fn logout_proc(cx: &Cx) -> Result<String> {
     let mgr = context::<Arc<ManagerState>>(cx);
     match mgr.logout().await {
-        Ok(()) => Ok("Disconnected Google Colab account.".to_owned()),
-        Err(e) => Ok(format!("Could not sign out: {e}")),
+        Ok(()) => Ok("Signed out from colab-manager.".to_owned()),
+        Err(e) => Ok(format!("Error signing out: {e}")),
     }
 }

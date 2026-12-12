@@ -11,10 +11,11 @@ use std::sync::Arc;
 
 use topcoat::Result;
 use topcoat::asset::{AssetBundle, RouterBuilderAssetExt};
-use topcoat::context::Cx;
+use topcoat::context::{Cx, context};
 use topcoat::router::response::{IntoResponse, Response};
 use topcoat::router::{
-    Body, Router, RouterBuilderDiscoverExt, Slot, href, layout, module_router, page, route,
+    Body, Router, RouterBuilderDiscoverExt, Slot, href, layout, module_router, page,
+    query_params, route,
 };
 use topcoat::runtime::{RuntimeLayer, link_attrs, prefetch_mode};
 use topcoat::view::{View, view};
@@ -71,6 +72,21 @@ pub fn default_pid_file(data_dir: &std::path::Path) -> PathBuf {
 
 #[layout]
 async fn root_layout(cx: &Cx, slot: Slot<'_>) -> Result<impl View> {
+    let mgr = context::<Arc<ManagerState>>(cx);
+    let snap = mgr.snapshot().ok();
+    let wd_ok = snap.as_ref().is_none_or(|s| s.watchdog.connected);
+    let hb_text = match snap {
+        Some(ref s) if !s.watchdog.connected => "Watchdog alert".to_owned(),
+        Some(ref s) if s.auth_authenticated => {
+            if let Some(ref email) = s.auth_email {
+                format!("Connected · {email}")
+            } else {
+                "Connected".to_owned()
+            }
+        }
+        _ => "Daemon ready".to_owned(),
+    };
+
     let is_home = href!(page).is_current(cx);
     let is_templates = href!(templates::page).is_current(cx);
     let is_history = href!(history::page).is_current(cx);
@@ -94,7 +110,7 @@ async fn root_layout(cx: &Cx, slot: Slot<'_>) -> Result<impl View> {
                     href="https://fonts.googleapis.com/css2?family=Figtree:wght@400..700&display=swap"
                     rel="stylesheet"
                 >
-                <link rel="stylesheet" href="/app.css?v=2">
+                <link rel="stylesheet" href="/app.css?v=3">
                 <script defer="" src=(href!(app_js))></script>
                 topcoat::runtime::script()
             </head>
@@ -109,7 +125,7 @@ async fn root_layout(cx: &Cx, slot: Slot<'_>) -> Result<impl View> {
                             (home_attrs)
                             aria-current=(if is_home { "page" } else { "false" })
                         >
-                            "Home"
+                            "Dashboard"
                         </a>
                         <a
                             (templates_attrs)
@@ -130,6 +146,13 @@ async fn root_layout(cx: &Cx, slot: Slot<'_>) -> Result<impl View> {
                             "Settings"
                         </a>
                     </nav>
+                    <div class="top-right">
+                        <span class="hb-pill" title="If this computer goes quiet for 5 minutes, open machines turn themselves off.">
+                            <span class=(if wd_ok { "dot" } else { "dot warn" }) aria-hidden="true"></span>
+                            <span>(hb_text)</span>
+                        </span>
+                        <a class="btn" href="/?start=1">"Start a machine"</a>
+                    </div>
                 </header>
 
                 <main>
@@ -140,9 +163,18 @@ async fn root_layout(cx: &Cx, slot: Slot<'_>) -> Result<impl View> {
     })
 }
 
+#[topcoat::router::query_params(error = bad_request)]
+pub struct HomeQuery {
+    pub start: Option<String>,
+}
+
 #[page]
 pub async fn page(cx: &Cx) -> Result<impl View> {
-    Ok(view! { home_page() })
+    let start_open = query_params::<HomeQuery>(cx)
+        .ok()
+        .and_then(|q| q.start.as_deref().map(|v| v == "1" || v == "true"))
+        .unwrap_or(false);
+    Ok(view! { home_page(initial_start_open: start_open) })
 }
 
 struct CssResponse(&'static str);

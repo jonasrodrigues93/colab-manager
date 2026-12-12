@@ -48,171 +48,177 @@ pub async fn page(cx: &Cx) -> Result<impl View> {
     let cur_toast = toast.get();
 
     Ok(view! {
-        <section aria-labelledby="s-head">
-            <p class="hello">"Settings"</p>
-            <h1 class="headline" id="s-head">
-                "Budget limits and "
-                <em>"keyring secrets"</em>
-                "."
-            </h1>
-
-            <div class="sec" style="margin-top:34px"><h2>"Spending limits"</h2></div>
-            <div class="card limits">
-                <p class="sec-sub">"Guardrails applied globally before starting or continuing any Colab runtime."</p>
-                <label class="lim">
-                    "Don't start anything when fewer than "
-                    <input
-                        class="input short"
-                        type="number"
-                        min="0"
-                        :value=$(min_bal_str.get())
-                        @input=$(|e: Event| min_bal_str.set(e.target.value))
-                    >
-                    " credits are left"
-                </label>
-                <label class="lim">
-                    "Turn everything off after "
-                    <input
-                        class="input short"
-                        type="number"
-                        min="1"
-                        :value=$(day_lim_str.get())
-                        @input=$(|e: Event| day_lim_str.set(e.target.value))
-                    >
-                    " credits in one day"
-                </label>
-                <label class="lim">
-                    "Turn everything off after "
-                    <input
-                        class="input short"
-                        type="number"
-                        min="1"
-                        placeholder="off"
-                        :value=$(month_lim_str.get())
-                        @input=$(|e: Event| month_lim_str.set(e.target.value))
-                    >
-                    " credits in one month (empty = no limit)"
-                </label>
-                <label class="lim">
-                    "Monthly billing cycle starts on day "
-                    <input
-                        class="input short"
-                        type="number"
-                        min="1"
-                        max="28"
-                        :value=$(month_day_str.get())
-                        @input=$(|e: Event| month_day_str.set(e.target.value))
-                    >
-                    " of the month (1..28)"
-                </label>
-                <div class="save">
-                    <button
-                        type="button"
-                        class="btn"
-                        @click=$(async |_e| {
-                            let res = save_limits_proc(
-                                min_bal_str.get(),
-                                day_lim_str.get(),
-                                month_lim_str.get(),
-                                month_day_str.get(),
-                            ).await;
-                            if res.is_ok() {
-                                toast.set(Some(res.unwrap()));
-                            } else {
-                                toast.set(Some(res.unwrap_err()));
-                            }
-                        })
-                    >
-                        "Save limits"
-                    </button>
-                    <span class="state">"Applies immediately to dashboard and CLI."</span>
+        <section aria-label="Settings">
+            <div class="prof-head">
+                <div>
+                    <h1>"Settings"</h1>
+                    <p>"Spending guardrails and OS keyring secrets shared by the dashboard and CLI."</p>
                 </div>
             </div>
 
-            <div class="sec"><h2>"Secrets"</h2></div>
-            <div class="card limits">
-                <p class="sec-sub">
-                    "Stored in your OS keyring, injected into install.sh and start.sh via /content/cm/secrets.env (mode 0600), and redacted from logs."
-                </p>
-                if current_secrets.is_empty() {
-                    <div class="empty" style="padding:14px 0 18px">"No secrets stored in the OS keyring yet."</div>
-                } else {
-                    <div class="secrets-list">
-                        #[key(sec.0)]
-                        for sec in &current_secrets {
-                            let sname = sec.0.clone();
-                            let used_label = sec.1.clone();
-                            <div class="secret-row">
-                                <div class="secret-meta">
-                                    <span class="secret-key">(sname.clone())</span>
-                                    <small class="muted">(used_label)</small>
-                                </div>
-                                <button
-                                    type="button"
-                                    class="btn quiet-danger small"
-                                    @click=$(async |_e| {
-                                        let res = delete_secret_proc(sname.clone()).await;
-                                        if res.is_ok() {
-                                            secrets_rows.set(res.unwrap());
-                                            toast.set(Some("Secret deleted.".to_owned()));
-                                        } else {
-                                            toast.set(Some(res.unwrap_err()));
-                                        }
-                                    })
-                                >
-                                    "Remove"
-                                </button>
-                            </div>
-                        }
-                    </div>
-                }
-
-                <div class="group" style="margin-top:8px">
-                    <h3>"Add or update secret"</h3>
-                    <p>"Names must use uppercase letters, digits, and underscores (for example HF_TOKEN)."</p>
-                    <div class="row">
-                        <div class="f">
-                            <label for="sec-name">"Secret name"</label>
+            <div class="h-grid">
+                <div>
+                    <div class="sec"><h2>"Spending limits"</h2></div>
+                    <div class="card limits">
+                        <p class="sec-sub">"Guardrails applied globally before starting or continuing any Colab runtime."</p>
+                        <label class="lim">
+                            "Don't start anything when fewer than "
                             <input
-                                class="input"
-                                id="sec-name"
-                                placeholder="HF_TOKEN"
-                                :value=$(sec_name_str.get())
-                                @input=$(|e: Event| sec_name_str.set(e.target.value))
+                                class="input short"
+                                type="number"
+                                min="0"
+                                :value=$(min_bal_str.get())
+                                @input=$(|e: Event| min_bal_str.set(e.target.value))
                             >
-                        </div>
-                        <div class="f">
-                            <label for="sec-val">"Value"</label>
+                            " credits are left"
+                        </label>
+                        <label class="lim">
+                            "Turn everything off after "
                             <input
-                                class="input"
-                                id="sec-val"
-                                type="password"
-                                placeholder="Paste secret value"
-                                :value=$(sec_val_str.get())
-                                @input=$(|e: Event| sec_val_str.set(e.target.value))
+                                class="input short"
+                                type="number"
+                                min="1"
+                                :value=$(day_lim_str.get())
+                                @input=$(|e: Event| day_lim_str.set(e.target.value))
                             >
+                            " credits in one day"
+                        </label>
+                        <label class="lim">
+                            "Turn everything off after "
+                            <input
+                                class="input short"
+                                type="number"
+                                min="1"
+                                placeholder="off"
+                                :value=$(month_lim_str.get())
+                                @input=$(|e: Event| month_lim_str.set(e.target.value))
+                            >
+                            " credits in one month (empty = no limit)"
+                        </label>
+                        <label class="lim">
+                            "Monthly billing cycle starts on day "
+                            <input
+                                class="input short"
+                                type="number"
+                                min="1"
+                                max="28"
+                                :value=$(month_day_str.get())
+                                @input=$(|e: Event| month_day_str.set(e.target.value))
+                            >
+                            " of the month (1..28)"
+                        </label>
+                        <div class="save">
+                            <button
+                                type="button"
+                                class="btn"
+                                @click=$(async |_e| {
+                                    let res = save_limits_proc(
+                                        min_bal_str.get(),
+                                        day_lim_str.get(),
+                                        month_lim_str.get(),
+                                        month_day_str.get(),
+                                    ).await;
+                                    if res.is_ok() {
+                                        toast.set(Some(res.unwrap()));
+                                    } else {
+                                        toast.set(Some(res.unwrap_err()));
+                                    }
+                                })
+                            >
+                                "Save limits"
+                            </button>
+                            <span class="state">"Applies immediately."</span>
                         </div>
                     </div>
                 </div>
-                <div class="save" style="margin-top:4px">
-                    <button
-                        type="button"
-                        class="btn"
-                        @click=$(async |_e| {
-                            let res = save_secret_proc(sec_name_str.get(), sec_val_str.get()).await;
-                            if res.is_ok() {
-                                secrets_rows.set(res.unwrap());
-                                sec_name_str.set("".to_owned());
-                                sec_val_str.set("".to_owned());
-                                toast.set(Some("Secret saved in OS keyring.".to_owned()));
-                            } else {
-                                toast.set(Some(res.unwrap_err()));
-                            }
-                        })
-                    >
-                        "Save secret"
-                    </button>
-                    <span class="state">"Assign secrets to templates on the Templates tab."</span>
+
+                <div>
+                    <div class="sec"><h2>"Secrets"</h2></div>
+                    <div class="card limits">
+                        <p class="sec-sub">
+                            "Stored in your OS keyring, injected via /content/cm/secrets.env (mode 0600), and redacted from logs."
+                        </p>
+                        if current_secrets.is_empty() {
+                            <div class="empty" style="padding:14px 0 18px">"No secrets stored in the OS keyring yet."</div>
+                        } else {
+                            <div class="secrets-list">
+                                #[key(sec.0)]
+                                for sec in &current_secrets {
+                                    let sname = sec.0.clone();
+                                    let used_label = sec.1.clone();
+                                    <div class="secret-row">
+                                        <div class="secret-meta">
+                                            <span class="secret-key">(sname.clone())</span>
+                                            <small class="muted">(used_label)</small>
+                                        </div>
+                                        <button
+                                            type="button"
+                                            class="btn quiet-danger small"
+                                            @click=$(async |_e| {
+                                                let res = delete_secret_proc(sname.clone()).await;
+                                                if res.is_ok() {
+                                                    secrets_rows.set(res.unwrap());
+                                                    toast.set(Some("Secret deleted.".to_owned()));
+                                                } else {
+                                                    toast.set(Some(res.unwrap_err()));
+                                                }
+                                            })
+                                        >
+                                            "Remove"
+                                        </button>
+                                    </div>
+                                }
+                            </div>
+                        }
+
+                        <div class="group" style="margin-top:8px">
+                            <h3>"Add or update secret"</h3>
+                            <p>"Uppercase letters, digits, and underscores (e.g. HF_TOKEN)."</p>
+                            <div class="row">
+                                <div class="f">
+                                    <label for="sec-name">"Secret name"</label>
+                                    <input
+                                        class="input"
+                                        id="sec-name"
+                                        placeholder="HF_TOKEN"
+                                        :value=$(sec_name_str.get())
+                                        @input=$(|e: Event| sec_name_str.set(e.target.value))
+                                    >
+                                </div>
+                                <div class="f">
+                                    <label for="sec-val">"Value"</label>
+                                    <input
+                                        class="input"
+                                        id="sec-val"
+                                        type="password"
+                                        placeholder="Paste secret value"
+                                        :value=$(sec_val_str.get())
+                                        @input=$(|e: Event| sec_val_str.set(e.target.value))
+                                    >
+                                </div>
+                            </div>
+                        </div>
+                        <div class="save" style="margin-top:4px">
+                            <button
+                                type="button"
+                                class="btn"
+                                @click=$(async |_e| {
+                                    let res = save_secret_proc(sec_name_str.get(), sec_val_str.get()).await;
+                                    if res.is_ok() {
+                                        secrets_rows.set(res.unwrap());
+                                        sec_name_str.set("".to_owned());
+                                        sec_val_str.set("".to_owned());
+                                        toast.set(Some("Secret saved in OS keyring.".to_owned()));
+                                    } else {
+                                        toast.set(Some(res.unwrap_err()));
+                                    }
+                                })
+                            >
+                                "Save secret"
+                            </button>
+                            <span class="state">"Select per template in Templates."</span>
+                        </div>
+                    </div>
                 </div>
             </div>
         </section>

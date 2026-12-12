@@ -85,7 +85,29 @@ async fn web_pages_and_api_lifecycle() {
         .await
         .unwrap();
     assert!(home_html.contains("colab-manager"));
-    assert!(home_html.contains("Running now"));
+    assert!(home_html.contains("Active machines"));
+
+    let tpl_browse_html = client
+        .get(format!("{base_url}/templates"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(tpl_browse_html.contains("+ New template"));
+    assert!(tpl_browse_html.contains("prof-grid"));
+
+    let tpl_edit_html = client
+        .get(format!("{base_url}/templates?id=workbench&edit=1"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(tpl_edit_html.contains("Typical startup time"));
+    assert!(tpl_edit_html.contains("Recent sessions"));
 
     // 2. JSON API status + sample usage
     state.sample_usage().await;
