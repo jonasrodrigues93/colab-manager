@@ -6,6 +6,7 @@ use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use cm_core::secrets::redact_credentials;
 use cm_core::{CmError, GpuTier, Result};
 use serde::Deserialize;
 use tokio::io::AsyncWriteExt;
@@ -181,7 +182,8 @@ impl CliColabClient {
         let stdout = String::from_utf8_lossy(&output.stdout).to_string();
         let stderr = String::from_utf8_lossy(&output.stderr).to_string();
         if !output.status.success() {
-            let combined = format!("{stdout}\n{stderr}").trim().to_owned();
+            // CLI errors can echo request URLs with runtime proxy tokens.
+            let combined = redact_credentials(format!("{stdout}\n{stderr}").trim());
             return Err(CmError::Colab(format!(
                 "colab {} failed ({}): {}",
                 args.join(" "),
@@ -235,14 +237,21 @@ impl CliColabClient {
         Ok(output)
     }
 
+    // `colab exec --timeout` is an *idle* limit (default 30 s without kernel
+    // output). Scripts write to log files and are silent, so disable it with
+    // `0`; the overall limit is `cmd_timeout`, enforced by `run_colab`.
     async fn exec_python_timeout(
         &self,
         session_name: &str,
         code: &str,
         cmd_timeout: Duration,
     ) -> Result<String> {
-        self.run_colab(&["exec", "-s", session_name], Some(code), cmd_timeout)
-            .await
+        self.run_colab(
+            &["exec", "-s", session_name, "--timeout", "0"],
+            Some(code),
+            cmd_timeout,
+        )
+        .await
     }
 
     fn read_endpoint_from_sessions_json(&self, session_name: &str) -> Result<String> {
@@ -390,8 +399,12 @@ impl ColabClient for CliColabClient {
     ) -> BoxFuture<'a, Result<String>> {
         Box::pin(async move {
             let payload = format!("%%bash\n{script}\n");
-            self.run_colab(&["exec", "-s", session_name], Some(&payload), timeout)
-                .await
+            self.run_colab(
+                &["exec", "-s", session_name, "--timeout", "0"],
+                Some(&payload),
+                timeout,
+            )
+            .await
         })
     }
 
@@ -468,7 +481,7 @@ impl ColabClient for CliColabClient {
                 return Err(CmError::Colab(format!(
                     "colab usage failed ({}): {}",
                     output.status,
-                    stdout.trim()
+                    redact_credentials(stdout.trim())
                 )));
             }
             let mut usage = parse_usage_output(&stdout)?;

@@ -1,6 +1,7 @@
 pub mod api;
 pub mod history;
 pub mod manager;
+pub mod secrets;
 pub mod settings;
 pub mod templates;
 pub mod ui_home;
@@ -87,13 +88,20 @@ async fn root_layout(cx: &Cx, slot: Slot<'_>) -> Result<impl View> {
         _ => "Daemon ready".to_owned(),
     };
 
+    let missing_secrets_count = snap
+        .as_ref()
+        .map(|s| s.missing_secrets.len())
+        .unwrap_or(0);
+
     let is_home = href!(page).is_current(cx);
     let is_templates = href!(templates::page).is_current(cx);
+    let is_secrets = href!(secrets::page).is_current(cx);
     let is_history = href!(history::page).is_current(cx);
     let is_settings = href!(settings::page).is_current(cx);
     let mode = prefetch_mode(cx);
     let home_attrs = link_attrs(cx, href!(page), mode);
     let templates_attrs = link_attrs(cx, href!(templates::page), mode);
+    let secrets_attrs = link_attrs(cx, href!(secrets::page), mode);
     let history_attrs = link_attrs(cx, href!(history::page), mode);
     let settings_attrs = link_attrs(cx, href!(settings::page), mode);
 
@@ -110,7 +118,7 @@ async fn root_layout(cx: &Cx, slot: Slot<'_>) -> Result<impl View> {
                     href="https://fonts.googleapis.com/css2?family=Figtree:wght@400..700&display=swap"
                     rel="stylesheet"
                 >
-                <link rel="stylesheet" href="/app.css?v=3">
+                <link rel="stylesheet" href="/app.css?v=4">
                 <script defer="" src=(href!(app_js))></script>
                 topcoat::runtime::script()
             </head>
@@ -134,6 +142,15 @@ async fn root_layout(cx: &Cx, slot: Slot<'_>) -> Result<impl View> {
                             "Templates"
                         </a>
                         <a
+                            (secrets_attrs)
+                            aria-current=(if is_secrets { "page" } else { "false" })
+                        >
+                            "Secrets"
+                            if missing_secrets_count > 0 {
+                                <span class="nav-badge">(missing_secrets_count)</span>
+                            }
+                        </a>
+                        <a
                             (history_attrs)
                             aria-current=(if is_history { "page" } else { "false" })
                         >
@@ -147,11 +164,11 @@ async fn root_layout(cx: &Cx, slot: Slot<'_>) -> Result<impl View> {
                         </a>
                     </nav>
                     <div class="top-right">
-                        <span class="hb-pill" title="If this computer goes quiet for 5 minutes, open machines turn themselves off.">
+                        <span class="hb-pill" title="If this computer goes quiet for 5 minutes, open pods turn themselves off.">
                             <span class=(if wd_ok { "dot" } else { "dot warn" }) aria-hidden="true"></span>
                             <span>(hb_text)</span>
                         </span>
-                        <a class="btn" href="/?start=1">"Start a machine"</a>
+                        <a class="btn" href="/?deploy=1">"+ Deploy pod"</a>
                     </div>
                 </header>
 
@@ -165,20 +182,38 @@ async fn root_layout(cx: &Cx, slot: Slot<'_>) -> Result<impl View> {
 
 #[topcoat::router::query_params(error = bad_request)]
 pub struct HomeQuery {
+    pub deploy: Option<String>,
     pub start: Option<String>,
-    /// Template to preselect in the start dialog.
+    /// Template to preselect in the deploy dialog.
     pub pick: Option<String>,
+    /// Pod ID whose detail drawer to expand initially.
+    pub pod: Option<String>,
 }
 
 #[page]
 pub async fn page(cx: &Cx) -> Result<impl View> {
     let query = query_params::<HomeQuery>(cx).ok();
-    let start_open = query
+    let deploy_open = query
         .as_ref()
-        .and_then(|q| q.start.as_deref().map(|v| v == "1" || v == "true"))
+        .and_then(|q| {
+            q.deploy
+                .as_deref()
+                .or(q.start.as_deref())
+                .map(|v| v == "1" || v == "true")
+        })
         .unwrap_or(false);
-    let pick = query.and_then(|q| q.pick.clone()).unwrap_or_default();
-    Ok(view! { home_page(initial_start_open: start_open, initial_pick: pick) })
+    let pick = query
+        .as_ref()
+        .and_then(|q| q.pick.clone())
+        .unwrap_or_default();
+    let open_pod = query.and_then(|q| q.pod.clone()).unwrap_or_default();
+    Ok(view! {
+        home_page(
+            initial_deploy_open: deploy_open,
+            initial_pick: pick,
+            initial_open_pod: open_pod,
+        )
+    })
 }
 
 struct CssResponse(&'static str);

@@ -7,8 +7,8 @@ use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::error::Result;
 use crate::models::{
-    DailyTemplateSpend, EventKind, EventRecord, GpuTier, Lease, SessionRecord, SessionState,
-    SetupPhase, SpendingLimits, Template, TemplateSpendSummary, UsageSample,
+    DailyTemplateSpend, EventKind, EventRecord, GpuTier, Lease, PodRecord, SessionRecord,
+    SessionState, SetupPhase, SpendingLimits, Template, TemplateSpendSummary, UsageSample,
 };
 
 #[derive(Clone)]
@@ -49,8 +49,19 @@ impl Database {
         let conn = self.conn.lock().unwrap();
         conn.execute_batch(
             "
+            CREATE TABLE IF NOT EXISTS pods (
+                id TEXT PRIMARY KEY,
+                template_id TEXT NOT NULL,
+                preferred_gpu TEXT NOT NULL,
+                local_port INTEGER NULL,
+                created_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_pods_template
+                ON pods(template_id);
+
             CREATE TABLE IF NOT EXISTS sessions (
                 id TEXT PRIMARY KEY,
+                pod_id TEXT NOT NULL DEFAULT '',
                 template_id TEXT NOT NULL,
                 colab_session_name TEXT NOT NULL,
                 endpoint TEXT,
@@ -93,6 +104,7 @@ impl Database {
             CREATE TABLE IF NOT EXISTS leases (
                 id TEXT PRIMARY KEY,
                 session_id TEXT NOT NULL,
+                pod_id TEXT NOT NULL DEFAULT '',
                 template_id TEXT NOT NULL,
                 owner TEXT NOT NULL,
                 acquired_at TEXT NOT NULL,
@@ -151,12 +163,28 @@ impl Database {
             }
         }
 
+        for table in ["sessions", "leases"] {
+            let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+            let cols: Vec<String> = stmt
+                .query_map([], |row| row.get::<_, String>(1))?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            if !cols.iter().any(|c| c == "pod_id") {
+                conn.execute_batch(&format!(
+                    "ALTER TABLE {table} ADD COLUMN pod_id TEXT NOT NULL DEFAULT '';"
+                ))?;
+            }
+        }
+
         conn.execute_batch(
             "
+            UPDATE sessions SET pod_id = template_id WHERE pod_id = '';
+            UPDATE leases SET pod_id = template_id WHERE pod_id = '';
             DROP INDEX IF EXISTS idx_sessions_profile_state;
             DROP INDEX IF EXISTS idx_setup_phases_profile;
             CREATE INDEX IF NOT EXISTS idx_sessions_template_state
                 ON sessions(template_id, state);
+            CREATE INDEX IF NOT EXISTS idx_sessions_pod_state
+                ON sessions(pod_id, state);
             CREATE INDEX IF NOT EXISTS idx_setup_phases_template
                 ON setup_phases(template_id, phase);
             ",
@@ -164,16 +192,104 @@ impl Database {
         Ok(())
     }
 
+    pub fn insert_pod(&self, pod: &PodRecord) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO pods (id, template_id, preferred_gpu, local_port, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![
+                pod.id,
+                pod.template_id,
+                pod.preferred_gpu.as_str(),
+                pod.local_port.map(i64::from),
+                pod.created_at.to_rfc3339(),
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn update_pod(&self, pod: &PodRecord) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE pods SET preferred_gpu = ?2, local_port = ?3 WHERE id = ?1",
+            params![
+                pod.id,
+                pod.preferred_gpu.as_str(),
+                pod.local_port.map(i64::from),
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_pod(&self, id: &str) -> Result<Option<PodRecord>> {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT p.id, p.template_id, p.preferred_gpu, p.local_port, p.created_at,
+                    COALESCE((SELECT SUM(s.spent_cu) FROM sessions s WHERE s.pod_id = p.id), 0.0)
+             FROM pods p
+             WHERE p.id = ?1",
+            params![id],
+            map_pod_row,
+        )
+        .optional()
+        .map_err(Into::into)
+    }
+
+    pub fn list_pods(&self) -> Result<Vec<PodRecord>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT p.id, p.template_id, p.preferred_gpu, p.local_port, p.created_at,
+                    COALESCE((SELECT SUM(s.spent_cu) FROM sessions s WHERE s.pod_id = p.id), 0.0)
+             FROM pods p
+             ORDER BY p.created_at ASC, p.id ASC",
+        )?;
+        let rows = stmt.query_map([], map_pod_row)?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn list_pods_for_template(&self, template_id: &str) -> Result<Vec<PodRecord>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT p.id, p.template_id, p.preferred_gpu, p.local_port, p.created_at,
+                    COALESCE((SELECT SUM(s.spent_cu) FROM sessions s WHERE s.pod_id = p.id), 0.0)
+             FROM pods p
+             WHERE p.template_id = ?1
+             ORDER BY p.created_at ASC, p.id ASC",
+        )?;
+        let rows = stmt.query_map(params![template_id], map_pod_row)?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn delete_pod(&self, id: &str) -> Result<bool> {
+        let conn = self.conn.lock().unwrap();
+        let affected = conn.execute("DELETE FROM pods WHERE id = ?1", params![id])?;
+        Ok(affected > 0)
+    }
+
     pub fn insert_session(&self, s: &SessionRecord) -> Result<()> {
+        let pod_id = if s.pod_id.is_empty() {
+            s.template_id.as_str()
+        } else {
+            s.pod_id.as_str()
+        };
         let conn = self.conn.lock().unwrap();
         conn.execute(
             "INSERT INTO sessions (
-                id, template_id, colab_session_name, endpoint, gpu, state,
+                id, pod_id, template_id, colab_session_name, endpoint, gpu, state,
                 current_phase, phase_started_at, started_at, ready_at, stopped_at,
                 last_use_at, extended_until, spent_cu, stop_reason, error_message, initiator
-            ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17)",
+            ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18)",
             params![
                 s.id,
+                pod_id,
                 s.template_id,
                 s.colab_session_name,
                 s.endpoint,
@@ -234,7 +350,7 @@ impl Database {
     pub fn active_sessions(&self) -> Result<Vec<SessionRecord>> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
-            "SELECT id, template_id, colab_session_name, endpoint, gpu, state,
+            "SELECT id, pod_id, template_id, colab_session_name, endpoint, gpu, state,
                     current_phase, phase_started_at, started_at, ready_at, stopped_at,
                     last_use_at, extended_until, spent_cu, stop_reason, error_message, initiator
              FROM sessions
@@ -252,7 +368,7 @@ impl Database {
     pub fn last_finished_session(&self, template_id: &str) -> Result<Option<SessionRecord>> {
         let conn = self.conn.lock().unwrap();
         conn.query_row(
-            "SELECT id, template_id, colab_session_name, endpoint, gpu, state,
+            "SELECT id, pod_id, template_id, colab_session_name, endpoint, gpu, state,
                     current_phase, phase_started_at, started_at, ready_at, stopped_at,
                     last_use_at, extended_until, spent_cu, stop_reason, error_message, initiator
              FROM sessions
@@ -260,6 +376,23 @@ impl Database {
              ORDER BY started_at DESC
              LIMIT 1",
             params![template_id],
+            map_session_row,
+        )
+        .optional()
+        .map_err(Into::into)
+    }
+
+    pub fn last_finished_session_for_pod(&self, pod_id: &str) -> Result<Option<SessionRecord>> {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT id, pod_id, template_id, colab_session_name, endpoint, gpu, state,
+                    current_phase, phase_started_at, started_at, ready_at, stopped_at,
+                    last_use_at, extended_until, spent_cu, stop_reason, error_message, initiator
+             FROM sessions
+             WHERE pod_id = ?1 AND state IN ('stopped','failed','lost')
+             ORDER BY started_at DESC
+             LIMIT 1",
+            params![pod_id],
             map_session_row,
         )
         .optional()
@@ -283,6 +416,23 @@ impl Database {
         Ok(count.max(0) as usize)
     }
 
+    pub fn count_recent_lost_sessions_for_pod(
+        &self,
+        pod_id: &str,
+        since: DateTime<Utc>,
+    ) -> Result<usize> {
+        let conn = self.conn.lock().unwrap();
+        let count: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM sessions
+             WHERE pod_id = ?1
+               AND state = 'lost'
+               AND COALESCE(stopped_at, started_at) >= ?2",
+            params![pod_id, since.to_rfc3339()],
+            |row| row.get(0),
+        )?;
+        Ok(count.max(0) as usize)
+    }
+
     pub fn recent_sessions_for_template(
         &self,
         template_id: &str,
@@ -290,7 +440,7 @@ impl Database {
     ) -> Result<Vec<SessionRecord>> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
-            "SELECT id, template_id, colab_session_name, endpoint, gpu, state,
+            "SELECT id, pod_id, template_id, colab_session_name, endpoint, gpu, state,
                     current_phase, phase_started_at, started_at, ready_at, stopped_at,
                     last_use_at, extended_until, spent_cu, stop_reason, error_message, initiator
              FROM sessions
@@ -457,13 +607,19 @@ impl Database {
     }
 
     pub fn acquire_lease(&self, lease: &Lease) -> Result<()> {
+        let pod_id = if lease.pod_id.is_empty() {
+            lease.template_id.as_str()
+        } else {
+            lease.pod_id.as_str()
+        };
         let conn = self.conn.lock().unwrap();
         conn.execute(
-            "INSERT INTO leases (id, session_id, template_id, owner, acquired_at, expires_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            "INSERT INTO leases (id, session_id, pod_id, template_id, owner, acquired_at, expires_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
             params![
                 lease.id,
                 lease.session_id,
+                pod_id,
                 lease.template_id,
                 lease.owner,
                 lease.acquired_at.to_rfc3339(),
@@ -495,22 +651,11 @@ impl Database {
             return Ok(None);
         }
         conn.query_row(
-            "SELECT id, session_id, template_id, owner, acquired_at, expires_at
+            "SELECT id, session_id, pod_id, template_id, owner, acquired_at, expires_at
              FROM leases
              WHERE id = ?1",
             params![lease_id],
-            |row| {
-                let acq: String = row.get(4)?;
-                let exp: String = row.get(5)?;
-                Ok(Lease {
-                    id: row.get(0)?,
-                    session_id: row.get(1)?,
-                    template_id: row.get(2)?,
-                    owner: row.get(3)?,
-                    acquired_at: parse_dt(&acq),
-                    expires_at: parse_dt(&exp),
-                })
-            },
+            map_lease_row,
         )
         .optional()
         .map_err(Into::into)
@@ -530,22 +675,11 @@ impl Database {
         let conn = self.conn.lock().unwrap();
         conn.execute("DELETE FROM leases WHERE expires_at <= ?1", params![now])?;
         let mut stmt = conn.prepare(
-            "SELECT id, session_id, template_id, owner, acquired_at, expires_at
+            "SELECT id, session_id, pod_id, template_id, owner, acquired_at, expires_at
              FROM leases
              ORDER BY acquired_at ASC",
         )?;
-        let rows = stmt.query_map([], |row| {
-            let acq: String = row.get(4)?;
-            let exp: String = row.get(5)?;
-            Ok(Lease {
-                id: row.get(0)?,
-                session_id: row.get(1)?,
-                template_id: row.get(2)?,
-                owner: row.get(3)?,
-                acquired_at: parse_dt(&acq),
-                expires_at: parse_dt(&exp),
-            })
-        })?;
+        let rows = stmt.query_map([], map_lease_row)?;
         let mut out = Vec::new();
         for r in rows {
             out.push(r?);
@@ -560,6 +694,9 @@ impl Database {
         title: &str,
         detail: &str,
     ) -> Result<()> {
+        // Event text is shown in the UI and API: never store credentials.
+        let title = &crate::secrets::redact_credentials(title);
+        let detail = &crate::secrets::redact_credentials(detail);
         let conn = self.conn.lock().unwrap();
         conn.execute(
             "INSERT INTO events (ts, kind, template_id, title, detail)
@@ -751,22 +888,65 @@ impl Database {
     }
 }
 
+fn map_pod_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<PodRecord> {
+    let gpu_s: String = row.get(2)?;
+    let port_i: Option<i64> = row.get(3)?;
+    let created: String = row.get(4)?;
+    Ok(PodRecord {
+        id: row.get(0)?,
+        template_id: row.get(1)?,
+        preferred_gpu: GpuTier::parse(&gpu_s).unwrap_or(GpuTier::Cpu),
+        local_port: port_i.and_then(|p| u16::try_from(p).ok()),
+        created_at: parse_dt(&created),
+        total_spent_cu: row.get(5)?,
+    })
+}
+
+fn map_lease_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Lease> {
+    let pod_id_raw: String = row.get(2)?;
+    let template_id: String = row.get(3)?;
+    let pod_id = if pod_id_raw.is_empty() {
+        template_id.clone()
+    } else {
+        pod_id_raw
+    };
+    let acq: String = row.get(5)?;
+    let exp: String = row.get(6)?;
+    Ok(Lease {
+        id: row.get(0)?,
+        session_id: row.get(1)?,
+        pod_id,
+        template_id,
+        owner: row.get(4)?,
+        acquired_at: parse_dt(&acq),
+        expires_at: parse_dt(&exp),
+    })
+}
+
 fn map_session_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<SessionRecord> {
-    let gpu_s: String = row.get(4)?;
-    let state_s: String = row.get(5)?;
-    let phase_s: Option<String> = row.get(6)?;
-    let phase_started: Option<String> = row.get(7)?;
-    let started: String = row.get(8)?;
-    let ready: Option<String> = row.get(9)?;
-    let stopped: Option<String> = row.get(10)?;
-    let last_use: String = row.get(11)?;
-    let extended: Option<String> = row.get(12)?;
+    let pod_id_raw: String = row.get(1)?;
+    let template_id: String = row.get(2)?;
+    let pod_id = if pod_id_raw.is_empty() {
+        template_id.clone()
+    } else {
+        pod_id_raw
+    };
+    let gpu_s: String = row.get(5)?;
+    let state_s: String = row.get(6)?;
+    let phase_s: Option<String> = row.get(7)?;
+    let phase_started: Option<String> = row.get(8)?;
+    let started: String = row.get(9)?;
+    let ready: Option<String> = row.get(10)?;
+    let stopped: Option<String> = row.get(11)?;
+    let last_use: String = row.get(12)?;
+    let extended: Option<String> = row.get(13)?;
 
     Ok(SessionRecord {
         id: row.get(0)?,
-        template_id: row.get(1)?,
-        colab_session_name: row.get(2)?,
-        endpoint: row.get(3)?,
+        pod_id,
+        template_id,
+        colab_session_name: row.get(3)?,
+        endpoint: row.get(4)?,
         gpu: GpuTier::parse(&gpu_s).unwrap_or(GpuTier::Cpu),
         state: SessionState::parse(&state_s),
         current_phase: phase_s.as_deref().and_then(SetupPhase::parse),
@@ -776,10 +956,10 @@ fn map_session_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<SessionRecord> {
         stopped_at: stopped.as_deref().map(parse_dt),
         last_use_at: parse_dt(&last_use),
         extended_until: extended.as_deref().map(parse_dt),
-        spent_cu: row.get(13)?,
-        stop_reason: row.get(14)?,
-        error_message: row.get(15)?,
-        initiator: row.get(16)?,
+        spent_cu: row.get(14)?,
+        stop_reason: row.get(15)?,
+        error_message: row.get(16)?,
+        initiator: row.get(17)?,
     })
 }
 
@@ -913,6 +1093,7 @@ mod tests {
         let lease = Lease {
             id: "l-active".to_owned(),
             session_id: "s1".to_owned(),
+            pod_id: "chat-brain".to_owned(),
             template_id: "chat-brain".to_owned(),
             owner: "attach:1".to_owned(),
             acquired_at: now,
@@ -929,6 +1110,7 @@ mod tests {
         let expired_lease = Lease {
             id: "l-expired".to_owned(),
             session_id: "s1".to_owned(),
+            pod_id: "chat-brain".to_owned(),
             template_id: "chat-brain".to_owned(),
             owner: "attach:2".to_owned(),
             acquired_at: now - chrono::Duration::seconds(120),

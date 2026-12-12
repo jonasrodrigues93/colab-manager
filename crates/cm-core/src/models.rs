@@ -325,10 +325,44 @@ impl SetupPhase {
     }
 }
 
+/// Validate a pod ID slug (`^[a-z0-9][a-z0-9-]{0,39}$`).
+pub fn validate_pod_id(id: &str) -> crate::Result<()> {
+    let valid = !id.is_empty()
+        && id.len() <= 40
+        && id
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
+        && id
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-');
+    if !valid {
+        return Err(crate::CmError::InvalidPodId(id.to_owned()));
+    }
+    Ok(())
+}
+
+/// Persistent pod instance deployed from a [`Template`].
+///
+/// While off, no Colab VM exists and no credits are spent, but the pod's
+/// local backup folder, preferred GPU, and allocated local port persist.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PodRecord {
+    pub id: String,
+    pub template_id: String,
+    pub preferred_gpu: GpuTier,
+    pub local_port: Option<u16>,
+    pub created_at: DateTime<Utc>,
+    #[serde(default)]
+    pub total_spent_cu: f64,
+}
+
 /// Persistent session record stored in SQLite.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SessionRecord {
     pub id: String,
+    #[serde(default)]
+    pub pod_id: String,
     pub template_id: String,
     pub colab_session_name: String,
     pub endpoint: Option<String>,
@@ -352,6 +386,8 @@ pub struct SessionRecord {
 pub struct Lease {
     pub id: String,
     pub session_id: String,
+    #[serde(default)]
+    pub pod_id: String,
     pub template_id: String,
     pub owner: String,
     pub acquired_at: DateTime<Utc>,
@@ -463,6 +499,34 @@ pub struct WatchdogStatus {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PodView {
+    pub pod: PodRecord,
+    pub template: Template,
+    pub active_session: Option<SessionRecord>,
+    pub leases: Vec<Lease>,
+    pub last_used_label: Option<String>,
+    pub recent_logs: Vec<String>,
+    pub typical_phases_secs: [u64; 4],
+    #[serde(default)]
+    pub last_backup_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub last_backup_bytes: Option<u64>,
+    #[serde(default)]
+    pub last_outcome: Option<SessionState>,
+    #[serde(default)]
+    pub last_stop_reason: Option<String>,
+}
+
+impl PodView {
+    pub fn endpoint_url(&self) -> Option<String> {
+        self.pod
+            .local_port
+            .or(self.template.contract.local_port)
+            .map(|p| format!("http://127.0.0.1:{p}"))
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TemplateView {
     pub template: Template,
     pub active_session: Option<SessionRecord>,
@@ -478,6 +542,10 @@ pub struct TemplateView {
     pub last_outcome: Option<SessionState>,
     #[serde(default)]
     pub last_stop_reason: Option<String>,
+    #[serde(default)]
+    pub pod_count: usize,
+    #[serde(default)]
+    pub running_pod_count: usize,
 }
 
 /// Unified daemon state returned by `/api/v1/status` and consumed by UI + CLI.
@@ -501,7 +569,13 @@ pub struct StatusSnapshot {
     pub eligible_gpus: Option<Vec<GpuTier>>,
     pub limits: SpendingLimits,
     pub watchdog: WatchdogStatus,
+    #[serde(default)]
+    pub pods: Vec<PodView>,
     pub templates: Vec<TemplateView>,
+    #[serde(default)]
+    pub secrets_count: usize,
+    #[serde(default)]
+    pub missing_secrets: Vec<String>,
 }
 
 /// History payload for the History page and `/api/v1/history`.

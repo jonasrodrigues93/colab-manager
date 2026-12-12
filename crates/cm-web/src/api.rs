@@ -3,8 +3,8 @@ use std::sync::Arc;
 use cm_core::secrets::SecretInfo;
 use cm_core::templates::ScriptKind;
 use cm_core::{
-    CmError, EventKind, GpuTier, HistorySnapshot, Lease, SessionRecord, SpendingLimits,
-    StatusSnapshot, Template,
+    CmError, EventKind, GpuTier, HistorySnapshot, Lease, PodRecord, PodView, SessionRecord,
+    SpendingLimits, StatusSnapshot, Template,
 };
 use futures_core::Stream;
 use futures_util::stream;
@@ -32,13 +32,17 @@ pub struct ApiErrorBody {
 
 fn api_err(err: CmError) -> topcoat::Error {
     match err {
-        CmError::TemplateNotFound(_) | CmError::SessionNotActive(_) | CmError::NotFound(_) => {
-            not_found().into()
-        }
+        CmError::TemplateNotFound(_)
+        | CmError::PodNotFound(_)
+        | CmError::SessionNotActive(_)
+        | CmError::NotFound(_) => not_found().into(),
         CmError::InvalidTemplateId(msg)
+        | CmError::InvalidPodId(msg)
         | CmError::Validation(msg)
         | CmError::TemplateAlreadyExists(msg)
-        | CmError::SessionAlreadyActive(msg) => bad_request(msg).into(),
+        | CmError::PodAlreadyExists(msg)
+        | CmError::SessionAlreadyActive(msg)
+        | CmError::Conflict(msg) => bad_request(msg).into(),
         CmError::SecretNotFound(name) => bad_request(format!("missing secret '{name}'")).into(),
         CmError::BudgetBlocked(msg) => bad_request(format!("BUDGET_BLOCKED: {msg}")).into(),
         other => other.into(),
@@ -191,11 +195,203 @@ pub async fn update_template(
 }
 
 #[route(DELETE "/api/v1/templates/{id}")]
-pub async fn delete_template(cx: &Cx) -> Result<Json<OkResponse>> {
+pub async fn delete_template(cx: &Cx) -> Result<Response> {
     let mgr = context::<Arc<ManagerState>>(cx);
     let tid = id(cx);
-    mgr.remove_template(tid).map_err(api_err)?;
-    Ok(Json(OkResponse { ok: true }))
+    match mgr.remove_template(tid) {
+        Ok(()) => Json(OkResponse { ok: true }).into_response(cx),
+        Err(CmError::Conflict(msg)) => json_error_response(StatusCode::CONFLICT, "CONFLICT", msg),
+        Err(CmError::SessionAlreadyActive(msg)) => {
+            json_error_response(StatusCode::CONFLICT, "ALREADY_ACTIVE", msg)
+        }
+        Err(e) => Err(api_err(e)),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+pub struct CreatePodRequest {
+    pub template_id: String,
+    #[serde(default, alias = "id")]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub gpu: Option<String>,
+    #[serde(default = "default_true")]
+    pub start: bool,
+    #[serde(default = "default_initiator")]
+    pub initiator: String,
+    #[serde(default)]
+    pub lease_owner: Option<String>,
+    #[serde(default = "default_lease_ttl")]
+    pub lease_ttl_secs: u64,
+    #[serde(default)]
+    pub no_restore: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Serialize)]
+pub struct DeployPodResponse {
+    pub pod: PodRecord,
+    pub session: Option<SessionRecord>,
+}
+
+fn parse_optional_gpu(raw: Option<&str>) -> std::result::Result<Option<GpuTier>, String> {
+    match raw.map(str::trim).filter(|g| !g.is_empty()) {
+        None => Ok(None),
+        Some(g) => GpuTier::parse(g)
+            .map(Some)
+            .ok_or_else(|| format!("unknown GPU '{g}' (use t4, l4, g4, a100, h100 or cpu)")),
+    }
+}
+
+#[route(GET "/api/v1/pods")]
+pub async fn list_pods(cx: &Cx) -> Result<Json<Vec<PodView>>> {
+    let mgr = context::<Arc<ManagerState>>(cx);
+    let snap = mgr.snapshot().map_err(api_err)?;
+    Ok(Json(snap.pods))
+}
+
+#[route(GET "/api/v1/pods/{id}")]
+pub async fn get_pod(cx: &Cx) -> Result<Json<PodView>> {
+    let mgr = context::<Arc<ManagerState>>(cx);
+    let pid = id(cx);
+    let snap = mgr.snapshot().map_err(api_err)?;
+    let pv = snap
+        .pods
+        .into_iter()
+        .find(|p| p.pod.id == pid)
+        .ok_or_else(not_found)?;
+    Ok(Json(pv))
+}
+
+#[route(POST "/api/v1/pods")]
+pub async fn create_pod(cx: &Cx, Json(req): Json<CreatePodRequest>) -> Result<Response> {
+    let mgr = context::<Arc<ManagerState>>(cx);
+    let gpu = match parse_optional_gpu(req.gpu.as_deref()) {
+        Ok(g) => g,
+        Err(msg) => return json_error_response(StatusCode::BAD_REQUEST, "VALIDATION", msg),
+    };
+    if req.start {
+        match mgr
+            .deploy_pod(
+                &req.template_id,
+                req.name.as_deref(),
+                gpu,
+                &req.initiator,
+                req.lease_owner,
+                req.lease_ttl_secs,
+                req.no_restore,
+            )
+            .await
+        {
+            Ok((pod, session)) => Json(DeployPodResponse {
+                pod,
+                session: Some(session),
+            })
+            .into_response(cx),
+            Err(CmError::BudgetBlocked(msg)) => {
+                json_error_response(StatusCode::PAYMENT_REQUIRED, "BUDGET_BLOCKED", msg)
+            }
+            Err(CmError::PodAlreadyExists(msg)) => {
+                json_error_response(StatusCode::CONFLICT, "ALREADY_EXISTS", msg)
+            }
+            Err(CmError::Validation(msg)) | Err(CmError::InvalidPodId(msg)) => {
+                json_error_response(StatusCode::BAD_REQUEST, "VALIDATION", msg)
+            }
+            Err(CmError::SecretNotFound(name)) => json_error_response(
+                StatusCode::BAD_REQUEST,
+                "SECRET_NOT_FOUND",
+                format!("missing secret '{name}'"),
+            ),
+            Err(e) => Err(api_err(e)),
+        }
+    } else {
+        match mgr.create_pod(&req.template_id, req.name.as_deref(), gpu) {
+            Ok(pod) => Json(DeployPodResponse { pod, session: None }).into_response(cx),
+            Err(CmError::PodAlreadyExists(msg)) => {
+                json_error_response(StatusCode::CONFLICT, "ALREADY_EXISTS", msg)
+            }
+            Err(CmError::Validation(msg)) | Err(CmError::InvalidPodId(msg)) => {
+                json_error_response(StatusCode::BAD_REQUEST, "VALIDATION", msg)
+            }
+            Err(e) => Err(api_err(e)),
+        }
+    }
+}
+
+#[route(POST "/api/v1/pods/{id}/start")]
+pub async fn pod_start(cx: &Cx, body: Option<Json<StartRequest>>) -> Result<Response> {
+    let mgr = context::<Arc<ManagerState>>(cx);
+    let pid = id(cx);
+    let req = body.map(|b| b.0).unwrap_or(StartRequest {
+        initiator: "cli".to_owned(),
+        lease_owner: None,
+        lease_ttl_secs: 3600,
+        no_restore: false,
+        gpu: None,
+    });
+    let gpu = match parse_optional_gpu(req.gpu.as_deref()) {
+        Ok(g) => g,
+        Err(msg) => return json_error_response(StatusCode::BAD_REQUEST, "VALIDATION", msg),
+    };
+    match mgr
+        .start_pod(
+            pid,
+            &req.initiator,
+            gpu,
+            req.lease_owner,
+            req.lease_ttl_secs,
+            req.no_restore,
+        )
+        .await
+    {
+        Ok(sess) => Json(sess).into_response(cx),
+        Err(CmError::BudgetBlocked(msg)) => {
+            json_error_response(StatusCode::PAYMENT_REQUIRED, "BUDGET_BLOCKED", msg)
+        }
+        Err(CmError::SessionAlreadyActive(msg)) => {
+            json_error_response(StatusCode::CONFLICT, "ALREADY_ACTIVE", msg)
+        }
+        Err(CmError::Validation(msg)) => {
+            json_error_response(StatusCode::BAD_REQUEST, "VALIDATION", msg)
+        }
+        Err(CmError::SecretNotFound(name)) => json_error_response(
+            StatusCode::BAD_REQUEST,
+            "SECRET_NOT_FOUND",
+            format!("missing secret '{name}'"),
+        ),
+        Err(e) => Err(api_err(e)),
+    }
+}
+
+#[route(POST "/api/v1/pods/{id}/stop")]
+pub async fn pod_stop(cx: &Cx, body: Option<Json<StopRequest>>) -> Result<Json<SessionRecord>> {
+    let mgr = context::<Arc<ManagerState>>(cx);
+    let pid = id(cx);
+    let req = body.map(|b| b.0).unwrap_or(StopRequest {
+        reason: "Stopped via API".to_owned(),
+    });
+    let sess = mgr
+        .stop_pod(pid, &req.reason, EventKind::You)
+        .await
+        .map_err(api_err)?;
+    Ok(Json(sess))
+}
+
+#[route(DELETE "/api/v1/pods/{id}")]
+pub async fn delete_pod(cx: &Cx) -> Result<Response> {
+    let mgr = context::<Arc<ManagerState>>(cx);
+    let pid = id(cx);
+    match mgr.delete_pod(pid) {
+        Ok(()) => Json(OkResponse { ok: true }).into_response(cx),
+        Err(CmError::Conflict(msg)) => json_error_response(StatusCode::CONFLICT, "CONFLICT", msg),
+        Err(CmError::PodNotFound(msg)) => {
+            json_error_response(StatusCode::NOT_FOUND, "NOT_FOUND", msg)
+        }
+        Err(e) => Err(api_err(e)),
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -248,6 +444,8 @@ pub async fn put_template_script(
 #[derive(Debug, Deserialize)]
 pub struct SetSecretRequest {
     pub value: String,
+    #[serde(default)]
+    pub templates: Option<Vec<String>>,
 }
 
 #[route(GET "/api/v1/secrets")]
@@ -261,7 +459,7 @@ pub async fn list_secrets(cx: &Cx) -> Result<Json<Vec<SecretInfo>>> {
 pub async fn put_secret(cx: &Cx, Json(req): Json<SetSecretRequest>) -> Result<Response> {
     let mgr = context::<Arc<ManagerState>>(cx);
     let sec_name = name(cx);
-    match mgr.set_secret(sec_name, &req.value) {
+    match mgr.set_secret_with_templates(sec_name, &req.value, req.templates) {
         Ok(()) => Ok(Response::builder()
             .status(StatusCode::NO_CONTENT)
             .body(Body::empty())?),

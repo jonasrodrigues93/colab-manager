@@ -6,8 +6,8 @@ use clap::{Parser, Subcommand};
 use cm_core::budget::{format_duration_secs, format_rate};
 use cm_core::secrets::SecretInfo;
 use cm_core::{
-    AppPaths, GpuTier, Lease, OnLost, ServiceContract, ServiceKind, SessionRecord, SessionState,
-    SpendingLimits, StatusSnapshot, Template, TemplateView,
+    AppPaths, GpuTier, Lease, OnLost, PodView, ServiceContract, ServiceKind, SessionRecord,
+    SessionState, SpendingLimits, StatusSnapshot, Template, TemplateView,
 };
 use futures_util::StreamExt;
 use reqwest::{Client, StatusCode};
@@ -120,6 +120,11 @@ enum Commands {
     Template {
         #[command(subcommand)]
         action: Box<TemplateAction>,
+    },
+    /// Manage persistent pods deployed from templates
+    Pod {
+        #[command(subcommand)]
+        action: Box<PodAction>,
     },
     /// Manage secrets stored in the OS keyring
     Secret {
@@ -270,9 +275,90 @@ enum TemplateAction {
 }
 
 #[derive(Debug, Subcommand)]
+enum PodAction {
+    /// List all pods (running and stopped)
+    List,
+    /// Deploy a new pod from a template
+    Create {
+        /// Template ID to deploy from
+        template: String,
+        /// Optional custom pod ID slug (defaults to template ID or <template>-N)
+        #[arg(long)]
+        name: Option<String>,
+        /// GPU to start on; must be one the template supports
+        #[arg(long)]
+        gpu: Option<String>,
+        /// Create the pod record without starting it immediately
+        #[arg(long)]
+        no_start: bool,
+        /// Wait until the pod passes its health check
+        #[arg(long)]
+        wait: bool,
+        /// Timeout in seconds when --wait is set
+        #[arg(long, default_value_t = 600)]
+        timeout: u64,
+        /// Acquire a lease immediately for this owner
+        #[arg(long)]
+        lease: Option<String>,
+        /// Lease TTL in seconds
+        #[arg(long, default_value_t = 3600)]
+        ttl: u64,
+        /// Caller identity shown in history
+        #[arg(long, default_value = "cli")]
+        initiator: String,
+        /// Skip restoring user_folders backup on start
+        #[arg(long)]
+        no_restore: bool,
+    },
+    /// Start an existing stopped pod
+    Start {
+        /// Pod ID
+        pod: String,
+        /// GPU to start on; defaults to the pod's last GPU if supported
+        #[arg(long)]
+        gpu: Option<String>,
+        /// Wait until the pod passes its health check
+        #[arg(long)]
+        wait: bool,
+        /// Timeout in seconds when --wait is set
+        #[arg(long, default_value_t = 600)]
+        timeout: u64,
+        /// Acquire a lease immediately for this owner
+        #[arg(long)]
+        lease: Option<String>,
+        /// Lease TTL in seconds
+        #[arg(long, default_value_t = 3600)]
+        ttl: u64,
+        /// Caller identity shown in history
+        #[arg(long, default_value = "cli")]
+        initiator: String,
+        /// Skip restoring user_folders backup on start
+        #[arg(long)]
+        no_restore: bool,
+    },
+    /// Stop a running pod (keeps saved files so it can be started again)
+    Stop {
+        /// Pod ID
+        pod: String,
+        #[arg(long, default_value = "Stopped via cm pod stop")]
+        reason: String,
+    },
+    /// Delete a stopped pod and its saved backup files (leaves template intact)
+    Delete {
+        /// Pod ID
+        pod: String,
+    },
+}
+
+#[derive(Debug, Subcommand)]
 enum SecretAction {
     /// Store or update a secret in the OS keyring (reads value from stdin)
-    Set { name: String },
+    Set {
+        name: String,
+        /// Optional template IDs that should receive this secret (repeatable)
+        #[arg(long = "template")]
+        template: Vec<String>,
+    },
     /// List secret names and templates using them
     List,
     /// Remove a secret from the OS keyring
@@ -463,9 +549,14 @@ async fn run(cli: Cli) -> Result<u8, CliFailure> {
             if cli.json {
                 print_json(&sess);
             } else {
+                let label = if sess.pod_id.is_empty() {
+                    sess.template_id.as_str()
+                } else {
+                    sess.pod_id.as_str()
+                };
                 println!(
                     "started {} (session {}, state={})",
-                    sess.template_id,
+                    label,
                     sess.colab_session_name,
                     sess.state.as_str()
                 );
@@ -484,10 +575,12 @@ async fn run(cli: Cli) -> Result<u8, CliFailure> {
             if cli.json {
                 print_json(&sess);
             } else {
-                println!(
-                    "stopped {} ({:.1} credits spent)",
-                    sess.template_id, sess.spent_cu
-                );
+                let label = if sess.pod_id.is_empty() {
+                    sess.template_id.as_str()
+                } else {
+                    sess.pod_id.as_str()
+                };
+                println!("stopped {} ({:.1} credits spent)", label, sess.spent_cu);
             }
             Ok(EXIT_OK)
         }
@@ -600,23 +693,35 @@ async fn run(cli: Cli) -> Result<u8, CliFailure> {
             if cli.json {
                 print_json(&sess);
             } else {
-                println!("extended {} by {} minutes", sess.template_id, minutes);
+                let label = if sess.pod_id.is_empty() {
+                    sess.template_id.as_str()
+                } else {
+                    sess.pod_id.as_str()
+                };
+                println!("extended {} by {} minutes", label, minutes);
             }
             Ok(EXIT_OK)
         }
 
         Commands::Status { template } => {
             let snap: StatusSnapshot = fetch_status(&http, &base_url).await?;
-            if let Some(tid) = template {
-                let tv = snap
-                    .templates
-                    .into_iter()
-                    .find(|t| t.template.id == tid)
-                    .ok_or_else(|| CliFailure::usage(format!("template '{tid}' not found")))?;
-                if cli.json {
-                    print_json(&tv);
+            if let Some(id) = template {
+                if let Some(pv) = snap.pods.iter().find(|p| p.pod.id == id) {
+                    if cli.json {
+                        print_json(pv);
+                    } else {
+                        print_pod_status(pv);
+                    }
+                } else if let Some(tv) = snap.templates.into_iter().find(|t| t.template.id == id) {
+                    if cli.json {
+                        print_json(&tv);
+                    } else {
+                        print_template_status(&tv);
+                    }
                 } else {
-                    print_template_status(&tv);
+                    return Err(CliFailure::usage(format!(
+                        "pod or template '{id}' not found"
+                    )));
                 }
             } else if cli.json {
                 print_json(&snap);
@@ -635,8 +740,18 @@ async fn run(cli: Cli) -> Result<u8, CliFailure> {
                 if let Some(ref err) = snap.usage_error {
                     println!("Colab usage error: {err}");
                 }
-                for tv in &snap.templates {
-                    print_template_status(tv);
+                if !snap.missing_secrets.is_empty() {
+                    println!("Missing secrets: {}", snap.missing_secrets.join(", "));
+                }
+                if !snap.pods.is_empty() {
+                    println!("Pods:");
+                    for pv in &snap.pods {
+                        print_pod_status(pv);
+                    }
+                } else {
+                    for tv in &snap.templates {
+                        print_template_status(tv);
+                    }
                 }
             }
             Ok(EXIT_OK)
@@ -1034,8 +1149,157 @@ async fn run(cli: Cli) -> Result<u8, CliFailure> {
             }
         },
 
+        Commands::Pod { action } => match *action {
+            PodAction::List => {
+                ensure_daemon_running(&http, &base_url, &paths).await?;
+                let resp = http
+                    .get(format!("{base_url}/api/v1/pods"))
+                    .send()
+                    .await
+                    .map_err(|e| CliFailure::runtime(e.to_string()))?;
+                let pods: Vec<PodView> = decode_response(resp).await?;
+                if cli.json {
+                    print_json(&pods);
+                } else if pods.is_empty() {
+                    println!("no pods deployed");
+                } else {
+                    for pv in &pods {
+                        print_pod_status(pv);
+                    }
+                }
+                Ok(EXIT_OK)
+            }
+            PodAction::Create {
+                template,
+                name,
+                gpu,
+                no_start,
+                wait,
+                timeout,
+                lease,
+                ttl,
+                initiator,
+                no_restore,
+            } => {
+                ensure_daemon_running(&http, &base_url, &paths).await?;
+                let resp = http
+                    .post(format!("{base_url}/api/v1/pods"))
+                    .json(&json!({
+                        "template_id": template,
+                        "name": name,
+                        "gpu": gpu,
+                        "start": !no_start,
+                        "initiator": initiator,
+                        "lease_owner": lease,
+                        "lease_ttl_secs": ttl,
+                        "no_restore": no_restore,
+                    }))
+                    .send()
+                    .await
+                    .map_err(|e| CliFailure::runtime(e.to_string()))?;
+                let val: serde_json::Value = decode_response(resp).await?;
+                let pod_id = val
+                    .get("pod")
+                    .and_then(|p| p.get("id"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or(&template)
+                    .to_owned();
+                if wait && !no_start {
+                    return wait_until_ready(&http, &base_url, &pod_id, timeout, cli.json).await;
+                }
+                if cli.json {
+                    print_json(&val);
+                } else if no_start {
+                    println!("created stopped pod '{pod_id}' from template '{template}'");
+                } else {
+                    let state = val
+                        .get("session")
+                        .and_then(|s| s.get("state"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("starting");
+                    let port_str = val
+                        .get("pod")
+                        .and_then(|p| p.get("local_port"))
+                        .and_then(|v| v.as_u64())
+                        .map(|p| format!(" port=:{p}"))
+                        .unwrap_or_default();
+                    println!(
+                        "deployed pod '{pod_id}' from '{template}' (state={state}{port_str})"
+                    );
+                }
+                Ok(EXIT_OK)
+            }
+            PodAction::Start {
+                pod,
+                gpu,
+                wait,
+                timeout,
+                lease,
+                ttl,
+                initiator,
+                no_restore,
+            } => {
+                ensure_daemon_running(&http, &base_url, &paths).await?;
+                let resp = http
+                    .post(format!("{base_url}/api/v1/pods/{pod}/start"))
+                    .json(&json!({
+                        "initiator": initiator,
+                        "lease_owner": lease,
+                        "lease_ttl_secs": ttl,
+                        "no_restore": no_restore,
+                        "gpu": gpu,
+                    }))
+                    .send()
+                    .await
+                    .map_err(|e| CliFailure::runtime(e.to_string()))?;
+                let sess: SessionRecord = decode_response(resp).await?;
+                if wait {
+                    return wait_until_ready(&http, &base_url, &pod, timeout, cli.json).await;
+                }
+                if cli.json {
+                    print_json(&sess);
+                } else {
+                    println!(
+                        "started pod '{pod}' (session {}, state={})",
+                        sess.colab_session_name,
+                        sess.state.as_str()
+                    );
+                }
+                Ok(EXIT_OK)
+            }
+            PodAction::Stop { pod, reason } => {
+                let resp = http
+                    .post(format!("{base_url}/api/v1/pods/{pod}/stop"))
+                    .json(&json!({ "reason": reason }))
+                    .send()
+                    .await
+                    .map_err(|e| CliFailure::runtime(e.to_string()))?;
+                let sess: SessionRecord = decode_response(resp).await?;
+                if cli.json {
+                    print_json(&sess);
+                } else {
+                    println!("stopped pod '{pod}' ({:.1} credits spent)", sess.spent_cu);
+                }
+                Ok(EXIT_OK)
+            }
+            PodAction::Delete { pod } => {
+                let resp = http
+                    .delete(format!("{base_url}/api/v1/pods/{pod}"))
+                    .send()
+                    .await
+                    .map_err(|e| CliFailure::runtime(e.to_string()))?;
+                let val: serde_json::Value = decode_response(resp).await?;
+                if cli.json {
+                    print_json(&val);
+                } else {
+                    println!("deleted pod '{pod}'");
+                }
+                Ok(EXIT_OK)
+            }
+        },
+
         Commands::Secret { action } => match action {
-            SecretAction::Set { name } => {
+            SecretAction::Set { name, template } => {
                 ensure_daemon_running(&http, &base_url, &paths).await?;
                 let value = if std::io::stdin().is_terminal() {
                     rpassword::prompt_password("Secret value: ")
@@ -1050,9 +1314,14 @@ async fn run(cli: Cli) -> Result<u8, CliFailure> {
                 if value.is_empty() {
                     return Err(CliFailure::usage("secret value must not be empty"));
                 }
+                let body = if template.is_empty() {
+                    json!({ "value": value })
+                } else {
+                    json!({ "value": value, "templates": template })
+                };
                 let resp = http
                     .put(format!("{base_url}/api/v1/secrets/{name}"))
-                    .json(&json!({ "value": value }))
+                    .json(&body)
                     .send()
                     .await
                     .map_err(|e| CliFailure::runtime(e.to_string()))?;
@@ -1108,17 +1377,25 @@ async fn run(cli: Cli) -> Result<u8, CliFailure> {
         Commands::Lease { action } => match action {
             LeaseAction::List => {
                 let snap = fetch_status(&http, &base_url).await?;
-                let leases: Vec<Lease> =
-                    snap.templates.into_iter().flat_map(|t| t.leases).collect();
+                let leases: Vec<Lease> = if !snap.pods.is_empty() {
+                    snap.pods.into_iter().flat_map(|p| p.leases).collect()
+                } else {
+                    snap.templates.into_iter().flat_map(|t| t.leases).collect()
+                };
                 if cli.json {
                     print_json(&leases);
                 } else if leases.is_empty() {
                     println!("no active leases");
                 } else {
                     for l in leases {
+                        let target = if l.pod_id.is_empty() {
+                            l.template_id.as_str()
+                        } else {
+                            l.pod_id.as_str()
+                        };
                         println!(
-                            "{}  template={} owner={} expires={}",
-                            l.id, l.template_id, l.owner, l.expires_at
+                            "{}  pod={} owner={} expires={}",
+                            l.id, target, l.owner, l.expires_at
                         );
                     }
                 }
@@ -1294,12 +1571,44 @@ async fn run(cli: Cli) -> Result<u8, CliFailure> {
 
         Commands::Ssh { template, cmd } => {
             let sess_name = format!("cm-{template}");
-            let mut command = std::process::Command::new("colab");
-            command.args(["ssh", "-s", &sess_name]);
-            if !cmd.is_empty() {
-                command.arg("--");
-                command.args(cmd);
+            // Each session has its own key, created at start and deleted
+            // when the session ends.
+            let key = paths.ssh_key_path(&sess_name);
+            if !key.exists() {
+                return Err(CliFailure::runtime(format!(
+                    "no SSH key for '{template}': is it running? (start it with `cm up {template}`)"
+                )));
             }
+            let control = paths.ssh_control_path(&sess_name);
+            let tunnel_alive = control.exists()
+                && std::process::Command::new("ssh")
+                    .arg("-S")
+                    .arg(&control)
+                    .args(["-O", "check", "root@colab-runtime"])
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status()
+                    .is_ok_and(|s| s.success());
+            let mut command = if tunnel_alive {
+                // Colab allows one SSH session per runtime and the port tunnel
+                // holds it: multiplex over the tunnel's master connection.
+                let mut c = std::process::Command::new("ssh");
+                c.arg("-S").arg(&control).args(["-o", "ControlMaster=no"]);
+                if cmd.is_empty() {
+                    c.arg("-t");
+                }
+                c.arg("root@colab-runtime");
+                c.args(&cmd);
+                c
+            } else {
+                let mut c = std::process::Command::new("colab");
+                c.args(["ssh", "-s", &sess_name, "-i"]).arg(&key);
+                if !cmd.is_empty() {
+                    c.arg("--");
+                    c.args(&cmd);
+                }
+                c
+            };
             let status = command
                 .status()
                 .map_err(|e| CliFailure::runtime(format!("failed to invoke colab ssh: {e}")))?;
@@ -1483,32 +1792,54 @@ async fn fetch_status(http: &Client, base_url: &str) -> Result<StatusSnapshot, C
 async fn wait_until_ready(
     http: &Client,
     base_url: &str,
-    template: &str,
+    target: &str,
     timeout_secs: u64,
     json_mode: bool,
 ) -> Result<u8, CliFailure> {
     let deadline = Instant::now() + Duration::from_secs(timeout_secs);
     loop {
         let snap = fetch_status(http, base_url).await?;
-        let tv = snap
-            .templates
-            .into_iter()
-            .find(|t| t.template.id == template)
-            .ok_or_else(|| CliFailure::usage(format!("template '{template}' not found")))?;
+        let (label, tpl_id, endpoint, active_session, last_outcome, last_stop_reason) =
+            if let Some(pv) = snap.pods.into_iter().find(|p| p.pod.id == target) {
+                let ep = pv.endpoint_url();
+                (
+                    pv.pod.id,
+                    pv.pod.template_id,
+                    ep,
+                    pv.active_session,
+                    pv.last_outcome,
+                    pv.last_stop_reason,
+                )
+            } else if let Some(tv) = snap.templates.into_iter().find(|t| t.template.id == target) {
+                let ep = tv.template.endpoint_url();
+                (
+                    tv.template.name,
+                    tv.template.id,
+                    ep,
+                    tv.active_session,
+                    tv.last_outcome,
+                    tv.last_stop_reason,
+                )
+            } else {
+                return Err(CliFailure::usage(format!(
+                    "pod or template '{target}' not found"
+                )));
+            };
 
-        match tv.active_session.as_ref() {
+        match active_session.as_ref() {
             Some(sess) if sess.state.is_running_or_ready() => {
                 if json_mode {
                     print_json(&json!({
                         "ready": true,
-                        "template": tv.template.id,
-                        "endpoint": tv.template.endpoint_url(),
+                        "pod": if sess.pod_id.is_empty() { target } else { sess.pod_id.as_str() },
+                        "template": tpl_id,
+                        "endpoint": endpoint,
                         "session": sess,
                     }));
-                } else if let Some(url) = tv.template.endpoint_url() {
-                    println!("{} ready at {url}", tv.template.name);
+                } else if let Some(url) = endpoint {
+                    println!("{label} ready at {url}");
                 } else {
-                    println!("{} ready", tv.template.name);
+                    println!("{label} ready");
                 }
                 return Ok(EXIT_OK);
             }
@@ -1524,17 +1855,15 @@ async fn wait_until_ready(
             }
             Some(_) => {}
             None => {
-                return match tv.last_outcome {
+                return match last_outcome {
                     Some(SessionState::Lost) => {
                         Err(CliFailure::runtime("session lost: ended by Colab"))
                     }
                     Some(SessionState::Failed) => Err(CliFailure::runtime(
-                        tv.last_stop_reason
-                            .clone()
-                            .unwrap_or_else(|| "session failed".to_owned()),
+                        last_stop_reason.unwrap_or_else(|| "session failed".to_owned()),
                     )),
                     _ => Err(CliFailure::runtime(format!(
-                        "no active session for '{template}'"
+                        "no active session for '{target}'"
                     ))),
                 };
             }
@@ -1542,7 +1871,7 @@ async fn wait_until_ready(
 
         if Instant::now() >= deadline {
             return Err(CliFailure::timeout(format!(
-                "timed out after {timeout_secs}s waiting for '{template}' to become ready"
+                "timed out after {timeout_secs}s waiting for '{target}' to become ready"
             )));
         }
         tokio::time::sleep(Duration::from_secs(1)).await;
@@ -1588,6 +1917,56 @@ async fn decode_response<T: serde::de::DeserializeOwned>(
         return Err(CliFailure::usage(text));
     }
     Err(CliFailure::runtime(format!("HTTP {status}: {text}")))
+}
+
+fn print_pod_status(pv: &PodView) {
+    match &pv.active_session {
+        Some(sess) => {
+            let up = (chrono::Utc::now() - sess.started_at).num_seconds();
+            let phase = sess
+                .current_phase
+                .map(|p| format!(" phase={}", p.as_str()))
+                .unwrap_or_default();
+            let addr = pv.endpoint_url().unwrap_or_else(|| "ssh".to_owned());
+            println!(
+                "  {:<18} {:<10} tpl={:<14} gpu={:<4} up={} spent={:.2}CU addr={}{}",
+                pv.pod.id,
+                sess.state.as_str(),
+                pv.pod.template_id,
+                sess.gpu.display_name(),
+                format_duration_secs(up),
+                sess.spent_cu,
+                addr,
+                phase
+            );
+        }
+        None => {
+            let mut extra = vec![format!("gpu={}", pv.pod.preferred_gpu.display_name())];
+            if let Some(port) = pv.pod.local_port {
+                extra.push(format!("port=:{port}"));
+            }
+            if let Some(bytes) = pv.last_backup_bytes {
+                extra.push(format!("saved={}KB", (bytes / 1024).max(1)));
+            }
+            if let Some(outcome) = pv.last_outcome {
+                let reason = pv
+                    .last_stop_reason
+                    .as_deref()
+                    .map(|r| format!(" ({r})"))
+                    .unwrap_or_default();
+                extra.push(format!("last={}{reason}", outcome.as_str()));
+            }
+            let suffix = if extra.is_empty() {
+                String::new()
+            } else {
+                format!(" [{}]", extra.join(", "))
+            };
+            println!(
+                "  {:<18} off        tpl={:<14}{suffix}",
+                pv.pod.id, pv.pod.template_id
+            );
+        }
+    }
 }
 
 fn print_template_status(tv: &TemplateView) {
@@ -1699,15 +2078,23 @@ async fn run_attach(
 
     let (session_id, endpoint_opt) = loop {
         let snap = fetch_status(http, base_url).await?;
-        let tv = snap
-            .templates
-            .into_iter()
-            .find(|t| t.template.id == template)
-            .ok_or_else(|| CliFailure::usage(format!("template '{template}' not found")))?;
+        let (active_session, endpoint, last_outcome, last_stop_reason) =
+            if let Some(pv) = snap.pods.into_iter().find(|p| p.pod.id == template) {
+                let ep = pv.endpoint_url();
+                (pv.active_session, ep, pv.last_outcome, pv.last_stop_reason)
+            } else if let Some(tv) = snap.templates.into_iter().find(|t| t.template.id == template)
+            {
+                let ep = tv.template.endpoint_url();
+                (tv.active_session, ep, tv.last_outcome, tv.last_stop_reason)
+            } else {
+                return Err(CliFailure::usage(format!(
+                    "pod or template '{template}' not found"
+                )));
+            };
 
-        match tv.active_session.as_ref() {
+        match active_session.as_ref() {
             Some(sess) if sess.state.is_running_or_ready() => {
-                break (sess.id.clone(), tv.template.endpoint_url());
+                break (sess.id.clone(), endpoint);
             }
             Some(sess) if sess.state == SessionState::Failed => {
                 return Err(CliFailure::runtime(
@@ -1721,14 +2108,12 @@ async fn run_attach(
             }
             Some(_) => {}
             None => {
-                return match tv.last_outcome {
+                return match last_outcome {
                     Some(SessionState::Lost) => {
                         Err(CliFailure::runtime("session lost: ended by Colab"))
                     }
                     Some(SessionState::Failed) => Err(CliFailure::runtime(
-                        tv.last_stop_reason
-                            .clone()
-                            .unwrap_or_else(|| "session failed".to_owned()),
+                        last_stop_reason.unwrap_or_else(|| "session failed".to_owned()),
                     )),
                     _ => Err(CliFailure::runtime(format!(
                         "no active session for '{template}'"
@@ -1808,11 +2193,16 @@ async fn run_attach(
                 continue;
             }
         };
-        let tv = snap
-            .templates
-            .into_iter()
-            .find(|t| t.template.id == template);
-        let active_matches = match tv.as_ref().and_then(|t| t.active_session.as_ref()) {
+        let (active_sess, last_stop_reason, last_outcome) =
+            if let Some(pv) = snap.pods.into_iter().find(|p| p.pod.id == template) {
+                (pv.active_session, pv.last_stop_reason, pv.last_outcome)
+            } else if let Some(tv) = snap.templates.into_iter().find(|t| t.template.id == template)
+            {
+                (tv.active_session, tv.last_stop_reason, tv.last_outcome)
+            } else {
+                (None, None, None)
+            };
+        let active_matches = match active_sess.as_ref() {
             Some(sess) => {
                 sess.id == session_id
                     && !matches!(
@@ -1823,14 +2213,8 @@ async fn run_attach(
             None => false,
         };
         if !active_matches {
-            let reason = tv
-                .as_ref()
-                .and_then(|t| t.last_stop_reason.clone())
-                .or_else(|| {
-                    tv.as_ref()
-                        .and_then(|t| t.last_outcome)
-                        .map(|s| s.as_str().to_owned())
-                })
+            let reason = last_stop_reason
+                .or_else(|| last_outcome.map(|s| s.as_str().to_owned()))
                 .unwrap_or_else(|| "session stopped".to_owned());
             eprintln!("session '{template}' is no longer active: {reason}");
             return Ok(1);
@@ -1846,24 +2230,27 @@ async fn run_attach(
         .send()
         .await;
 
-    if down_on_exit
-        && let Ok(snap) = fetch_status(&shutdown_http, base_url).await
-        && let Some(tv) = snap
-            .templates
-            .into_iter()
-            .find(|t| t.template.id == template)
-        && let Some(sess) = tv.active_session
-    {
-        let has_other_lease = tv
-            .leases
-            .iter()
-            .any(|l| l.session_id == sess.id && l.id != lease.id);
-        if !has_other_lease {
-            let _ = shutdown_http
-                .post(format!("{base_url}/api/v1/sessions/{template}/down"))
-                .json(&json!({ "reason": "attach ended" }))
-                .send()
-                .await;
+    if down_on_exit && let Ok(snap) = fetch_status(&shutdown_http, base_url).await {
+        let target_state =
+            if let Some(pv) = snap.pods.into_iter().find(|p| p.pod.id == template) {
+                pv.active_session.map(|s| (s, pv.leases))
+            } else {
+                snap.templates
+                    .into_iter()
+                    .find(|t| t.template.id == template)
+                    .and_then(|tv| tv.active_session.map(|s| (s, tv.leases)))
+            };
+        if let Some((sess, leases)) = target_state {
+            let has_other_lease = leases
+                .iter()
+                .any(|l| l.session_id == sess.id && l.id != lease.id);
+            if !has_other_lease {
+                let _ = shutdown_http
+                    .post(format!("{base_url}/api/v1/sessions/{template}/down"))
+                    .json(&json!({ "reason": "attach ended" }))
+                    .send()
+                    .await;
+            }
         }
     }
 

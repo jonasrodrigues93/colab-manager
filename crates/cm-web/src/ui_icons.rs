@@ -70,3 +70,40 @@ pub async fn chevron(cx: &Cx) -> Result<impl View> {
         </svg>
     })
 }
+
+#[component]
+pub async fn key_icon_sm(cx: &Cx, missing: bool) -> Result<impl View> {
+    let style = if missing {
+        "background:var(--red-bg);color:var(--red)"
+    } else {
+        "background:var(--soft);color:var(--ink-2)"
+    };
+    Ok(view! {
+        <span class="ic sm" style=(style) aria-hidden="true">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                <circle cx="8" cy="15" r="3.5"></circle>
+                <path d="M10.5 12.5L19 4M16 7l2.5 2.5M14 9l2 2"></path>
+            </svg>
+        </span>
+    })
+}
+
+#[component]
+pub async fn trash_icon(cx: &Cx) -> Result<impl View> {
+    Ok(view! {
+        <div class="danger-ic" aria-hidden="true">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M4.5 7h15M9.5 7V5h5v2M7 7l1 12.5h8L17 7M10.5 11v5M13.5 11v5"></path>
+            </svg>
+        </div>
+    })
+}
+
+#[component]
+pub async fn play_icon(cx: &Cx) -> Result<impl View> {
+    Ok(view! {
+        <svg width="11" height="12" viewBox="0 0 11 12" aria-hidden="true">
+            <path d="M1.5 1.2v9.6L9.8 6z" fill="currentColor"></path>
+        </svg>
+    })
+}

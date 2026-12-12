@@ -12,16 +12,17 @@ use cm_core::budget::{
     session_budget_exceeded,
 };
 use cm_core::secrets::{
-    SecretInfo, delete_secret, format_secrets_env, get_secret, list_secrets, redact, set_secret,
+    SecretInfo, delete_secret, format_secrets_env, get_secret, list_missing_secrets, list_secrets,
+    redact, redact_credentials, set_secret,
 };
 use cm_core::templates::{
     ScriptKind, delete_template, load_all_templates, load_template, read_script, resolve_start_gpu,
     save_template, validate_template_id, write_script,
 };
 use cm_core::{
-    AppPaths, CmError, Database, EventKind, GpuTier, HistorySnapshot, Lease, OnLost, Result,
-    SessionRecord, SessionState, SetupPhase, SpendingLimits, StatusSnapshot, Template,
-    TemplateView, WatchdogStatus,
+    AppPaths, CmError, Database, EventKind, GpuTier, HistorySnapshot, Lease, OnLost, PodRecord,
+    PodView, Result, SessionRecord, SessionState, SetupPhase, SpendingLimits, StatusSnapshot,
+    Template, TemplateView, WatchdogStatus, validate_pod_id,
 };
 use tokio::sync::broadcast;
 use tracing::{error, info, warn};
@@ -107,6 +108,7 @@ impl ManagerState {
         enable_tunnels: bool,
     ) -> Result<Arc<Self>> {
         paths.ensure_dirs()?;
+        remove_stale_ssh_keys(&paths, &db);
 
         let (ui_events, _) = broadcast::channel(64);
         Ok(Arc::new(Self {
@@ -149,7 +151,7 @@ impl ManagerState {
 
     pub fn append_log(&self, template_id: &str, line: impl Into<String>) {
         let now = Utc::now();
-        let line = line.into();
+        let line = redact_credentials(&line.into());
         let entry = format!("{}  {}", now.format("%H:%M:%S"), line);
         let mut logs = self.logs.lock().unwrap();
         // Seed the channel from the file before this line is written to it.
@@ -251,6 +253,14 @@ impl ManagerState {
     }
 
     pub fn remove_template(&self, id: &str) -> Result<()> {
+        let pods = self.db.list_pods_for_template(id)?;
+        if !pods.is_empty() {
+            let names: Vec<&str> = pods.iter().map(|p| p.id.as_str()).collect();
+            return Err(CmError::Conflict(format!(
+                "delete its pod(s) first: {}",
+                names.join(", ")
+            )));
+        }
         let active = self.db.active_sessions()?;
         if active.iter().any(|s| s.template_id == id) {
             return Err(CmError::SessionAlreadyActive(id.to_owned()));
@@ -303,8 +313,36 @@ impl ManagerState {
         list_secrets(&self.paths.config_dir, &templates)
     }
 
+    pub fn list_missing_secrets(&self) -> Result<Vec<SecretInfo>> {
+        let templates = self.list_templates()?;
+        list_missing_secrets(&self.paths.config_dir, &templates)
+    }
+
     pub fn set_secret(&self, name: &str, value: &str) -> Result<()> {
+        self.set_secret_with_templates(name, value, None)
+    }
+
+    pub fn set_secret_with_templates(
+        &self,
+        name: &str,
+        value: &str,
+        template_ids: Option<Vec<String>>,
+    ) -> Result<()> {
         set_secret(&self.paths.config_dir, name, value)?;
+        if let Some(selected) = template_ids {
+            let templates = self.list_templates()?;
+            for mut t in templates {
+                let want = selected.iter().any(|id| id == &t.id);
+                let has = t.secrets.iter().any(|s| s == name);
+                if want && !has {
+                    t.secrets.push(name.to_owned());
+                    save_template(&self.paths.templates_dir, &t)?;
+                } else if !want && has {
+                    t.secrets.retain(|s| s != name);
+                    save_template(&self.paths.templates_dir, &t)?;
+                }
+            }
+        }
         self.notify_ui();
         Ok(())
     }
@@ -315,9 +353,129 @@ impl ManagerState {
         Ok(())
     }
 
+    pub fn list_pods(&self) -> Result<Vec<PodRecord>> {
+        self.db.list_pods()
+    }
+
+    pub fn get_pod(&self, pod_id: &str) -> Result<PodRecord> {
+        self.db
+            .get_pod(pod_id)?
+            .ok_or_else(|| CmError::PodNotFound(pod_id.to_owned()))
+    }
+
+    pub fn suggest_pod_name(&self, template_id: &str) -> Result<String> {
+        let existing = self.db.list_pods()?;
+        if !existing.iter().any(|p| p.id == template_id) {
+            return Ok(template_id.to_owned());
+        }
+        let mut n = 2usize;
+        loop {
+            let candidate = format!("{template_id}-{n}");
+            if !existing.iter().any(|p| p.id == candidate) {
+                return Ok(candidate);
+            }
+            n += 1;
+        }
+    }
+
+    pub fn allocate_local_port(&self, template: &Template) -> Result<Option<u16>> {
+        let Some(base) = template.contract.local_port else {
+            return Ok(None);
+        };
+        let used: HashSet<u16> = self
+            .db
+            .list_pods()?
+            .into_iter()
+            .filter_map(|p| p.local_port)
+            .collect();
+        let mut port = base;
+        while used.contains(&port) {
+            port = port
+                .checked_add(1)
+                .ok_or_else(|| CmError::Validation("no available local port".to_owned()))?;
+        }
+        Ok(Some(port))
+    }
+
+    pub fn create_pod(
+        &self,
+        template_id: &str,
+        pod_name: Option<&str>,
+        gpu: Option<GpuTier>,
+    ) -> Result<PodRecord> {
+        validate_template_id(template_id)?;
+        let template = self.get_template(template_id)?;
+        let pod_id = match pod_name.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(name) => {
+                validate_pod_id(name)?;
+                name.to_owned()
+            }
+            None => self.suggest_pod_name(template_id)?,
+        };
+        if self.db.get_pod(&pod_id)?.is_some() {
+            return Err(CmError::PodAlreadyExists(pod_id));
+        }
+
+        let eligible = self.eligible_gpus.lock().unwrap().clone();
+        let preferred_gpu = resolve_start_gpu(&template, gpu, eligible.as_deref())?;
+        let local_port = self.allocate_local_port(&template)?;
+        let pod = PodRecord {
+            id: pod_id,
+            template_id: template.id.clone(),
+            preferred_gpu,
+            local_port,
+            created_at: Utc::now(),
+            total_spent_cu: 0.0,
+        };
+        self.db.insert_pod(&pod)?;
+        self.notify_ui();
+        Ok(pod)
+    }
+
+    pub fn delete_pod(&self, pod_id: &str) -> Result<()> {
+        validate_pod_id(pod_id)?;
+        let pod = self.get_pod(pod_id)?;
+        if self
+            .db
+            .active_sessions()?
+            .iter()
+            .any(|s| s.pod_id == pod.id)
+        {
+            return Err(CmError::Conflict(format!(
+                "pod '{}' is active; turn it off before deleting",
+                pod.id
+            )));
+        }
+        let (_, backup_bytes) = self.backup_metadata(&pod.id);
+        self.db.delete_pod(&pod.id)?;
+
+        let backup_dir = self.paths.userdata_dir.join(&pod.id);
+        if backup_dir.exists() {
+            let _ = std::fs::remove_dir_all(&backup_dir);
+        }
+        if let Some(log_path) = self.template_log_path(&pod.id) {
+            let _ = std::fs::remove_file(&log_path);
+            let _ = std::fs::remove_file(log_path.with_extension("log.1"));
+        }
+        self.logs.lock().unwrap().remove(&pod.id);
+
+        let detail = backup_bytes
+            .map(|b| format!("{} of saved files removed.", format_bytes_short(b)))
+            .unwrap_or_else(|| "No local backup files.".to_owned());
+        let _ = self.db.record_event(
+            EventKind::You,
+            Some(&pod.template_id),
+            &format!("Deleted pod {}.", pod.id),
+            &detail,
+        );
+        self.notify_ui();
+        Ok(())
+    }
+
     pub fn snapshot(&self) -> Result<StatusSnapshot> {
         let now = Utc::now();
         let templates = self.list_templates()?;
+        let pods = self.db.list_pods()?;
         let active_sessions = self.db.active_sessions()?;
         let leases = self.db.active_leases()?;
         let limits = self.db.spending_limits()?;
@@ -325,20 +483,87 @@ impl ManagerState {
         let today_spent_cu = self.db.spend_today_cu()?;
         let (win_start, win_end) = current_month_window(now, limits.month_start_day);
         let month_spent_cu = self.db.spend_between_cu(win_start, win_end)?;
+        let stored_secrets = list_secrets(&self.paths.config_dir, &templates).unwrap_or_default();
+        let missing_sec =
+            list_missing_secrets(&self.paths.config_dir, &templates).unwrap_or_default();
 
-        let mut live_rate_cu_h = 0.0;
-        let mut template_views = Vec::with_capacity(templates.len());
+        let live_rate_cu_h: f64 = active_sessions
+            .iter()
+            .filter(|s| s.state != SessionState::Stopping)
+            .map(|s| s.gpu.rate_cu_per_hour())
+            .sum();
 
-        for t in templates {
+        let format_last_used = |prev: &SessionRecord| -> String {
+            let dur = prev
+                .stopped_at
+                .map(|t| (t - prev.started_at).num_seconds())
+                .unwrap_or(0);
+            let day_label = if prev.started_at.date_naive() == now.date_naive() {
+                "today".to_owned()
+            } else if prev.started_at.date_naive()
+                == (now - chrono::Duration::days(1)).date_naive()
+            {
+                "yesterday".to_owned()
+            } else {
+                prev.started_at.format("%b %-d").to_string()
+            };
+            format!("{day_label}, {}", format_duration_secs(dur))
+        };
+
+        let mut pod_views = Vec::with_capacity(pods.len());
+        for pod in &pods {
+            let Some(tpl) = templates.iter().find(|t| t.id == pod.template_id).cloned() else {
+                continue;
+            };
             let active_session = active_sessions
                 .iter()
-                .find(|s| s.template_id == t.id)
+                .find(|s| s.pod_id == pod.id)
                 .cloned();
-            if let Some(ref sess) = active_session
-                && sess.state != SessionState::Stopping
-            {
-                live_rate_cu_h += sess.gpu.rate_cu_per_hour();
-            }
+            let pod_leases: Vec<Lease> = leases
+                .iter()
+                .filter(|l| l.pod_id == pod.id)
+                .cloned()
+                .collect();
+            let prev_finished = self.db.last_finished_session_for_pod(&pod.id)?;
+            let last_outcome = prev_finished.as_ref().map(|p| p.state);
+            let last_stop_reason = prev_finished.as_ref().and_then(|p| p.stop_reason.clone());
+            let last_used_label = prev_finished.as_ref().map(format_last_used);
+            let typical_phases_secs = self.db.typical_phases_for_template(&tpl)?;
+            let recent_logs = self.recent_logs(&pod.id, 12);
+            let (last_backup_at, last_backup_bytes) = self.backup_metadata(&pod.id);
+
+            pod_views.push(PodView {
+                pod: pod.clone(),
+                template: tpl,
+                active_session,
+                leases: pod_leases,
+                last_used_label,
+                recent_logs,
+                typical_phases_secs,
+                last_backup_at,
+                last_backup_bytes,
+                last_outcome,
+                last_stop_reason,
+            });
+        }
+
+        let mut template_views = Vec::with_capacity(templates.len());
+        for t in templates {
+            let tpl_pods: Vec<&PodView> = pod_views
+                .iter()
+                .filter(|pv| pv.pod.template_id == t.id)
+                .collect();
+            let pod_count = tpl_pods.len();
+            let running_pod_count = tpl_pods
+                .iter()
+                .filter(|pv| pv.active_session.is_some())
+                .count();
+
+            let active_session = active_sessions
+                .iter()
+                .find(|s| s.pod_id == t.id)
+                .or_else(|| active_sessions.iter().find(|s| s.template_id == t.id))
+                .cloned();
 
             let tpl_leases: Vec<Lease> = leases
                 .iter()
@@ -349,25 +574,7 @@ impl ManagerState {
             let prev_finished = self.db.last_finished_session(&t.id)?;
             let last_outcome = prev_finished.as_ref().map(|p| p.state);
             let last_stop_reason = prev_finished.as_ref().and_then(|p| p.stop_reason.clone());
-            let last_used_label = match prev_finished {
-                Some(prev) => {
-                    let dur = prev
-                        .stopped_at
-                        .map(|t| (t - prev.started_at).num_seconds())
-                        .unwrap_or(0);
-                    let day_label = if prev.started_at.date_naive() == now.date_naive() {
-                        "today".to_owned()
-                    } else if prev.started_at.date_naive()
-                        == (now - chrono::Duration::days(1)).date_naive()
-                    {
-                        "yesterday".to_owned()
-                    } else {
-                        prev.started_at.format("%b %-d").to_string()
-                    };
-                    Some(format!("{day_label}, {}", format_duration_secs(dur)))
-                }
-                None => None,
-            };
+            let last_used_label = prev_finished.as_ref().map(format_last_used);
 
             let typical_phases_secs = self.db.typical_phases_for_template(&t)?;
             let recent_logs = self.recent_logs(&t.id, 12);
@@ -384,6 +591,8 @@ impl ManagerState {
                 last_backup_bytes,
                 last_outcome,
                 last_stop_reason,
+                pod_count,
+                running_pod_count,
             });
         }
 
@@ -409,7 +618,10 @@ impl ManagerState {
             eligible_gpus: self.eligible_gpus.lock().unwrap().clone(),
             limits,
             watchdog,
+            pods: pod_views,
             templates: template_views,
+            secrets_count: stored_secrets.len(),
+            missing_secrets: missing_sec.into_iter().map(|s| s.name).collect(),
         })
     }
 
@@ -435,34 +647,93 @@ impl ManagerState {
         })
     }
 
-    /// Start a template session asynchronously and begin setup phases.
-    ///
-    /// `gpu` picks one of the template's supported GPUs; it may be omitted
-    /// only when the template supports exactly one. There is no fallback:
-    /// if Colab cannot allocate it, the session fails.
-    pub async fn start_template(
+    /// Deploy a new pod from a template and immediately start it.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn deploy_pod(
         self: &Arc<Self>,
         template_id: &str,
+        pod_name: Option<&str>,
+        gpu: Option<GpuTier>,
+        initiator: &str,
+        lease_owner: Option<String>,
+        lease_ttl_secs: u64,
+        no_restore: bool,
+    ) -> Result<(PodRecord, SessionRecord)> {
+        let pod = self.create_pod(template_id, pod_name, gpu)?;
+        let template = self.get_template(&pod.template_id)?;
+        let res = self
+            .start_pod(
+                &pod.id,
+                initiator,
+                Some(pod.preferred_gpu),
+                lease_owner,
+                lease_ttl_secs,
+                no_restore,
+            )
+            .await;
+        match res {
+            Ok(session) => {
+                let _ = self.db.record_event(
+                    if initiator.eq_ignore_ascii_case("you") {
+                        EventKind::You
+                    } else {
+                        EventKind::Agent
+                    },
+                    Some(&template.id),
+                    &format!("Deployed pod {} from {}.", pod.id, template.name),
+                    &format!(
+                        "{} · {:.1} credits/h.",
+                        pod.preferred_gpu.display_name(),
+                        pod.preferred_gpu.rate_cu_per_hour()
+                    ),
+                );
+                self.notify_ui();
+                Ok((pod, session))
+            }
+            Err(e) => {
+                let _ = self.db.delete_pod(&pod.id);
+                self.notify_ui();
+                Err(e)
+            }
+        }
+    }
+
+    /// Start (or restart) an existing pod asynchronously and begin setup phases.
+    ///
+    /// `gpu` picks one of the template's supported GPUs; when omitted, the pod's
+    /// preferred GPU is used if still supported by the template. There is no fallback:
+    /// if Colab cannot allocate it, the session fails.
+    pub async fn start_pod(
+        self: &Arc<Self>,
+        pod_id: &str,
         initiator: &str,
         gpu: Option<GpuTier>,
         lease_owner: Option<String>,
         lease_ttl_secs: u64,
         no_restore: bool,
     ) -> Result<SessionRecord> {
-        validate_template_id(template_id)?;
-        let template = self.get_template(template_id)?;
+        validate_pod_id(pod_id)?;
+        let mut pod = self.get_pod(pod_id)?;
+        let template = self.get_template(&pod.template_id)?;
 
         if self
             .db
             .active_sessions()?
             .iter()
-            .any(|s| s.template_id == template_id)
+            .any(|s| s.pod_id == pod.id)
         {
-            return Err(CmError::SessionAlreadyActive(template_id.to_owned()));
+            return Err(CmError::SessionAlreadyActive(pod.id.clone()));
         }
 
         let eligible = self.eligible_gpus.lock().unwrap().clone();
-        let gpu = resolve_start_gpu(&template, gpu, eligible.as_deref())?;
+        let requested_gpu = gpu.or_else(|| {
+            if template.hardware.contains(&pod.preferred_gpu) {
+                Some(pod.preferred_gpu)
+            } else {
+                None
+            }
+        });
+        let gpu = resolve_start_gpu(&template, requested_gpu, eligible.as_deref())?;
 
         let limits = self.db.spending_limits()?;
         let today_spent = self.db.spend_today_cu()?;
@@ -478,12 +749,21 @@ impl ManagerState {
             resolved_secrets.push((sec_name.clone(), val));
         }
 
+        if pod.preferred_gpu != gpu || (pod.local_port.is_none() && template.contract.local_port.is_some()) {
+            pod.preferred_gpu = gpu;
+            if pod.local_port.is_none() && template.contract.local_port.is_some() {
+                pod.local_port = self.allocate_local_port(&template)?;
+            }
+            self.db.update_pod(&pod)?;
+        }
+
         let now = Utc::now();
         let session_id = uuid::Uuid::new_v4().to_string();
-        let colab_session_name = format!("cm-{template_id}");
+        let colab_session_name = format!("cm-{}", pod.id);
 
         let session = SessionRecord {
             id: session_id.clone(),
+            pod_id: pod.id.clone(),
             template_id: template.id.clone(),
             colab_session_name,
             endpoint: None,
@@ -508,6 +788,7 @@ impl ManagerState {
             let lease = Lease {
                 id: uuid::Uuid::new_v4().to_string(),
                 session_id: session.id.clone(),
+                pod_id: pod.id.clone(),
                 template_id: template.id.clone(),
                 owner,
                 acquired_at: now,
@@ -516,59 +797,95 @@ impl ManagerState {
             self.db.acquire_lease(&lease)?;
         }
 
-        let kind = if initiator == "you" {
+        let kind = if initiator.eq_ignore_ascii_case("you") {
             EventKind::You
         } else {
             EventKind::Agent
         };
-        let title = if initiator == "you" {
-            format!("You started {}.", template.name)
+        let title = if initiator.eq_ignore_ascii_case("you") {
+            format!("You started {}.", pod.id)
         } else {
-            format!("{initiator} started {}.", template.name)
+            format!("{initiator} started {}.", pod.id)
         };
         self.db.record_event(
             kind,
             Some(&template.id),
             &title,
             &format!(
-                "{}, {:.1} credits/h.",
-                gpu.friendly_label(),
+                "{} template · {} ({:.1} credits/h).",
+                template.name,
+                gpu.display_name(),
                 gpu.rate_cu_per_hour()
             ),
         )?;
 
         self.append_log(
-            &template.id,
+            &pod.id,
             format!("starting session {}", session.colab_session_name),
         );
         self.notify_ui();
 
         let state = Arc::clone(self);
+        let pod_clone = pod.clone();
         let tpl_clone = template.clone();
         let sess_clone = session.clone();
         tokio::spawn(async move {
             state
-                .run_setup_pipeline(tpl_clone, sess_clone, no_restore, resolved_secrets)
+                .run_setup_pipeline(pod_clone, tpl_clone, sess_clone, no_restore, resolved_secrets)
                 .await;
         });
 
         Ok(session)
     }
 
+    /// Start a pod or template by ID (backward-compatible entry point for `/sessions/{id}/up`
+    /// and `cm up <id>`). If a pod with `id` exists, starts that pod; otherwise creates a
+    /// default pod named after the template and starts it.
+    pub async fn start_template(
+        self: &Arc<Self>,
+        id: &str,
+        initiator: &str,
+        gpu: Option<GpuTier>,
+        lease_owner: Option<String>,
+        lease_ttl_secs: u64,
+        no_restore: bool,
+    ) -> Result<SessionRecord> {
+        if self.db.get_pod(id)?.is_some() {
+            return self
+                .start_pod(id, initiator, gpu, lease_owner, lease_ttl_secs, no_restore)
+                .await;
+        }
+        validate_template_id(id)?;
+        let (_pod, session) = self
+            .deploy_pod(
+                id,
+                Some(id),
+                gpu,
+                initiator,
+                lease_owner,
+                lease_ttl_secs,
+                no_restore,
+            )
+            .await?;
+        Ok(session)
+    }
+
     async fn run_setup_pipeline(
         self: Arc<Self>,
+        pod: PodRecord,
         template: Template,
         mut session: SessionRecord,
         no_restore: bool,
         resolved_secrets: Vec<(String, String)>,
     ) {
+        let pod_id = pod.id.clone();
         let secret_values: Vec<String> = resolved_secrets.iter().map(|(_, v)| v.clone()).collect();
         let has_secrets = !resolved_secrets.is_empty();
         // Phase 0: Allocation of the GPU chosen at start. No fallback.
         let p0_start = Utc::now();
         let gpu = session.gpu;
         self.append_log(
-            &template.id,
+            &pod_id,
             format!(
                 "allocating {} ({})...",
                 gpu.display_name(),
@@ -582,9 +899,9 @@ impl ManagerState {
         {
             Ok(endpoint) => endpoint,
             Err(e) => {
-                warn!(template = %template.id, gpu = %gpu.display_name(), "allocation failed: {e}");
+                warn!(pod = %pod_id, template = %template.id, gpu = %gpu.display_name(), "allocation failed: {e}");
                 self.append_log(
-                    &template.id,
+                    &pod_id,
                     format!("{} unavailable: {e}", gpu.display_name()),
                 );
                 self.fail_session(
@@ -611,7 +928,7 @@ impl ManagerState {
 
         // Watchdog bootstrap
         self.append_log(
-            &template.id,
+            &pod_id,
             "uploading heartbeat & starting VM watchdog (5m timeout)",
         );
         if let Err(e) = self
@@ -634,7 +951,7 @@ impl ManagerState {
         }
 
         if has_secrets {
-            self.append_log(&template.id, "injecting template secrets");
+            self.append_log(&pod_id, "injecting template secrets");
             if let Err(e) = self
                 .upload_secrets(&session.colab_session_name, &resolved_secrets)
                 .await
@@ -649,10 +966,10 @@ impl ManagerState {
         let p1_start = Utc::now();
         match self.read_script(&template.id, ScriptKind::Install) {
             Ok(Some(script)) => {
-                self.append_log(&template.id, "running install.sh");
+                self.append_log(&pod_id, "running install.sh");
                 if let Err(e) = self
                     .run_script(
-                        &template.id,
+                        &pod_id,
                         &session.colab_session_name,
                         "install",
                         &script,
@@ -668,7 +985,7 @@ impl ManagerState {
                 }
             }
             Ok(None) => {
-                self.append_log(&template.id, "no install.sh; skipping");
+                self.append_log(&pod_id, "no install.sh; skipping");
             }
             Err(e) => {
                 self.fail_session(
@@ -717,10 +1034,10 @@ impl ManagerState {
         let p3_start = Utc::now();
         match self.read_script(&template.id, ScriptKind::Start) {
             Ok(Some(script)) => {
-                self.append_log(&template.id, "running start.sh");
+                self.append_log(&pod_id, "running start.sh");
                 if let Err(e) = self
                     .run_script(
-                        &template.id,
+                        &pod_id,
                         &session.colab_session_name,
                         "start",
                         &script,
@@ -736,7 +1053,7 @@ impl ManagerState {
                 }
             }
             Ok(None) => {
-                self.append_log(&template.id, "no start.sh; skipping");
+                self.append_log(&pod_id, "no start.sh; skipping");
             }
             Err(e) => {
                 self.fail_session(
@@ -748,37 +1065,47 @@ impl ManagerState {
                 return;
             }
         }
-        if let (Some(local_port), Some(vm_port)) =
-            (template.contract.local_port, template.contract.vm_port)
+        let effective_local_port = pod.local_port.or(template.contract.local_port);
+        if let (Some(local_port), Some(vm_port)) = (effective_local_port, template.contract.vm_port)
         {
             if self.enable_tunnels {
                 self.append_log(
-                    &template.id,
+                    &pod_id,
                     format!("opening tunnel localhost:{local_port} -> VM :{vm_port}"),
                 );
                 let (auth_flags, env_vars) = self.colab.colab_cli_auth_env();
-                match SshTunnel::start(
-                    self.colab.colab_bin(),
-                    &auth_flags,
-                    &env_vars,
-                    &session.colab_session_name,
-                    vm_port,
-                )
-                .await
+                let tunnel = match self
+                    .paths
+                    .create_session_ssh_key(&session.colab_session_name)
                 {
+                    Ok(key) => {
+                        SshTunnel::start(
+                            self.colab.colab_bin(),
+                            &auth_flags,
+                            &env_vars,
+                            &session.colab_session_name,
+                            vm_port,
+                            &key,
+                            &self.paths.ssh_control_path(&session.colab_session_name),
+                        )
+                        .await
+                    }
+                    Err(e) => Err(e),
+                };
+                match tunnel {
                     Ok(tunnel) => {
                         let upstream = tunnel.upstream_addr();
                         self.tunnels
                             .lock()
                             .unwrap()
-                            .insert(template.id.clone(), tunnel);
+                            .insert(pod_id.clone(), tunnel);
                         let state_cb = Arc::clone(&self);
-                        let cb = Arc::new(move |tid: &str, note: &str| {
-                            state_cb.record_bridge_activity(tid, note);
+                        let cb = Arc::new(move |pid: &str, note: &str| {
+                            state_cb.record_bridge_activity(pid, note);
                         });
                         if let Err(e) = self
                             .bridges
-                            .start_bridge(template.id.clone(), local_port, upstream, cb)
+                            .start_bridge(pod_id.clone(), local_port, upstream, cb)
                             .await
                         {
                             self.fail_session(
@@ -802,7 +1129,7 @@ impl ManagerState {
                 && let Some(ref health_path) = template.contract.health
             {
                 self.append_log(
-                    &template.id,
+                    &pod_id,
                     format!("waiting for health check {health_path}"),
                 );
                 let mut healthy = false;
@@ -839,19 +1166,17 @@ impl ManagerState {
         let _ = self.db.update_session(&session);
 
         let ready_secs = (now - session.started_at).num_seconds();
-        let detail = template
-            .contract
-            .local_port
+        let detail = effective_local_port
             .map(|p| format!("Open it at localhost:{p}."))
             .unwrap_or_else(|| format!("Took {}.", format_duration_secs(ready_secs)));
         let _ = self.db.record_event(
             EventKind::System,
             Some(&template.id),
-            &format!("{} is ready.", template.name),
+            &format!("{pod_id} is ready."),
             &detail,
         );
         self.append_log(
-            &template.id,
+            &pod_id,
             format!("ready in {}", format_duration_secs(ready_secs)),
         );
         self.notify_ui();
@@ -961,7 +1286,8 @@ impl ManagerState {
             return Ok(None);
         }
 
-        let lock = self.template_lock(&template.id);
+        let pod_id = &session.pod_id;
+        let lock = self.template_lock(pod_id);
         let _guard = if trigger == BackupTrigger::Periodic {
             match lock.try_lock() {
                 Ok(g) => g,
@@ -981,7 +1307,7 @@ impl ManagerState {
             .await?;
 
         let Some(size) = parse_backup_marker(&raw)? else {
-            self.append_log(&template.id, "backup: no user folders exist yet; skipping");
+            self.append_log(pod_id, "backup: no user folders exist yet; skipping");
             return Ok(None);
         };
 
@@ -991,7 +1317,7 @@ impl ManagerState {
             )));
         }
 
-        let dir = self.paths.userdata_dir.join(&template.id);
+        let dir = self.paths.userdata_dir.join(pod_id);
         std::fs::create_dir_all(&dir)?;
         let tmp_path = dir.join("latest.tar.gz.tmp");
 
@@ -1006,52 +1332,69 @@ impl ManagerState {
 
         let actual_size = finalize_backup_archive(&dir, &tmp_path)?;
         self.append_log(
-            &template.id,
+            pod_id,
             format!("backup saved ({}, {actual_size} bytes)", trigger.as_str()),
         );
         self.notify_ui();
         Ok(Some(actual_size))
     }
 
-    pub async fn manual_backup(&self, template_id: &str) -> Result<Option<u64>> {
-        let template = self.get_template(template_id)?;
-        let session = self
-            .db
-            .active_sessions()?
-            .into_iter()
-            .find(|s| s.template_id == template_id && s.state.is_running_or_ready())
+    pub async fn manual_backup(&self, id: &str) -> Result<Option<u64>> {
+        let active = self.db.active_sessions()?;
+        let session = active
+            .iter()
+            .find(|s| s.pod_id == id && s.state.is_running_or_ready())
+            .or_else(|| {
+                active
+                    .iter()
+                    .find(|s| s.template_id == id && s.state.is_running_or_ready())
+            })
+            .cloned()
             .ok_or_else(|| {
                 CmError::Conflict(format!(
-                    "template '{template_id}' has no active session in ready or idle state"
+                    "'{id}' has no active session in ready or idle state"
                 ))
             })?;
+        let template = self.get_template(&session.template_id)?;
         self.backup_user_folders(&template, &session, BackupTrigger::Manual)
             .await
     }
 
     pub async fn pull(
         &self,
-        template_id: &str,
+        id: &str,
         remote_path: &str,
         local_path: &Path,
     ) -> Result<PullResult> {
-        let _template = self.get_template(template_id)?;
         let remote = validate_pull_paths(remote_path, local_path)?;
-        let session = self
-            .db
-            .active_sessions()?
-            .into_iter()
-            .find(|s| s.template_id == template_id && s.state.is_running_or_ready())
-            .ok_or_else(|| {
-                CmError::Conflict(format!(
-                    "template '{template_id}' has no active session in ready or idle state"
-                ))
-            })?;
+        let active = self.db.active_sessions()?;
+        let session = active
+            .iter()
+            .find(|s| s.pod_id == id && s.state.is_running_or_ready())
+            .or_else(|| {
+                active
+                    .iter()
+                    .find(|s| s.template_id == id && s.state.is_running_or_ready())
+            })
+            .cloned();
+        let session = match session {
+            Some(s) => s,
+            None => {
+                // Distinguish nonexistent template/pod from inactive one.
+                if self.db.get_pod(id)?.is_none() && self.get_template(id).is_err() {
+                    return Err(CmError::TemplateNotFound(id.to_owned()));
+                }
+                return Err(CmError::Conflict(format!(
+                    "'{id}' has no active session in ready or idle state"
+                )));
+            }
+        };
+        let pod_id = session.pod_id.clone();
 
-        let lock = self.template_lock(template_id);
+        let lock = self.template_lock(&pod_id);
         let _guard = lock.lock().await;
 
-        self.record_bridge_activity(template_id, "pull");
+        self.record_bridge_activity(&pod_id, "pull");
 
         let probe_script = format!(
             "p='{remote}'\nif [ -d \"$p\" ]; then\n  tar -czf /content/cm/pull.tar.gz -C \"$(dirname \"$p\")\" \"$(basename \"$p\")\"\n  echo \"__CM_PULL=dir $(stat -c %s /content/cm/pull.tar.gz)\"\nelif [ -f \"$p\" ]; then\n  echo \"__CM_PULL=file $(stat -c %s \"$p\")\"\nelse\n  echo \"__CM_PULL=missing\"\nfi"
@@ -1067,7 +1410,7 @@ impl ManagerState {
             }
             PullProbe::File(size_bytes) => {
                 self.append_log(
-                    template_id,
+                    &pod_id,
                     format!("pulling file {remote} ({size_bytes} bytes)"),
                 );
                 if let Some(parent) = local_path.parent() {
@@ -1085,7 +1428,7 @@ impl ManagerState {
             }
             PullProbe::Dir(size_bytes) => {
                 self.append_log(
-                    template_id,
+                    &pod_id,
                     format!("pulling directory {remote} ({size_bytes} bytes archive)"),
                 );
                 std::fs::create_dir_all(&self.paths.data_dir)?;
@@ -1127,7 +1470,7 @@ impl ManagerState {
             }
         };
 
-        self.record_bridge_activity(template_id, "pull");
+        self.record_bridge_activity(&pod_id, "pull");
         Ok(result)
     }
 
@@ -1149,8 +1492,8 @@ impl ManagerState {
                 .backup_user_folders(&template, &sess, BackupTrigger::Periodic)
                 .await
             {
-                warn!(template = %template.id, "periodic backup failed: {e}");
-                self.append_log(&template.id, format!("periodic backup failed: {e}"));
+                warn!(pod = %sess.pod_id, template = %template.id, "periodic backup failed: {e}");
+                self.append_log(&sess.pod_id, format!("periodic backup failed: {e}"));
             }
         }
     }
@@ -1164,16 +1507,17 @@ impl ManagerState {
         if template.user_folders.is_empty() {
             return Ok(());
         }
+        let pod_id = &session.pod_id;
         let latest = self
             .paths
             .userdata_dir
-            .join(&template.id)
+            .join(pod_id)
             .join("latest.tar.gz");
         if !latest.exists() {
             return Ok(());
         }
         if no_restore {
-            self.append_log(&template.id, "restore skipped by request");
+            self.append_log(pod_id, "restore skipped by request");
             return Ok(());
         }
 
@@ -1209,14 +1553,18 @@ impl ManagerState {
     }
 
     async fn fail_session(&self, session: &mut SessionRecord, template: &Template, reason: String) {
-        error!(template = %template.id, "session failed: {reason}");
-        self.append_log(&template.id, format!("ERROR: {reason}"));
+        let reason = redact_credentials(&reason);
+        let pod_id = session.pod_id.clone();
+        error!(pod = %pod_id, template = %template.id, "session failed: {reason}");
+        self.append_log(&pod_id, format!("ERROR: {reason}"));
         let _ = self.colab.stop_session(&session.colab_session_name).await;
-        self.bridges.stop_bridge(&template.id);
-        let tunnel = { self.tunnels.lock().unwrap().remove(&template.id) };
+        self.bridges.stop_bridge(&pod_id);
+        let tunnel = { self.tunnels.lock().unwrap().remove(&pod_id) };
         if let Some(t) = tunnel {
             t.stop().await;
         }
+        self.paths
+            .remove_session_ssh_key(&session.colab_session_name);
         let _ = self.db.release_session_leases(&session.id);
 
         session.state = SessionState::Failed;
@@ -1226,37 +1574,39 @@ impl ManagerState {
         let _ = self.db.record_event(
             EventKind::Err,
             Some(&template.id),
-            &format!("{} failed to start.", template.name),
+            &format!("{pod_id} failed to start."),
             &reason,
         );
         self.notify_ui();
     }
 
-    pub async fn stop_template(
+    pub async fn stop_pod(
         &self,
-        template_id: &str,
+        id: &str,
         reason: &str,
         kind: EventKind,
     ) -> Result<SessionRecord> {
-        let template = self.get_template(template_id)?;
-        let mut session = self
-            .db
-            .active_sessions()?
-            .into_iter()
-            .find(|s| s.template_id == template_id)
-            .ok_or_else(|| CmError::SessionNotActive(template_id.to_owned()))?;
+        let active = self.db.active_sessions()?;
+        let mut session = active
+            .iter()
+            .find(|s| s.pod_id == id)
+            .or_else(|| active.iter().find(|s| s.template_id == id))
+            .cloned()
+            .ok_or_else(|| CmError::SessionNotActive(id.to_owned()))?;
+        let template = self.get_template(&session.template_id)?;
+        let pod_id = session.pod_id.clone();
 
         session.state = SessionState::Stopping;
         self.db.update_session(&session)?;
-        self.append_log(&template.id, format!("stopping ({reason})"));
+        self.append_log(&pod_id, format!("stopping ({reason})"));
         self.notify_ui();
 
         if let Err(e) = self
             .backup_user_folders(&template, &session, BackupTrigger::Stop)
             .await
         {
-            warn!(template = %template.id, "stop backup failed: {e}");
-            self.append_log(&template.id, format!("backup failed: {e}"));
+            warn!(pod = %pod_id, template = %template.id, "stop backup failed: {e}");
+            self.append_log(&pod_id, format!("backup failed: {e}"));
             let _ = self.db.record_event(
                 EventKind::Err,
                 Some(&template.id),
@@ -1265,13 +1615,15 @@ impl ManagerState {
             );
         }
 
-        self.bridges.stop_bridge(&template.id);
-        let tunnel = { self.tunnels.lock().unwrap().remove(&template.id) };
+        self.bridges.stop_bridge(&pod_id);
+        let tunnel = { self.tunnels.lock().unwrap().remove(&pod_id) };
         if let Some(t) = tunnel {
             t.stop().await;
         }
+        self.paths
+            .remove_session_ssh_key(&session.colab_session_name);
         if let Err(e) = self.colab.stop_session(&session.colab_session_name).await {
-            warn!(template = %template.id, "colab stop warning: {e}");
+            warn!(pod = %pod_id, template = %template.id, "colab stop warning: {e}");
         }
         self.db.release_session_leases(&session.id)?;
         self.failed_keepalives.lock().unwrap().remove(&session.id);
@@ -1284,8 +1636,8 @@ impl ManagerState {
 
         let dur = (now - session.started_at).num_seconds();
         let title = match kind {
-            EventKind::Auto => format!("{} turned itself off.", template.name),
-            _ => format!("You turned off {}.", template.name),
+            EventKind::Auto => format!("{pod_id} turned itself off."),
+            _ => format!("You turned off {pod_id}."),
         };
         let detail = format!(
             "{reason} ({:.1} credits in {}).",
@@ -1294,19 +1646,28 @@ impl ManagerState {
         );
         self.db
             .record_event(kind, Some(&template.id), &title, &detail)?;
-        self.append_log(&template.id, "stopped");
+        self.append_log(&pod_id, "stopped");
         self.notify_ui();
         Ok(session)
     }
 
-    pub fn extend_session(&self, template_id: &str, minutes: i64) -> Result<SessionRecord> {
-        let template = self.get_template(template_id)?;
-        let mut session = self
-            .db
-            .active_sessions()?
-            .into_iter()
-            .find(|s| s.template_id == template_id)
-            .ok_or_else(|| CmError::SessionNotActive(template_id.to_owned()))?;
+    pub async fn stop_template(
+        &self,
+        id: &str,
+        reason: &str,
+        kind: EventKind,
+    ) -> Result<SessionRecord> {
+        self.stop_pod(id, reason, kind).await
+    }
+
+    pub fn extend_session(&self, id: &str, minutes: i64) -> Result<SessionRecord> {
+        let active = self.db.active_sessions()?;
+        let mut session = active
+            .iter()
+            .find(|s| s.pod_id == id)
+            .or_else(|| active.iter().find(|s| s.template_id == id))
+            .cloned()
+            .ok_or_else(|| CmError::SessionNotActive(id.to_owned()))?;
         let now = Utc::now();
         let base = session.extended_until.filter(|t| *t > now).unwrap_or(now);
         session.extended_until = Some(base + chrono::Duration::minutes(minutes));
@@ -1315,33 +1676,35 @@ impl ManagerState {
         self.db.update_session(&session)?;
         self.db.record_event(
             EventKind::You,
-            Some(template_id),
-            &format!("Kept {} on for {} more min.", template.name, minutes),
+            Some(&session.template_id),
+            &format!("Kept {} on for {} more min.", session.pod_id, minutes),
             "",
         )?;
         self.notify_ui();
         Ok(session)
     }
 
-    pub fn acquire_lease(&self, template_id: &str, owner: String, ttl_secs: u64) -> Result<Lease> {
-        let session = self
-            .db
-            .active_sessions()?
-            .into_iter()
-            .find(|s| s.template_id == template_id)
-            .ok_or_else(|| CmError::SessionNotActive(template_id.to_owned()))?;
+    pub fn acquire_lease(&self, id: &str, owner: String, ttl_secs: u64) -> Result<Lease> {
+        let active = self.db.active_sessions()?;
+        let session = active
+            .iter()
+            .find(|s| s.pod_id == id)
+            .or_else(|| active.iter().find(|s| s.template_id == id))
+            .cloned()
+            .ok_or_else(|| CmError::SessionNotActive(id.to_owned()))?;
         let now = Utc::now();
         let lease = Lease {
             id: uuid::Uuid::new_v4().to_string(),
             session_id: session.id.clone(),
-            template_id: template_id.to_owned(),
+            pod_id: session.pod_id.clone(),
+            template_id: session.template_id.clone(),
             owner: owner.clone(),
             acquired_at: now,
             expires_at: now + chrono::Duration::seconds(ttl_secs as i64),
         };
         self.db.acquire_lease(&lease)?;
         self.append_log(
-            template_id,
+            &session.pod_id,
             format!("lease acquired by {owner} ({ttl_secs}s)"),
         );
         self.notify_ui();
@@ -1369,9 +1732,13 @@ impl ManagerState {
         Ok(lease)
     }
 
-    pub fn record_bridge_activity(&self, template_id: &str, note: &str) {
+    pub fn record_bridge_activity(&self, pod_id: &str, note: &str) {
         if let Ok(active) = self.db.active_sessions()
-            && let Some(mut session) = active.into_iter().find(|s| s.template_id == template_id)
+            && let Some(mut session) = active
+                .iter()
+                .find(|s| s.pod_id == pod_id)
+                .or_else(|| active.iter().find(|s| s.template_id == pod_id))
+                .cloned()
         {
             session.last_use_at = Utc::now();
             if session.state == SessionState::Idle {
@@ -1380,7 +1747,7 @@ impl ManagerState {
             let _ = self.db.update_session(&session);
         }
         if note != "traffic" {
-            self.append_log(template_id, format!("bridge: {note}"));
+            self.append_log(pod_id, format!("bridge: {note}"));
         } else {
             self.notify_ui();
         }
@@ -1427,7 +1794,7 @@ impl ManagerState {
                 session_budget_exceeded(&sess, &template, today_spent, month_spent, limits)
             {
                 let _ = self
-                    .stop_template(&template.id, &reason, EventKind::Auto)
+                    .stop_pod(&sess.pod_id, &reason, EventKind::Auto)
                     .await;
                 continue;
             }
@@ -1441,7 +1808,7 @@ impl ManagerState {
                 if !has_lease && !extended && idle_secs >= limit_secs {
                     let reason = format!("Nobody used it for {} minutes", template.idle_minutes);
                     let _ = self
-                        .stop_template(&template.id, &reason, EventKind::Auto)
+                        .stop_pod(&sess.pod_id, &reason, EventKind::Auto)
                         .await;
                 }
             }
@@ -1480,7 +1847,8 @@ impl ManagerState {
                 }
                 Err(e) => {
                     all_ok = false;
-                    last_err = Some(e.to_string());
+                    let e = redact_credentials(&e.to_string());
+                    last_err = Some(e.clone());
                     self.failed_keepalives
                         .lock()
                         .unwrap()
@@ -1630,11 +1998,13 @@ impl ManagerState {
             }
 
             warn!(session = %sess.colab_session_name, "session vanished on Colab backend");
-            self.bridges.stop_bridge(&sess.template_id);
-            let tunnel = { self.tunnels.lock().unwrap().remove(&sess.template_id) };
+            let pod_id = sess.pod_id.clone();
+            self.bridges.stop_bridge(&pod_id);
+            let tunnel = { self.tunnels.lock().unwrap().remove(&pod_id) };
             if let Some(t) = tunnel {
                 t.stop().await;
             }
+            self.paths.remove_session_ssh_key(&sess.colab_session_name);
             let _ = self.db.release_session_leases(&sess.id);
             self.failed_keepalives.lock().unwrap().remove(&sess.id);
 
@@ -1645,17 +2015,13 @@ impl ManagerState {
             let _ = self.db.update_session(&sess);
 
             let template = self.get_template(&sess.template_id).ok();
-            let display_name = template
-                .as_ref()
-                .map(|t| t.name.as_str())
-                .unwrap_or(&sess.template_id);
             let _ = self.db.record_event(
                 EventKind::Err,
                 Some(&sess.template_id),
-                &format!("{display_name} was ended by Colab"),
+                &format!("{pod_id} was ended by Colab"),
                 "Session was no longer listed on Colab.",
             );
-            self.append_log(&sess.template_id, "session lost: ended by Colab");
+            self.append_log(&pod_id, "session lost: ended by Colab");
             self.notify_ui();
 
             if let Some(tpl) = template
@@ -1664,29 +2030,65 @@ impl ManagerState {
                 let since = now - chrono::Duration::minutes(60);
                 let recent_losses = self
                     .db
-                    .count_recent_lost_sessions(&tpl.id, since)
+                    .count_recent_lost_sessions_for_pod(&pod_id, since)
                     .unwrap_or(0);
                 if recent_losses >= 2 {
                     let _ = self.db.record_event(
                         EventKind::Err,
                         Some(&tpl.id),
-                        &format!("{} was lost twice within an hour; not recreating", tpl.name),
+                        &format!("{pod_id} was lost twice within an hour; not recreating"),
                         "Automatic recovery paused to avoid repeated loss.",
                     );
                     self.notify_ui();
                 } else if let Err(e) = self
-                    .start_template(&tpl.id, "recovery", Some(sess.gpu), None, 3600, false)
+                    .start_pod(&pod_id, "recovery", Some(sess.gpu), None, 3600, false)
                     .await
                 {
                     let _ = self.db.record_event(
                         EventKind::Err,
                         Some(&tpl.id),
-                        &format!("{} recovery start failed", tpl.name),
+                        &format!("{pod_id} recovery start failed"),
                         &e.to_string(),
                     );
                     self.notify_ui();
                 }
             }
+        }
+    }
+}
+
+pub fn format_bytes_short(bytes: u64) -> String {
+    if bytes >= 1024 * 1024 * 1024 {
+        format!("{:.1} GiB", bytes as f64 / (1024.0 * 1024.0 * 1024.0))
+    } else if bytes >= 1024 * 1024 {
+        format!("{:.1} MiB", bytes as f64 / (1024.0 * 1024.0))
+    } else if bytes >= 1024 {
+        format!("{:.1} KiB", bytes as f64 / 1024.0)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+/// Delete SSH material of sessions that are no longer active (left over by
+/// a daemon that stopped before tearing a session down), including the
+/// former shared key files directly under `ssh/`.
+fn remove_stale_ssh_keys(paths: &AppPaths, db: &Database) {
+    let active: HashSet<String> = db
+        .active_sessions()
+        .map(|v| v.into_iter().map(|s| s.colab_session_name).collect())
+        .unwrap_or_default();
+    let Ok(entries) = std::fs::read_dir(paths.data_dir.join("ssh")) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        let path = entry.path();
+        if path.is_dir() {
+            if !active.contains(&name) {
+                let _ = std::fs::remove_dir_all(&path);
+            }
+        } else {
+            let _ = std::fs::remove_file(&path);
         }
     }
 }

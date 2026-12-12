@@ -58,7 +58,7 @@ async fn web_pages_and_api_lifecycle() {
     let client = reqwest::Client::new();
 
     // 1. Topcoat SSR pages & CSS
-    for path in ["/", "/templates", "/history", "/settings", "/app.css"] {
+    for path in ["/", "/templates", "/secrets", "/history", "/settings", "/app.css"] {
         let resp = client
             .get(format!("{base_url}{path}"))
             .send()
@@ -75,7 +75,18 @@ async fn web_pages_and_api_lifecycle() {
         .await
         .unwrap();
     assert!(settings_html.contains("Spending limits"));
-    assert!(settings_html.contains("Secrets"));
+    assert!(settings_html.contains("stepper"));
+    assert!(settings_html.contains("switch"));
+    let secrets_html = client
+        .get(format!("{base_url}/secrets"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(secrets_html.contains("Secrets"));
+    assert!(secrets_html.contains("Add secret"));
     let home_html = client
         .get(format!("{base_url}/"))
         .send()
@@ -85,7 +96,7 @@ async fn web_pages_and_api_lifecycle() {
         .await
         .unwrap();
     assert!(home_html.contains("colab-manager"));
-    assert!(home_html.contains("Active machines"));
+    assert!(home_html.contains("Active pods"));
 
     let tpl_browse_html = client
         .get(format!("{base_url}/templates"))
@@ -1180,7 +1191,7 @@ async fn session_loss_detection_outage_guard_and_bounded_recreate() {
         events
             .iter()
             .any(|e| e.kind == cm_core::EventKind::Err
-                && e.title == "Image studio was ended by Colab"),
+                && e.title == "image-studio was ended by Colab"),
         "expected ended-by-Colab error event, got: {events:?}"
     );
 
@@ -1408,6 +1419,379 @@ async fn lease_renew_api_and_cm_attach_down_on_exit() {
     assert_eq!(state.db.active_sessions().unwrap().len(), 1);
     assert_eq!(state.db.active_leases().unwrap().len(), 1);
     assert_eq!(state.db.active_leases().unwrap()[0].owner, "other-agent");
+
+    handle.abort();
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[tokio::test]
+async fn pod_multi_deploy_restart_delete_and_template_guard() {
+    let mock = MockColabClient::default();
+    let mock_state = Arc::clone(&mock.state);
+    let (root, base_url, state, handle) = spawn_test_server(mock).await;
+    let client = reqwest::Client::new();
+
+    // Configure user_folders on image-studio so per-pod backups are exercised
+    let mut img_tpl = state.get_template("image-studio").unwrap();
+    img_tpl.user_folders = vec!["/content/work".to_owned()];
+    cm_core::templates::save_template(&state.paths.templates_dir, &img_tpl).unwrap();
+
+    // 1. Deploy two simultaneous pods from the same template (image-studio, base port 18188)
+    let p1_resp: serde_json::Value = client
+        .post(format!("{base_url}/api/v1/pods"))
+        .json(&serde_json::json!({
+            "template_id": "image-studio",
+            "name": "img-a",
+            "gpu": "l4",
+            "initiator": "test"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(p1_resp["pod"]["id"], "img-a");
+    assert_eq!(p1_resp["pod"]["local_port"], 18188);
+
+    let p2_resp: serde_json::Value = client
+        .post(format!("{base_url}/api/v1/pods"))
+        .json(&serde_json::json!({
+            "template_id": "image-studio",
+            "name": "img-b",
+            "gpu": "t4",
+            "initiator": "test"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(p2_resp["pod"]["id"], "img-b");
+    assert_eq!(p2_resp["pod"]["local_port"], 18189);
+
+    for _ in 0..40 {
+        let active = state.db.active_sessions().unwrap();
+        let ready_count = active
+            .iter()
+            .filter(|s| (s.pod_id == "img-a" || s.pod_id == "img-b") && s.state == SessionState::Ready)
+            .count();
+        if ready_count == 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    let snap: cm_core::StatusSnapshot = client
+        .get(format!("{base_url}/api/v1/status"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let tpl_view = snap
+        .templates
+        .iter()
+        .find(|t| t.template.id == "image-studio")
+        .unwrap();
+    assert_eq!(tpl_view.pod_count, 2);
+    assert_eq!(tpl_view.running_pod_count, 2);
+    assert_eq!(snap.pods.len(), 2);
+
+    // 2. Refuses deleting a running pod (409) and refuses deleting template with pods (409)
+    let del_running = client
+        .delete(format!("{base_url}/api/v1/pods/img-a"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(del_running.status(), 409);
+
+    let del_tpl_busy = client
+        .delete(format!("{base_url}/api/v1/templates/image-studio"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(del_tpl_busy.status(), 409);
+
+    // 3. Stop img-a (saving backup) while img-b keeps running
+    mock_state
+        .lock()
+        .unwrap()
+        .bash_outputs
+        .push_back(Ok("__CM_BACKUP=256\n".to_owned()));
+    let stop_a = client
+        .post(format!("{base_url}/api/v1/pods/img-a/stop"))
+        .json(&serde_json::json!({ "reason": "done for now" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(stop_a.status(), 200);
+    assert!(
+        state
+            .paths
+            .userdata_dir
+            .join("img-a/latest.tar.gz")
+            .exists(),
+        "stopped pod img-a should keep its isolated backup"
+    );
+    assert_eq!(state.db.active_sessions().unwrap().len(), 1);
+    assert_eq!(state.db.active_sessions().unwrap()[0].pod_id, "img-b");
+
+    // 4. Restart stopped pod img-a on a different supported GPU (T4)
+    let restart_a: cm_core::SessionRecord = client
+        .post(format!("{base_url}/api/v1/pods/img-a/start"))
+        .json(&serde_json::json!({ "gpu": "t4", "initiator": "test" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(restart_a.pod_id, "img-a");
+    assert_eq!(restart_a.gpu, cm_core::GpuTier::T4);
+    for _ in 0..40 {
+        if state
+            .db
+            .active_sessions()
+            .unwrap()
+            .iter()
+            .any(|s| s.pod_id == "img-a" && s.state == SessionState::Ready)
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    // 5. Stop img-a and delete it -> removes pod record + backup dir, leaves template & img-b intact
+    mock_state
+        .lock()
+        .unwrap()
+        .bash_outputs
+        .push_back(Ok("__CM_BACKUP=256\n".to_owned()));
+    assert_eq!(
+        client
+            .post(format!("{base_url}/api/v1/pods/img-a/stop"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    let del_a = client
+        .delete(format!("{base_url}/api/v1/pods/img-a"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(del_a.status(), 200);
+    assert!(!state.paths.userdata_dir.join("img-a").exists());
+
+    let pods_after: Vec<cm_core::PodView> = client
+        .get(format!("{base_url}/api/v1/pods"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(pods_after.len(), 1);
+    assert_eq!(pods_after[0].pod.id, "img-b");
+
+    // Template still intact
+    assert_eq!(
+        client
+            .get(format!("{base_url}/api/v1/templates/image-studio"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+
+    handle.abort();
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[tokio::test]
+async fn secrets_page_missing_tracking_and_template_assignment() {
+    cm_core::secrets::install_in_memory_keyring();
+
+    let mock = MockColabClient::default();
+    let (root, base_url, _state, handle) = spawn_test_server(mock).await;
+    let client = reqwest::Client::new();
+
+    // Template requiring a not-yet-stored secret
+    let tpl = serde_json::json!({
+        "id": "sec-check",
+        "name": "Secret Check",
+        "description": "Needs MISSING_KEY",
+        "hardware": ["cpu"],
+        "secrets": ["MISSING_KEY"],
+        "contract": { "service": "shell", "local_port": null, "vm_port": null, "health": null },
+        "idle_minutes": 10,
+        "budget_per_session": 5.0
+    });
+    assert_eq!(
+        client
+            .post(format!("{base_url}/api/v1/templates"))
+            .json(&tpl)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+
+    let snap_before: cm_core::StatusSnapshot = client
+        .get(format!("{base_url}/api/v1/status"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        snap_before
+            .missing_secrets
+            .contains(&"MISSING_KEY".to_owned()),
+        "expected MISSING_KEY in missing_secrets, got {:?}",
+        snap_before.missing_secrets
+    );
+
+    let secrets_html = client
+        .get(format!("{base_url}/secrets"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(secrets_html.contains("MISSING_KEY"));
+    assert!(secrets_html.contains("nav-badge"));
+
+    // Store secret and assign to both sec-check and workbench
+    let put_resp = client
+        .put(format!("{base_url}/api/v1/secrets/MISSING_KEY"))
+        .json(&serde_json::json!({
+            "value": "super_secret_val",
+            "templates": ["sec-check", "workbench"]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(put_resp.status(), 204);
+
+    let list: Vec<cm_core::secrets::SecretInfo> = client
+        .get(format!("{base_url}/api/v1/secrets"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let entry = list.iter().find(|s| s.name == "MISSING_KEY").unwrap();
+    assert!(entry.updated_at.is_some());
+    assert!(entry.used_by.contains(&"sec-check".to_owned()));
+    assert!(entry.used_by.contains(&"workbench".to_owned()));
+
+    let snap_after: cm_core::StatusSnapshot = client
+        .get(format!("{base_url}/api/v1/status"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(snap_after.missing_secrets.is_empty());
+    assert!(snap_after.secrets_count >= 1);
+
+    // Cleanup secret from shared in-memory keyring
+    let _ = client
+        .delete(format!("{base_url}/api/v1/secrets/MISSING_KEY"))
+        .send()
+        .await;
+
+    handle.abort();
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[tokio::test]
+async fn cli_pod_create_list_stop_start_delete() {
+    let mock = MockColabClient::default();
+    let (root, base_url, state, handle) = spawn_test_server(mock).await;
+    let port: u16 = base_url.rsplit(':').next().unwrap().parse().unwrap();
+    let cm_bin = find_or_build_cm_bin();
+
+    let run_cm = |args: Vec<&'static str>| {
+        let cm_bin = cm_bin.clone();
+        let config_dir = state.paths.config_dir.clone();
+        let data_dir = state.paths.data_dir.clone();
+        async move {
+            tokio::process::Command::new(&cm_bin)
+                .args(args)
+                .env("CM_HOST", "127.0.0.1")
+                .env("CM_PORT", port.to_string())
+                .env("CM_CONFIG_DIR", &config_dir)
+                .env("CM_DATA_DIR", &data_dir)
+                .output()
+                .await
+                .expect("cm command should execute")
+        }
+    };
+
+    // Create & wait
+    let out = run_cm(vec![
+        "--json",
+        "pod",
+        "create",
+        "workbench",
+        "--name",
+        "cli-pod-1",
+        "--wait",
+    ])
+    .await;
+    assert!(
+        out.status.success(),
+        "cm pod create failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let created: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(created["ready"], true);
+    assert_eq!(created["pod"], "cli-pod-1");
+
+    // List
+    let out = run_cm(vec!["--json", "pod", "list"]).await;
+    assert!(out.status.success());
+    let pods: Vec<cm_core::PodView> = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(pods.len(), 1);
+    assert_eq!(pods[0].pod.id, "cli-pod-1");
+
+    // Stop
+    let out = run_cm(vec!["--json", "pod", "stop", "cli-pod-1"]).await;
+    assert!(out.status.success());
+    assert!(state.db.active_sessions().unwrap().is_empty());
+
+    // Start again
+    let out = run_cm(vec!["--json", "pod", "start", "cli-pod-1", "--wait"]).await;
+    assert!(
+        out.status.success(),
+        "cm pod start failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // Stop & delete
+    assert!(run_cm(vec!["pod", "stop", "cli-pod-1"]).await.status.success());
+    let out = run_cm(vec!["--json", "pod", "delete", "cli-pod-1"]).await;
+    assert!(
+        out.status.success(),
+        "cm pod delete failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(state.db.list_pods().unwrap().is_empty());
 
     handle.abort();
     let _ = std::fs::remove_dir_all(root);

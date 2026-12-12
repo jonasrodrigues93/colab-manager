@@ -1,50 +1,76 @@
 use std::sync::Arc;
 
+use chrono::{Datelike, Utc};
 use cm_core::SpendingLimits;
 use topcoat::Result;
 use topcoat::context::{Cx, context};
 use topcoat::router::page;
-use topcoat::runtime::{Event, procedure, signal};
+use topcoat::runtime::{Event, Signal, procedure, record, shard, signal};
 use topcoat::view::{View, view};
 
 use crate::manager::ManagerState;
+use crate::ui_home::logout_proc;
 
-fn format_secrets_rows(mgr: &ManagerState) -> Vec<(String, String)> {
-    mgr.list_secrets()
-        .unwrap_or_default()
-        .into_iter()
-        .map(|sec| {
-            let used_label = if sec.used_by.is_empty() {
-                "Not assigned to any template".to_owned()
-            } else {
-                format!("Used by {}", sec.used_by.join(", "))
-            };
-            (sec.name, used_label)
-        })
-        .collect()
+#[record]
+#[derive(Clone, PartialEq)]
+struct LimitsDraft {
+    min_str: String,
+    day_str: String,
+    month_on: bool,
+    month_str: String,
+    cycle_str: String,
+}
+
+impl LimitsDraft {
+    fn from_limits(l: SpendingLimits) -> Self {
+        Self {
+            min_str: format!("{:.0}", l.min_balance_cu),
+            day_str: format!("{:.0}", l.daily_limit_cu),
+            month_on: l.monthly_limit_cu.is_some(),
+            month_str: l
+                .monthly_limit_cu
+                .map(|m| format!("{m:.0}"))
+                .unwrap_or_else(|| "120".to_owned()),
+            cycle_str: l.month_start_day.to_string(),
+        }
+    }
+}
+
+fn step_f64(raw: &str, delta: f64, min: f64, max: Option<f64>) -> String {
+    let cur = raw.trim().parse::<f64>().unwrap_or(min);
+    let mut next = (cur + delta).max(min);
+    if let Some(hi) = max {
+        next = next.min(hi);
+    }
+    format!("{next:.0}")
+}
+
+fn next_cycle_label(cycle_day: u8) -> String {
+    let now = Utc::now().date_naive();
+    let d = cycle_day.clamp(1, 28) as u32;
+    let target = if now.day() < d {
+        now.with_day(d).unwrap_or(now)
+    } else {
+        let (y, m) = if now.month() == 12 {
+            (now.year() + 1, 1)
+        } else {
+            (now.year(), now.month() + 1)
+        };
+        chrono::NaiveDate::from_ymd_opt(y, m, d).unwrap_or(now)
+    };
+    target.format("%b %-d").to_string()
 }
 
 #[page]
 pub async fn page(cx: &Cx) -> Result<impl View> {
     let mgr = context::<Arc<ManagerState>>(cx);
-    let limits = mgr.db.spending_limits()?;
+    let snap = mgr.snapshot()?;
+    let saved_init = LimitsDraft::from_limits(snap.limits);
 
-    let min_bal_str = signal(cx, || format!("{:.0}", limits.min_balance_cu));
-    let day_lim_str = signal(cx, || format!("{:.0}", limits.daily_limit_cu));
-    let month_lim_str = signal(cx, || {
-        limits
-            .monthly_limit_cu
-            .map(|m| format!("{m:.0}"))
-            .unwrap_or_default()
-    });
-    let month_day_str = signal(cx, || limits.month_start_day.to_string());
-
-    let secrets_rows = signal(cx, || format_secrets_rows(mgr));
-    let sec_name_str = signal(cx, String::new);
-    let sec_val_str = signal(cx, String::new);
+    let draft = signal(cx, || saved_init.clone());
+    let saved = signal(cx, || saved_init.clone());
     let toast = signal(cx, || None::<String>);
 
-    let current_secrets = secrets_rows.get();
     let cur_toast = toast.get();
 
     Ok(view! {
@@ -52,172 +78,84 @@ pub async fn page(cx: &Cx) -> Result<impl View> {
             <div class="prof-head">
                 <div>
                     <h1>"Settings"</h1>
-                    <p>"Spending guardrails and OS keyring secrets shared by the dashboard and CLI."</p>
+                    <p>"Spending guardrails shared by the dashboard, the CLI and every agent."</p>
                 </div>
             </div>
 
-            <div class="h-grid">
-                <div>
-                    <div class="sec"><h2>"Spending limits"</h2></div>
-                    <div class="card limits">
-                        <p class="sec-sub">"Guardrails applied globally before starting or continuing any Colab runtime."</p>
-                        <label class="lim">
-                            "Don't start anything when fewer than "
-                            <input
-                                class="input short"
-                                type="number"
-                                min="0"
-                                :value=$(min_bal_str.get())
-                                @input=$(|e: Event| min_bal_str.set(e.target.value))
-                            >
-                            " credits are left"
-                        </label>
-                        <label class="lim">
-                            "Turn everything off after "
-                            <input
-                                class="input short"
-                                type="number"
-                                min="1"
-                                :value=$(day_lim_str.get())
-                                @input=$(|e: Event| day_lim_str.set(e.target.value))
-                            >
-                            " credits in one day"
-                        </label>
-                        <label class="lim">
-                            "Turn everything off after "
-                            <input
-                                class="input short"
-                                type="number"
-                                min="1"
-                                placeholder="off"
-                                :value=$(month_lim_str.get())
-                                @input=$(|e: Event| month_lim_str.set(e.target.value))
-                            >
-                            " credits in one month (empty = no limit)"
-                        </label>
-                        <label class="lim">
-                            "Monthly billing cycle starts on day "
-                            <input
-                                class="input short"
-                                type="number"
-                                min="1"
-                                max="28"
-                                :value=$(month_day_str.get())
-                                @input=$(|e: Event| month_day_str.set(e.target.value))
-                            >
-                            " of the month (1..28)"
-                        </label>
-                        <div class="save">
-                            <button
-                                type="button"
-                                class="btn"
-                                @click=$(async |_e| {
-                                    let res = save_limits_proc(
-                                        min_bal_str.get(),
-                                        day_lim_str.get(),
-                                        month_lim_str.get(),
-                                        month_day_str.get(),
-                                    ).await;
-                                    if res.is_ok() {
-                                        toast.set(Some(res.unwrap()));
-                                    } else {
-                                        toast.set(Some(res.unwrap_err()));
-                                    }
-                                })
-                            >
-                                "Save limits"
-                            </button>
-                            <span class="state">"Applies immediately."</span>
+            <div class="set-grid">
+                limits_card(
+                    draft_val: $(draft.get()),
+                    saved_val: $(saved.get()),
+                    balance_cu: snap.balance_cu,
+                    today_spent_cu: snap.today_spent_cu,
+                    month_spent_cu: snap.month_spent_cu,
+                    draft: draft.clone(),
+                    saved: saved.clone(),
+                    toast: toast.clone(),
+                )
+
+                <div class="col">
+                    <div class="card side-card">
+                        <div class="side-head"><h3>"Colab account"</h3></div>
+                        <div class="acct-row">
+                            <span>"Signed in as"</span>
+                            <b>
+                                if snap.auth_authenticated {
+                                    (snap.auth_email.clone().unwrap_or_else(|| "Google Colab".to_owned()))
+                                } else {
+                                    "Not signed in"
+                                }
+                            </b>
+                        </div>
+                        <div class="acct-row">
+                            <span>"Balance"</span>
+                            <b>
+                                if let Some(bal) = snap.balance_cu {
+                                    (format!("{bal:.1} credits"))
+                                } else {
+                                    "Unavailable"
+                                }
+                            </b>
+                        </div>
+                        <div class="acct-row">
+                            <span class="muted">"Used by the dashboard and " <code>"cm"</code></span>
+                            if snap.auth_authenticated {
+                                <button
+                                    type="button"
+                                    class="btn quiet-danger"
+                                    @click=$(async |_e| {
+                                        let msg = logout_proc().await;
+                                        toast.set(Some(msg));
+                                    })
+                                >
+                                    "Sign out"
+                                </button>
+                            } else {
+                                <a class="btn small" href="/auth/login">"Sign in"</a>
+                            }
                         </div>
                     </div>
-                </div>
 
-                <div>
-                    <div class="sec"><h2>"Secrets"</h2></div>
-                    <div class="card limits">
-                        <p class="sec-sub">
-                            "Stored in your OS keyring, injected via /content/cm/secrets.env (mode 0600), and redacted from logs."
-                        </p>
-                        if current_secrets.is_empty() {
-                            <div class="empty" style="padding:14px 0 18px">"No secrets stored in the OS keyring yet."</div>
-                        } else {
-                            <div class="secrets-list">
-                                #[key(sec.0)]
-                                for sec in &current_secrets {
-                                    let sname = sec.0.clone();
-                                    let used_label = sec.1.clone();
-                                    <div class="secret-row">
-                                        <div class="secret-meta">
-                                            <span class="secret-key">(sname.clone())</span>
-                                            <small class="muted">(used_label)</small>
-                                        </div>
-                                        <button
-                                            type="button"
-                                            class="btn quiet-danger small"
-                                            @click=$(async |_e| {
-                                                let res = delete_secret_proc(sname.clone()).await;
-                                                if res.is_ok() {
-                                                    secrets_rows.set(res.unwrap());
-                                                    toast.set(Some("Secret deleted.".to_owned()));
-                                                } else {
-                                                    toast.set(Some(res.unwrap_err()));
-                                                }
-                                            })
-                                        >
-                                            "Remove"
-                                        </button>
-                                    </div>
-                                }
-                            </div>
-                        }
-
-                        <div class="group" style="margin-top:8px">
-                            <h3>"Add or update secret"</h3>
-                            <p>"Uppercase letters, digits, and underscores (e.g. HF_TOKEN)."</p>
-                            <div class="row">
-                                <div class="f">
-                                    <label for="sec-name">"Secret name"</label>
-                                    <input
-                                        class="input"
-                                        id="sec-name"
-                                        placeholder="HF_TOKEN"
-                                        :value=$(sec_name_str.get())
-                                        @input=$(|e: Event| sec_name_str.set(e.target.value))
-                                    >
-                                </div>
-                                <div class="f">
-                                    <label for="sec-val">"Value"</label>
-                                    <input
-                                        class="input"
-                                        id="sec-val"
-                                        type="password"
-                                        placeholder="Paste secret value"
-                                        :value=$(sec_val_str.get())
-                                        @input=$(|e: Event| sec_val_str.set(e.target.value))
-                                    >
-                                </div>
-                            </div>
-                        </div>
-                        <div class="save" style="margin-top:4px">
-                            <button
-                                type="button"
-                                class="btn"
-                                @click=$(async |_e| {
-                                    let res = save_secret_proc(sec_name_str.get(), sec_val_str.get()).await;
-                                    if res.is_ok() {
-                                        secrets_rows.set(res.unwrap());
-                                        sec_name_str.set("".to_owned());
-                                        sec_val_str.set("".to_owned());
-                                        toast.set(Some("Secret saved in OS keyring.".to_owned()));
-                                    } else {
-                                        toast.set(Some(res.unwrap_err()));
-                                    }
+                    <div class="card side-card">
+                        <div class="side-head">
+                            <h3>"Safety net"</h3>
+                            <span
+                                class="pill on"
+                                style=(if snap.watchdog.connected {
+                                    "background:var(--sage-bg);color:var(--sage-text)"
+                                } else {
+                                    "background:var(--red-bg);color:var(--red)"
                                 })
                             >
-                                "Save secret"
-                            </button>
-                            <span class="state">"Select per template in Templates."</span>
+                                <i></i>
+                                if snap.watchdog.connected { "Active" } else { "Alert" }
+                            </span>
                         </div>
+                        <p style="font-size:14px;color:var(--ink-2)">
+                            "If this computer goes quiet for "
+                            <b>"5 minutes"</b>
+                            " (asleep, offline, closed), every running pod turns itself off and saves its files first."
+                        </p>
                     </div>
                 </div>
             </div>
@@ -237,6 +175,409 @@ pub async fn page(cx: &Cx) -> Result<impl View> {
                 </button>
             </div>
         }
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+#[shard]
+async fn limits_card(
+    cx: &Cx,
+    draft_val: LimitsDraft,
+    saved_val: LimitsDraft,
+    balance_cu: Option<f64>,
+    today_spent_cu: f64,
+    month_spent_cu: f64,
+    draft: Signal<LimitsDraft>,
+    saved: Signal<LimitsDraft>,
+    toast: Signal<Option<String>>,
+) -> Result<impl View> {
+    let min_num = draft_val.min_str.trim().parse::<f64>().unwrap_or(0.0).max(0.0);
+    let day_num = draft_val.day_str.trim().parse::<f64>().unwrap_or(1.0).max(1.0);
+    let mo_num = draft_val.month_str.trim().parse::<f64>().unwrap_or(120.0).max(1.0);
+    let cycle_num = draft_val
+        .cycle_str
+        .trim()
+        .parse::<u8>()
+        .unwrap_or(1)
+        .clamp(1, 28);
+
+    let min_dec = step_f64(&draft_val.min_str, -5.0, 0.0, None);
+    let min_inc = step_f64(&draft_val.min_str, 5.0, 0.0, None);
+    let day_dec = step_f64(&draft_val.day_str, -1.0, 1.0, None);
+    let day_inc = step_f64(&draft_val.day_str, 1.0, 1.0, None);
+    let mo_dec = step_f64(&draft_val.month_str, -10.0, 1.0, None);
+    let mo_inc = step_f64(&draft_val.month_str, 10.0, 1.0, None);
+    let cycle_dec = step_f64(&draft_val.cycle_str, -1.0, 1.0, Some(28.0));
+    let cycle_inc = step_f64(&draft_val.cycle_str, 1.0, 1.0, Some(28.0));
+
+    let day_pct = ((today_spent_cu / day_num) * 100.0).clamp(0.0, 100.0);
+    let mo_pct = ((month_spent_cu / mo_num) * 100.0).clamp(0.0, 100.0);
+    let next_reset = next_cycle_label(cycle_num);
+    let dirty = draft_val != saved_val;
+    let mo_stepper_cls = if draft_val.month_on {
+        "stepper"
+    } else {
+        "stepper disabled"
+    };
+
+    Ok(view! {
+        <div class="card limits">
+            <div class="side-head">
+                <h3>"Spending limits"</h3>
+                <span class="muted" style="font-size:13px">"Checked before every start and while pods run"</span>
+            </div>
+
+            <div class="lim-grid">
+                <div class="lim-tile">
+                    <div class="lim-top">
+                        <span class="lim-name">"Minimum balance"</span>
+                        <span class="tag-mini">"Blocks new starts"</span>
+                    </div>
+                    <p class="lim-desc">"Don't start any pod when fewer credits than this are left."</p>
+                    <div class="stepper">
+                        <button
+                            type="button"
+                            aria-label="Decrease minimum balance"
+                            @click=$(|_e| {
+                                let d = draft.get();
+                                draft.set(LimitsDraft {
+                                    min_str: min_dec.clone(),
+                                    day_str: d.day_str,
+                                    month_on: d.month_on,
+                                    month_str: d.month_str,
+                                    cycle_str: d.cycle_str,
+                                });
+                            })
+                        >
+                            "−"
+                        </button>
+                        <span class="stepper-val">
+                            <input
+                                type="number"
+                                id="lim-min"
+                                min="0"
+                                step="5"
+                                aria-label="Minimum balance"
+                                :value=$(draft.read().min_str.to_owned())
+                                @input=$(|e: Event| {
+                                    let d = draft.get();
+                                    draft.set(LimitsDraft {
+                                        min_str: e.target.value,
+                                        day_str: d.day_str,
+                                        month_on: d.month_on,
+                                        month_str: d.month_str,
+                                        cycle_str: d.cycle_str,
+                                    });
+                                })
+                            >
+                            <span class="unit">"credits"</span>
+                        </span>
+                        <button
+                            type="button"
+                            aria-label="Increase minimum balance"
+                            @click=$(|_e| {
+                                let d = draft.get();
+                                draft.set(LimitsDraft {
+                                    min_str: min_inc.clone(),
+                                    day_str: d.day_str,
+                                    month_on: d.month_on,
+                                    month_str: d.month_str,
+                                    cycle_str: d.cycle_str,
+                                });
+                            })
+                        >
+                            "+"
+                        </button>
+                    </div>
+                    <div class="lim-now">
+                        if let Some(bal) = balance_cu {
+                            let head = bal - min_num;
+                            <span>
+                                "Balance now "
+                                <b>(format!("{bal:.1}"))</b>
+                                " · "
+                                if head >= 0.0 {
+                                    (head.floor() as i64) " credits of headroom"
+                                } else {
+                                    <span style="color:var(--red)">"below the minimum"</span>
+                                }
+                            </span>
+                        } else {
+                            <span>"Sign in to compare against live balance."</span>
+                        }
+                    </div>
+                </div>
+
+                <div class="lim-tile">
+                    <div class="lim-top">
+                        <span class="lim-name">"Daily cap"</span>
+                        <span class="tag-mini auto">"Turns everything off"</span>
+                    </div>
+                    <p class="lim-desc">"Once today's spending reaches this, every running pod stops."</p>
+                    <div class="stepper">
+                        <button
+                            type="button"
+                            aria-label="Decrease daily cap"
+                            @click=$(|_e| {
+                                let d = draft.get();
+                                draft.set(LimitsDraft {
+                                    min_str: d.min_str,
+                                    day_str: day_dec.clone(),
+                                    month_on: d.month_on,
+                                    month_str: d.month_str,
+                                    cycle_str: d.cycle_str,
+                                });
+                            })
+                        >
+                            "−"
+                        </button>
+                        <span class="stepper-val">
+                            <input
+                                type="number"
+                                id="lim-day"
+                                min="1"
+                                step="1"
+                                aria-label="Daily cap"
+                                :value=$(draft.read().day_str.to_owned())
+                                @input=$(|e: Event| {
+                                    let d = draft.get();
+                                    draft.set(LimitsDraft {
+                                        min_str: d.min_str,
+                                        day_str: e.target.value,
+                                        month_on: d.month_on,
+                                        month_str: d.month_str,
+                                        cycle_str: d.cycle_str,
+                                    });
+                                })
+                            >
+                            <span class="unit">"credits / day"</span>
+                        </span>
+                        <button
+                            type="button"
+                            aria-label="Increase daily cap"
+                            @click=$(|_e| {
+                                let d = draft.get();
+                                draft.set(LimitsDraft {
+                                    min_str: d.min_str,
+                                    day_str: day_inc.clone(),
+                                    month_on: d.month_on,
+                                    month_str: d.month_str,
+                                    cycle_str: d.cycle_str,
+                                });
+                            })
+                        >
+                            "+"
+                        </button>
+                    </div>
+                    <div class="lim-now">
+                        <span>"Today " <b>(format!("{today_spent_cu:.1}"))</b> " of " (format!("{day_num:.0}"))</span>
+                        <div class="track">
+                            <span style=(format!("width:{day_pct:.1}%;background:var(--warm)"))></span>
+                        </div>
+                    </div>
+                </div>
+
+                <div class="lim-tile">
+                    <div class="lim-top">
+                        <span class="lim-name">"Monthly cap"</span>
+                        <label class="switch">
+                            <input
+                                type="checkbox"
+                                id="lim-mo-on"
+                                checked=(draft_val.month_on)
+                                @change=$(|_e| {
+                                    let d = draft.get();
+                                    draft.set(LimitsDraft {
+                                        min_str: d.min_str,
+                                        day_str: d.day_str,
+                                        month_on: !d.month_on,
+                                        month_str: d.month_str,
+                                        cycle_str: d.cycle_str,
+                                    });
+                                })
+                            >
+                            <i></i>
+                            <span>if draft_val.month_on { "On" } else { "Off" }</span>
+                        </label>
+                    </div>
+                    <p class="lim-desc">"Same as the daily cap, counted over the billing cycle."</p>
+                    <div class=(mo_stepper_cls)>
+                        <button
+                            type="button"
+                            aria-label="Decrease monthly cap"
+                            @click=$(|_e| {
+                                let d = draft.get();
+                                draft.set(LimitsDraft {
+                                    min_str: d.min_str,
+                                    day_str: d.day_str,
+                                    month_on: d.month_on,
+                                    month_str: mo_dec.clone(),
+                                    cycle_str: d.cycle_str,
+                                });
+                            })
+                        >
+                            "−"
+                        </button>
+                        <span class="stepper-val">
+                            <input
+                                type="number"
+                                id="lim-mo"
+                                min="1"
+                                step="10"
+                                aria-label="Monthly cap"
+                                :value=$(draft.read().month_str.to_owned())
+                                @input=$(|e: Event| {
+                                    let d = draft.get();
+                                    draft.set(LimitsDraft {
+                                        min_str: d.min_str,
+                                        day_str: d.day_str,
+                                        month_on: d.month_on,
+                                        month_str: e.target.value,
+                                        cycle_str: d.cycle_str,
+                                    });
+                                })
+                            >
+                            <span class="unit">"credits / mo"</span>
+                        </span>
+                        <button
+                            type="button"
+                            aria-label="Increase monthly cap"
+                            @click=$(|_e| {
+                                let d = draft.get();
+                                draft.set(LimitsDraft {
+                                    min_str: d.min_str,
+                                    day_str: d.day_str,
+                                    month_on: d.month_on,
+                                    month_str: mo_inc.clone(),
+                                    cycle_str: d.cycle_str,
+                                });
+                            })
+                        >
+                            "+"
+                        </button>
+                    </div>
+                    <div class="lim-now">
+                        if draft_val.month_on {
+                            <span>"This cycle " <b>(format!("{month_spent_cu:.1}"))</b> " of " (format!("{mo_num:.0}"))</span>
+                            <div class="track">
+                                <span style=(format!("width:{mo_pct:.1}%;background:var(--ink)"))></span>
+                            </div>
+                        } else {
+                            <span>"No monthly cap. Only the daily cap applies."</span>
+                        }
+                    </div>
+                </div>
+
+                <div class="lim-tile">
+                    <div class="lim-top">
+                        <span class="lim-name">"Billing cycle"</span>
+                    </div>
+                    <p class="lim-desc">"The day your Colab credits renew. The monthly cap resets then."</p>
+                    <div class="stepper">
+                        <button
+                            type="button"
+                            aria-label="Earlier billing day"
+                            @click=$(|_e| {
+                                let d = draft.get();
+                                draft.set(LimitsDraft {
+                                    min_str: d.min_str,
+                                    day_str: d.day_str,
+                                    month_on: d.month_on,
+                                    month_str: d.month_str,
+                                    cycle_str: cycle_dec.clone(),
+                                });
+                            })
+                        >
+                            "−"
+                        </button>
+                        <span class="stepper-val">
+                            <span class="unit pre">"Day"</span>
+                            <input
+                                type="number"
+                                id="lim-cycle"
+                                min="1"
+                                max="28"
+                                step="1"
+                                aria-label="Billing cycle start day"
+                                :value=$(draft.read().cycle_str.to_owned())
+                                @input=$(|e: Event| {
+                                    let d = draft.get();
+                                    draft.set(LimitsDraft {
+                                        min_str: d.min_str,
+                                        day_str: d.day_str,
+                                        month_on: d.month_on,
+                                        month_str: d.month_str,
+                                        cycle_str: e.target.value,
+                                    });
+                                })
+                            >
+                            <span class="unit">"of month"</span>
+                        </span>
+                        <button
+                            type="button"
+                            aria-label="Later billing day"
+                            @click=$(|_e| {
+                                let d = draft.get();
+                                draft.set(LimitsDraft {
+                                    min_str: d.min_str,
+                                    day_str: d.day_str,
+                                    month_on: d.month_on,
+                                    month_str: d.month_str,
+                                    cycle_str: cycle_inc.clone(),
+                                });
+                            })
+                        >
+                            "+"
+                        </button>
+                    </div>
+                    <div class="lim-now">
+                        <span>"Next reset " <b>(next_reset)</b> " · days 29–31 are not allowed"</span>
+                    </div>
+                </div>
+            </div>
+
+            <div class="save">
+                <button
+                    type="button"
+                    class="btn"
+                    disabled=(!dirty)
+                    @click=$(async |_e| {
+                        let d = draft.get();
+                        let mo_arg = if d.month_on { d.month_str.clone() } else { "".to_owned() };
+                        let res = save_limits_proc(
+                            d.min_str.clone(),
+                            d.day_str.clone(),
+                            mo_arg,
+                            d.cycle_str.clone(),
+                        ).await;
+                        if res.is_ok() {
+                            saved.set(d);
+                            toast.set(Some(res.unwrap()));
+                        } else {
+                            toast.set(Some(res.unwrap_err()));
+                        }
+                    })
+                >
+                    "Save limits"
+                </button>
+                if dirty {
+                    <button
+                        type="button"
+                        class="btn soft"
+                        @click=$(|_e| draft.set(saved.get()))
+                    >
+                        "Discard"
+                    </button>
+                }
+                <span class="state">
+                    if dirty {
+                        "Unsaved changes"
+                    } else {
+                        "Saved · applies to you and every agent right away"
+                    }
+                </span>
+            </div>
+        </div>
     })
 }
 
@@ -265,7 +606,7 @@ pub async fn save_limits_proc(
             Ok(v) if v > 0.0 => Some(v),
             _ => {
                 return Ok(Err(
-                    "Monthly limit must be greater than 0 (or empty/off).".to_owned(),
+                    "Monthly limit must be greater than 0 (or off).".to_owned(),
                 ));
             }
         }
@@ -283,31 +624,6 @@ pub async fn save_limits_proc(
         Ok(_) => Ok(Ok(
             "Limits saved. They apply to you and to every agent.".to_owned(),
         )),
-        Err(e) => Ok(Err(e.to_string())),
-    }
-}
-
-#[procedure]
-pub async fn save_secret_proc(
-    cx: &Cx,
-    name: String,
-    value: String,
-) -> Result<Result<Vec<(String, String)>, String>> {
-    let mgr = context::<Arc<ManagerState>>(cx);
-    match mgr.set_secret(name.trim(), &value) {
-        Ok(()) => Ok(Ok(format_secrets_rows(mgr))),
-        Err(e) => Ok(Err(e.to_string())),
-    }
-}
-
-#[procedure]
-pub async fn delete_secret_proc(
-    cx: &Cx,
-    name: String,
-) -> Result<Result<Vec<(String, String)>, String>> {
-    let mgr = context::<Arc<ManagerState>>(cx);
-    match mgr.delete_secret(&name) {
-        Ok(()) => Ok(Ok(format_secrets_rows(mgr))),
         Err(e) => Ok(Err(e.to_string())),
     }
 }

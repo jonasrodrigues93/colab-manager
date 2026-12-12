@@ -199,8 +199,8 @@ pub async fn page(cx: &Cx) -> Result<impl View> {
                         </div>
                         <div class="tipbox">
                             <span>
-                                "Need to change spending caps or OS keyring secrets? "
-                                <b>"Adjust limits and keys in Settings."</b>
+                                "Spending more than you'd like? "
+                                <b>"Tighten the caps in Settings."</b>
                             </span>
                             <a class="btn soft small" href=(href!(crate::settings::page))>"Open Settings"</a>
                         </div>

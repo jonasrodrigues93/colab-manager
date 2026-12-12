@@ -11,10 +11,19 @@ pub enum CmError {
     #[error("invalid template id '{0}': use lowercase letters, digits, and hyphens")]
     InvalidTemplateId(String),
 
-    #[error("session for template '{0}' is already active")]
+    #[error("pod '{0}' not found")]
+    PodNotFound(String),
+
+    #[error("pod '{0}' already exists")]
+    PodAlreadyExists(String),
+
+    #[error("invalid pod id '{0}': use lowercase letters, digits, and hyphens")]
+    InvalidPodId(String),
+
+    #[error("session for '{0}' is already active")]
     SessionAlreadyActive(String),
 
-    #[error("no active session for template '{0}'")]
+    #[error("no active session for '{0}'")]
     SessionNotActive(String),
 
     #[error("conflict: {0}")]

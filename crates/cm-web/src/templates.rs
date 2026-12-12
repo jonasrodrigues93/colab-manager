@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use chrono::Utc;
@@ -6,16 +7,17 @@ use cm_core::templates::{
     ScriptKind, gpu_is_eligible, render_template_yaml_lines, validate_template_id,
     validate_user_folders,
 };
-use cm_core::{GpuTier, OnLost, ServiceContract, ServiceKind, SessionState, SetupPhase, Template};
+use cm_core::{
+    GpuTier, OnLost, PodView, ServiceContract, ServiceKind, SessionState, SetupPhase, Template,
+};
 use topcoat::Result;
 use topcoat::context::{Cx, context};
 use topcoat::router::{href, page, query_params};
 use topcoat::runtime::{Event, Signal, procedure, record, shard, signal};
 use topcoat::view::{View, ViewExt, view};
 
-use crate::manager::ManagerState;
-use crate::ui_home::{format_backup_label, stop_machine_proc};
-use crate::ui_icons::{chevron, template_icon};
+use crate::manager::{ManagerState, format_bytes_short};
+use crate::ui_icons::{chevron, template_icon, trash_icon};
 
 #[topcoat::router::query_params(error = bad_request)]
 pub struct TemplatesQuery {
@@ -232,15 +234,23 @@ fn service_summary(t: &Template) -> String {
     match t.contract.service {
         ServiceKind::Comfyui => t
             .contract
-            .local_port
-            .map(|p| format!("ComfyUI · localhost:{p}"))
+            .vm_port
+            .map(|p| format!("ComfyUI · port {p}"))
             .unwrap_or_else(|| "ComfyUI".to_owned()),
         ServiceKind::Openai => t
             .contract
-            .local_port
-            .map(|p| format!("OpenAI API · localhost:{p}"))
+            .vm_port
+            .map(|p| format!("OpenAI API · port {p}"))
             .unwrap_or_else(|| "OpenAI API".to_owned()),
         ServiceKind::Shell => "Terminal only (cm ssh)".to_owned(),
+    }
+}
+
+fn service_pill_label(t: &Template) -> &'static str {
+    match t.contract.service {
+        ServiceKind::Comfyui => "ComfyUI",
+        ServiceKind::Openai => "OpenAI API",
+        ServiceKind::Shell => "Shell",
     }
 }
 
@@ -254,6 +264,7 @@ pub async fn page(cx: &Cx) -> Result<impl View> {
         .into_iter()
         .map(|s| s.name)
         .collect();
+    let stored_secret_set: HashSet<String> = available_secrets.iter().cloned().collect();
 
     let (query_id, is_edit_q, is_new) = {
         let q = query_params::<TemplatesQuery>(cx)?;
@@ -272,7 +283,7 @@ pub async fn page(cx: &Cx) -> Result<impl View> {
                     <div>
                         <h1>"Templates"</h1>
                         <p>
-                            "Reusable setups for your machines. Agents use these same templates via "
+                            "Reusable blueprints for your pods. Deploy as many pods as you want from one template; each keeps its own saved files. Agents use the same templates via "
                             <code style="font-size:13px;background:var(--soft);padding:1px 6px;border-radius:6px">"cm"</code>
                             "."
                         </p>
@@ -313,23 +324,18 @@ pub async fn page(cx: &Cx) -> Result<impl View> {
                                 .iter()
                                 .any(|g| gpu_is_eligible(*g, snap.eligible_gpus.as_deref()));
                             let ready_m = tv.template.typical_ready_minutes();
-                            let (st_label, st_cls) = match tv.active_session.as_ref().map(|s| s.state) {
-                                Some(SessionState::Ready | SessionState::Idle) => ("Running", "pill on"),
-                                Some(SessionState::Creating | SessionState::Setup) => ("Getting ready", "pill prep"),
-                                Some(SessionState::Stopping) => ("Turning off", "pill stopping"),
-                                _ if tv.last_outcome == Some(SessionState::Lost) => ("Ended by Colab", "pill err"),
-                                _ => ("Off", "pill off"),
+                            let pods_label = if tv.pod_count == 0 {
+                                "None yet".to_owned()
+                            } else {
+                                format!("{} · {} running", tv.pod_count, tv.running_pod_count)
                             };
-                            let last_session = tv
-                                .last_used_label
-                                .clone()
-                                .unwrap_or_else(|| "Never used".to_owned());
                             let folders_label = if tv.template.user_folders.is_empty() {
                                 "None".to_owned()
                             } else {
                                 tv.template.user_folders.join(", ")
                             };
-                            let is_active = tv.active_session.is_some();
+                            let deploy_cmd = format!("cm pod create {tid}");
+                            let copied_cmd = format!("Copied {deploy_cmd}");
 
                             <article class="card prof-card">
                                 <div class="prof-top">
@@ -337,10 +343,7 @@ pub async fn page(cx: &Cx) -> Result<impl View> {
                                     <div class="prof-top-main">
                                         <div class="prof-top-row">
                                             <b>(tv.template.name.clone())</b>
-                                            <span class=(st_cls)>
-                                                <i></i>
-                                                (st_label)
-                                            </span>
+                                            <span class="pill gpu">(service_pill_label(&tv.template))</span>
                                         </div>
                                         <p>(tv.template.description.clone())</p>
                                     </div>
@@ -348,7 +351,7 @@ pub async fn page(cx: &Cx) -> Result<impl View> {
 
                                 <div class="prof-stats">
                                     <div class="prof-stat">
-                                        <span>"Power & cost"</span>
+                                        <span>"GPUs & cost"</span>
                                         <b>(hw_chain) " · " (format_rate(first_gpu.rate_cu_per_hour())) " cr/h"</b>
                                     </div>
                                     <div class="prof-stat">
@@ -360,8 +363,8 @@ pub async fn page(cx: &Cx) -> Result<impl View> {
                                         <b>(tv.template.idle_minutes) "m idle · " (format!("{:.0}", tv.template.budget_per_session)) " cr cap"</b>
                                     </div>
                                     <div class="prof-stat">
-                                        <span>"Last session"</span>
-                                        <b>(last_session)</b>
+                                        <span>"Pods"</span>
+                                        <b>(pods_label)</b>
                                     </div>
                                 </div>
 
@@ -374,12 +377,27 @@ pub async fn page(cx: &Cx) -> Result<impl View> {
                                         <span>"User folders"</span>
                                         <b>(folders_label)</b>
                                     </div>
-                                    if !tv.template.secrets.is_empty() {
-                                        <div class="prof-line">
-                                            <span>"Secrets"</span>
-                                            <b>(tv.template.secrets.join(", "))</b>
-                                        </div>
-                                    }
+                                    <div class="prof-line">
+                                        <span>"Secrets"</span>
+                                        <span class="chips" style="justify-content:flex-end">
+                                            if tv.template.secrets.is_empty() {
+                                                <span class="muted">"None"</span>
+                                            } else {
+                                                #[key(sec)]
+                                                for sec in &tv.template.secrets {
+                                                    let is_missing = !stored_secret_set.contains(sec);
+                                                    let cls = if is_missing { "chip mono missing" } else { "chip mono" };
+                                                    <span
+                                                        class=(cls)
+                                                        title=(if is_missing { "Missing from keyring" } else { "Stored in keyring" })
+                                                    >
+                                                        (sec.clone())
+                                                        if is_missing { " · missing" }
+                                                    </span>
+                                                }
+                                            }
+                                        </span>
+                                    </div>
                                     if tv.template.on_lost == OnLost::Recreate {
                                         <div class="prof-line">
                                             <span>"On Colab loss"</span>
@@ -389,33 +407,38 @@ pub async fn page(cx: &Cx) -> Result<impl View> {
                                 </div>
 
                                 <div class="prof-foot">
+                                    if startable {
+                                        <a
+                                            class="btn small"
+                                            href=(href!(crate::page).query([("deploy", "1"), ("pick", tid.as_str())]))
+                                        >
+                                            "Deploy pod"
+                                        </a>
+                                    } else {
+                                        <button
+                                            type="button"
+                                            class="btn small"
+                                            disabled=(true)
+                                            title="No supported GPU is available on your Colab account"
+                                        >
+                                            "Deploy pod"
+                                        </button>
+                                    }
                                     <a
-                                        class="btn small"
+                                        class="btn soft small"
                                         href=(href!(crate::templates::page).query([("id", tid.as_str()), ("edit", "1")]))
                                     >
                                         "Edit"
                                     </a>
-                                    if is_active {
-                                        <a class="btn soft small" href=(href!(crate::page))>"View on Dashboard"</a>
-                                    } else {
-                                        if startable {
-                                            <a
-                                                class="btn soft small"
-                                                href=(href!(crate::page).query([("start", "1"), ("pick", tid.as_str())]))
-                                            >
-                                                "Start"
-                                            </a>
-                                        } else {
-                                            <button
-                                                type="button"
-                                                class="btn soft small"
-                                                disabled=(true)
-                                                title="No supported GPU is available on your Colab account"
-                                            >
-                                                "Start"
-                                            </button>
-                                        }
-                                    }
+                                    <button
+                                        type="button"
+                                        class="code"
+                                        style="margin-left:auto;font:12px ui-monospace,Menlo,monospace"
+                                        data-copy=(deploy_cmd.clone())
+                                        @click=$(|_e| toast.set(Some(copied_cmd.clone())))
+                                    >
+                                        (deploy_cmd)
+                                    </button>
                                 </div>
                             </article>
                         }
@@ -487,7 +510,7 @@ pub async fn page(cx: &Cx) -> Result<impl View> {
         (tv.template.clone(), Some(tv), false)
     };
 
-    let (base_tpl, maybe_tv, allow_new_id) = base_template;
+    let (base_tpl, _maybe_tv, allow_new_id) = base_template;
     let init_install = if allow_new_id {
         "#!/usr/bin/env bash\nset -euo pipefail\n".to_owned()
     } else {
@@ -513,6 +536,7 @@ pub async fn page(cx: &Cx) -> Result<impl View> {
         }
     });
     let adv_open = signal(cx, || false);
+    let confirm_delete = signal(cx, || false);
 
     let ready_min = base_tpl.typical_ready_minutes();
     let recent_runs = if allow_new_id {
@@ -522,26 +546,22 @@ pub async fn page(cx: &Cx) -> Result<impl View> {
             .recent_sessions_for_template(&base_tpl.id, 4)
             .unwrap_or_default()
     };
+    let template_pods: Vec<PodView> = if allow_new_id {
+        Vec::new()
+    } else {
+        snap.pods
+            .iter()
+            .filter(|pv| pv.pod.template_id == base_tpl.id)
+            .cloned()
+            .collect()
+    };
     let crumb_label = if allow_new_id {
         "Creating new template".to_owned()
     } else {
         format!("Editing {}", base_tpl.name)
     };
-    let is_active = maybe_tv
-        .as_ref()
-        .is_some_and(|tv| tv.active_session.is_some());
-    let can_backup = maybe_tv.as_ref().is_some_and(|tv| {
-        !tv.template.user_folders.is_empty()
-            && tv
-                .active_session
-                .as_ref()
-                .is_some_and(|s| s.state.is_running_or_ready())
-    });
-    let last_backup_text = maybe_tv
-        .as_ref()
-        .map(|tv| format_backup_label(tv.last_backup_at, tv.last_backup_bytes))
-        .unwrap_or_else(|| "No backup yet".to_owned());
     let cur_toast = toast.get();
+    let is_del_open = confirm_delete.get();
 
     Ok(view! {
         <section aria-label="Edit template">
@@ -706,43 +726,16 @@ pub async fn page(cx: &Cx) -> Result<impl View> {
                         </div>
 
                         <div class="f">
-                            <label for="e-cap">"Never spend more than"</label>
-                            <div class="row" style="align-items:center;gap:10px">
-                                <input
-                                    class="input short"
-                                    id="e-cap"
-                                    type="number"
-                                    min="1"
-                                    :value=$(draft.read().cap_str.to_owned())
-                                    @input=$(|e: Event| {
-                                        let d = draft.get();
-                                        draft.set(TemplateDraft {
-                                            id: d.id,
-                                            name: d.name,
-                                            description: d.description,
-                                            hardware_csv: d.hardware_csv,
-                                            idle_str: d.idle_str,
-                                            cap_str: e.target.value,
-                                            install_timeout_str: d.install_timeout_str,
-                                            on_lost: d.on_lost,
-                                            user_folders_text: d.user_folders_text,
-                                            secrets_csv: d.secrets_csv,
-                                            install_sh: d.install_sh,
-                                            start_sh: d.start_sh,
-                                            service: d.service,
-                                            local_port: d.local_port,
-                                            vm_port: d.vm_port,
-                                            health: d.health,
-                                        });
-                                    })
-                                >
-                                <span class="muted">"credits in one session"</span>
-                            </div>
+                            <label for="e-cap">"Session budget cap"</label>
+                            cap_stepper(
+                                cap_str: $(draft.read().cap_str.to_owned()),
+                                draft: draft.clone(),
+                            )
                             cap_hint(draft: $(draft.get()))
                         </div>
 
                         <div class="f">
-                            <label for="e-folders">"User folders (backed up locally)"</label>
+                            <label for="e-folders">"User folders (backed up per pod)"</label>
                             <textarea
                                 class="input"
                                 id="e-folders"
@@ -773,10 +766,7 @@ pub async fn page(cx: &Cx) -> Result<impl View> {
                                 })
                             ></textarea>
                             <p class="hint">
-                                "Paths under /content/ saved between sessions. "
-                                if !allow_new_id && !base_tpl.user_folders.is_empty() {
-                                    (last_backup_text)
-                                }
+                                "Paths under /content/. Each pod keeps its own copy on this computer and restores it when started again."
                             </p>
                         </div>
 
@@ -1101,52 +1091,93 @@ pub async fn page(cx: &Cx) -> Result<impl View> {
                         <a class="btn soft" href=(href!(crate::templates::page))>"Cancel"</a>
 
                         if !allow_new_id {
-                            if is_active {
-                                if !base_tpl.user_folders.is_empty() {
-                                    let tid_bk = base_tpl.id.clone();
-                                    <button
-                                        type="button"
-                                        class="btn soft"
-                                        disabled=(!can_backup)
-                                        @click=$(async |_e| {
-                                            let res = backup_now_proc(tid_bk.clone()).await;
-                                            if res.is_ok() {
-                                                toast.set(Some(res.unwrap()));
-                                            } else {
-                                                toast.set(Some(res.unwrap_err()));
-                                            }
-                                        })
-                                    >
-                                        "Back up now"
-                                    </button>
-                                }
-                                <a class="btn soft" style="margin-left:auto" href=(href!(crate::page))>"View on Dashboard"</a>
-                                let tid_stop = base_tpl.id.clone();
-                                <button
-                                    type="button"
-                                    class="btn quiet-danger"
-                                    @click=$(async |_e| {
-                                        let msg = stop_machine_proc(tid_stop.clone()).await;
-                                        toast.set(Some(msg));
-                                    })
-                                >
-                                    "Turn off"
-                                </button>
-                            } else {
-                                <a
-                                    class="btn soft"
-                                    style="margin-left:auto"
-                                    href=(href!(crate::page).query([("start", "1"), ("pick", base_tpl.id.as_str())]))
-                                >
-                                    "Start it"
-                                </a>
-                            }
+                            let has_pods = !template_pods.is_empty();
+                            let blocked_msg = format!(
+                                "Delete its pod(s) first: {}.",
+                                template_pods
+                                    .iter()
+                                    .map(|pv| pv.pod.id.as_str())
+                                    .collect::<Vec<_>>()
+                                    .join(", ")
+                            );
+                            <button
+                                type="button"
+                                class="btn quiet-danger"
+                                @click=$(|_e| {
+                                    if has_pods {
+                                        toast.set(Some(blocked_msg.clone()));
+                                    } else {
+                                        confirm_delete.set(true);
+                                    }
+                                })
+                            >
+                                "Delete template"
+                            </button>
+                            <a
+                                class="btn soft"
+                                style="margin-left:auto"
+                                href=(href!(crate::page).query([("deploy", "1"), ("pick", base_tpl.id.as_str())]))
+                            >
+                                "Deploy pod"
+                            </a>
                             dirty_status(template_id: base_tpl.id.clone(), draft: $(draft.get()))
                         }
                     </div>
                 </form>
 
                 <aside class="p-side">
+                    if !allow_new_id {
+                        <div class="card">
+                            <span class="eyebrow">"Pods from this template"</span>
+                            <div class="runs-mini">
+                                if template_pods.is_empty() {
+                                    <span class="muted">"No pods yet."</span>
+                                    <a
+                                        class="btn soft small"
+                                        style="justify-self:start"
+                                        href=(href!(crate::page).query([("deploy", "1"), ("pick", base_tpl.id.as_str())]))
+                                    >
+                                        "Deploy first pod"
+                                    </a>
+                                } else {
+                                    #[key(pv.pod.id)]
+                                    for pv in &template_pods {
+                                        let bk = pv
+                                            .last_backup_bytes
+                                            .map(format_bytes_short)
+                                            .unwrap_or_else(|| "—".to_owned());
+                                        let (p_label, p_cls) = match pv.active_session.as_ref().map(|s| s.state) {
+                                            Some(SessionState::Ready | SessionState::Idle) => ("Running", "pill on"),
+                                            Some(SessionState::Creating | SessionState::Setup) => ("Starting", "pill prep"),
+                                            Some(SessionState::Stopping) => ("Turning off", "pill stopping"),
+                                            _ if pv.last_outcome == Some(SessionState::Lost) => ("Ended by Colab", "pill err"),
+                                            _ => ("Off", "pill off"),
+                                        };
+                                        <div class="run-row">
+                                            <a
+                                                class="run-link"
+                                                href=(href!(crate::page).query([("pod", pv.pod.id.as_str())]))
+                                            >
+                                                <div>
+                                                    <b>(pv.pod.id.clone())</b>
+                                                    <small>(pv.pod.preferred_gpu.display_name()) " · " (bk) " saved"</small>
+                                                </div>
+                                                <span class=(p_cls)><i></i>(p_label)</span>
+                                            </a>
+                                        </div>
+                                    }
+                                    <a
+                                        class="btn soft small"
+                                        style="justify-self:start;margin-top:4px"
+                                        href=(href!(crate::page).query([("deploy", "1"), ("pick", base_tpl.id.as_str())]))
+                                    >
+                                        "+ Deploy another pod"
+                                    </a>
+                                }
+                            </div>
+                        </div>
+                    }
+
                     <div class="card">
                         <span class="eyebrow">"Cost & duration estimate"</span>
                         editor_facts(ready_min: ready_min, draft: $(draft.get()))
@@ -1214,6 +1245,44 @@ pub async fn page(cx: &Cx) -> Result<impl View> {
                     </div>
                 </aside>
             </div>
+
+            if is_del_open {
+                let del_tid = base_tpl.id.clone();
+                let del_tname = base_tpl.name.clone();
+                <div class="modal-backdrop">
+                    <div class="dlg narrow" role="dialog" aria-modal="true" aria-labelledby="del-tpl-h">
+                        trash_icon()
+                        <h2 id="del-tpl-h">"Delete " (del_tname) "?"</h2>
+                        <p class="dlg-body">
+                            "The template and its scripts are removed. No pod uses it, so nothing else changes."
+                        </p>
+                        <div class="dlg-foot">
+                            <button
+                                type="button"
+                                class="btn soft"
+                                @click=$(|_e| confirm_delete.set(false))
+                            >
+                                "Cancel"
+                            </button>
+                            <button
+                                type="button"
+                                class="btn danger"
+                                @click=$(async |_e| {
+                                    let res = delete_template_proc(del_tid.clone()).await;
+                                    confirm_delete.set(false);
+                                    if res.is_ok() {
+                                        toast.set(Some(res.unwrap()));
+                                    } else {
+                                        toast.set(Some(res.unwrap_err()));
+                                    }
+                                })
+                            >
+                                "Delete template"
+                            </button>
+                        </div>
+                    </div>
+                </div>
+            }
 
             if let Some(msg) = cur_toast {
                 <div class="toast" role="status" aria-live="polite">
@@ -1384,64 +1453,175 @@ async fn secrets_picker(
         .filter(|s| !s.is_empty())
         .map(ToOwned::to_owned)
         .collect();
+    let stored: HashSet<String> = available.iter().cloned().collect();
+    let mut all_names = available;
+    for p in &picked {
+        if !all_names.contains(p) {
+            all_names.push(p.clone());
+        }
+    }
 
     Ok(view! {
-        if available.is_empty() {
-            <p class="hint">
-                "No secrets configured yet. Add secrets in "
-                <a class="link" href=(href!(crate::settings::page))>"Settings"</a>
-                " or via "
-                <code>"cm secret set NAME"</code>
-                "."
-            </p>
-        } else {
-            <div class="checks">
-                #[key(sec)]
-                for sec in &available {
-                    let is_on = picked.contains(sec);
-                    let next_csv = if is_on {
-                        picked
-                            .iter()
-                            .filter(|x| *x != sec)
-                            .cloned()
-                            .collect::<Vec<_>>()
-                            .join(",")
-                    } else {
-                        let mut next = picked.clone();
-                        next.push(sec.clone());
-                        next.join(",")
-                    };
-                    <label>
-                        <input
-                            type="checkbox"
-                            checked=(is_on)
-                            @change=$(|_e| {
-                                let d = draft.get();
-                                draft.set(TemplateDraft {
-                                    id: d.id,
-                                    name: d.name,
-                                    description: d.description,
-                                    hardware_csv: d.hardware_csv,
-                                    idle_str: d.idle_str,
-                                    cap_str: d.cap_str,
-                                    install_timeout_str: d.install_timeout_str,
-                                    on_lost: d.on_lost,
-                                    user_folders_text: d.user_folders_text,
-                                    secrets_csv: next_csv.clone(),
-                                    install_sh: d.install_sh,
-                                    start_sh: d.start_sh,
-                                    service: d.service,
-                                    local_port: d.local_port,
-                                    vm_port: d.vm_port,
-                                    health: d.health,
-                                });
-                            })
-                        >
-                        (sec.clone())
-                    </label>
-                }
-            </div>
-        }
+        <div class="chips">
+            #[key(sec)]
+            for sec in &all_names {
+                let is_on = picked.contains(sec);
+                let is_missing = !stored.contains(sec);
+                let next_csv = if is_on {
+                    picked
+                        .iter()
+                        .filter(|x| *x != sec)
+                        .cloned()
+                        .collect::<Vec<_>>()
+                        .join(",")
+                } else {
+                    let mut next = picked.clone();
+                    next.push(sec.clone());
+                    next.join(",")
+                };
+                let cls = match (is_on, is_missing) {
+                    (true, true) => "chip-toggle missing on",
+                    (true, false) => "chip-toggle on",
+                    (false, true) => "chip-toggle missing",
+                    (false, false) => "chip-toggle",
+                };
+                <label
+                    class=(cls)
+                    title=(if is_missing { "Not in your keyring yet" } else { "Stored in keyring" })
+                >
+                    <input
+                        type="checkbox"
+                        checked=(is_on)
+                        @change=$(|_e| {
+                            let d = draft.get();
+                            draft.set(TemplateDraft {
+                                id: d.id,
+                                name: d.name,
+                                description: d.description,
+                                hardware_csv: d.hardware_csv,
+                                idle_str: d.idle_str,
+                                cap_str: d.cap_str,
+                                install_timeout_str: d.install_timeout_str,
+                                on_lost: d.on_lost,
+                                user_folders_text: d.user_folders_text,
+                                secrets_csv: next_csv.clone(),
+                                install_sh: d.install_sh,
+                                start_sh: d.start_sh,
+                                service: d.service,
+                                local_port: d.local_port,
+                                vm_port: d.vm_port,
+                                health: d.health,
+                            });
+                        })
+                    >
+                    (sec.clone())
+                    if is_missing { " · missing" }
+                </label>
+            }
+            <a class="chip-add" href=(href!(crate::secrets::page).query([("add", "1")]))>
+                "+ New secret"
+            </a>
+        </div>
+    })
+}
+
+#[shard]
+async fn cap_stepper(
+    cx: &Cx,
+    cap_str: String,
+    draft: Signal<TemplateDraft>,
+) -> Result<impl View> {
+    let cur = cap_str.trim().parse::<f64>().unwrap_or(1.0);
+    let cap_dec = format!("{:.0}", (cur - 1.0).max(1.0));
+    let cap_inc = format!("{:.0}", (cur + 1.0).max(1.0));
+    Ok(view! {
+        <div class="stepper">
+            <button
+                type="button"
+                aria-label="Decrease budget cap"
+                @click=$(|_e| {
+                    let d = draft.get();
+                    draft.set(TemplateDraft {
+                        id: d.id,
+                        name: d.name,
+                        description: d.description,
+                        hardware_csv: d.hardware_csv,
+                        idle_str: d.idle_str,
+                        cap_str: cap_dec.clone(),
+                        install_timeout_str: d.install_timeout_str,
+                        on_lost: d.on_lost,
+                        user_folders_text: d.user_folders_text,
+                        secrets_csv: d.secrets_csv,
+                        install_sh: d.install_sh,
+                        start_sh: d.start_sh,
+                        service: d.service,
+                        local_port: d.local_port,
+                        vm_port: d.vm_port,
+                        health: d.health,
+                    });
+                })
+            >
+                "−"
+            </button>
+            <span class="stepper-val">
+                <input
+                    id="e-cap"
+                    type="number"
+                    min="1"
+                    step="1"
+                    :value=$(draft.read().cap_str.to_owned())
+                    @input=$(|e: Event| {
+                        let d = draft.get();
+                        draft.set(TemplateDraft {
+                            id: d.id,
+                            name: d.name,
+                            description: d.description,
+                            hardware_csv: d.hardware_csv,
+                            idle_str: d.idle_str,
+                            cap_str: e.target.value,
+                            install_timeout_str: d.install_timeout_str,
+                            on_lost: d.on_lost,
+                            user_folders_text: d.user_folders_text,
+                            secrets_csv: d.secrets_csv,
+                            install_sh: d.install_sh,
+                            start_sh: d.start_sh,
+                            service: d.service,
+                            local_port: d.local_port,
+                            vm_port: d.vm_port,
+                            health: d.health,
+                        });
+                    })
+                >
+                <span class="unit">"credits per run"</span>
+            </span>
+            <button
+                type="button"
+                aria-label="Increase budget cap"
+                @click=$(|_e| {
+                    let d = draft.get();
+                    draft.set(TemplateDraft {
+                        id: d.id,
+                        name: d.name,
+                        description: d.description,
+                        hardware_csv: d.hardware_csv,
+                        idle_str: d.idle_str,
+                        cap_str: cap_inc.clone(),
+                        install_timeout_str: d.install_timeout_str,
+                        on_lost: d.on_lost,
+                        user_folders_text: d.user_folders_text,
+                        secrets_csv: d.secrets_csv,
+                        install_sh: d.install_sh,
+                        start_sh: d.start_sh,
+                        service: d.service,
+                        local_port: d.local_port,
+                        vm_port: d.vm_port,
+                        health: d.health,
+                    });
+                })
+            >
+                "+"
+            </button>
+        </div>
     })
 }
 
@@ -1584,24 +1764,48 @@ async fn dirty_status(cx: &Cx, template_id: String, draft: TemplateDraft) -> Res
         .unwrap_or_default();
     let saved_draft = TemplateDraft::from_template(&saved, saved_install, saved_start);
     let dirty = saved_draft != draft;
-    let is_on = mgr
+    let pods = mgr.db.list_pods_for_template(&template_id).unwrap_or_default();
+    let running_n = mgr
         .db
         .active_sessions()?
         .into_iter()
-        .any(|s| s.template_id == template_id);
+        .filter(|s| s.template_id == template_id)
+        .count();
     let text = if dirty {
-        if is_on {
-            "Unsaved. Active machines keep old settings until restarted."
+        if !pods.is_empty() {
+            let pod_word = if pods.len() == 1 { "pod" } else { "pods" };
+            if running_n > 0 {
+                format!(
+                    "Unsaved · applies to all {} {pod_word} on next start ({running_n} running keep old settings until then).",
+                    pods.len()
+                )
+            } else {
+                format!(
+                    "Unsaved · applies to all {} {pod_word} on next start.",
+                    pods.len()
+                )
+            }
         } else {
-            "Unsaved changes"
+            "Unsaved changes".to_owned()
         }
     } else {
-        ""
+        String::new()
     };
 
     Ok(view! {
-        <span class="state">(text)</span>
+        <span class="state" style="flex-basis:100%">(text)</span>
     })
+}
+
+#[procedure]
+pub async fn delete_template_proc(cx: &Cx, template_id: String) -> Result<Result<String, String>> {
+    let mgr = context::<Arc<ManagerState>>(cx);
+    match mgr.remove_template(&template_id) {
+        Ok(()) => Ok(Ok(format!(
+            "Template '{template_id}' deleted. Return to All templates."
+        ))),
+        Err(e) => Ok(Err(e.to_string())),
+    }
 }
 
 #[procedure]

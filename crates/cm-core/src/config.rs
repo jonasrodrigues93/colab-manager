@@ -68,6 +68,59 @@ impl AppPaths {
         Ok(())
     }
 
+    /// Directory holding a session's SSH material: its key pair and the
+    /// tunnel's control socket. Removed when the session ends.
+    pub fn session_ssh_dir(&self, colab_session_name: &str) -> PathBuf {
+        self.data_dir.join("ssh").join(colab_session_name)
+    }
+
+    /// Private key of a session, used for `colab ssh` (tunnel and `cm ssh`).
+    /// Its `.pub` is sent to Colab; it never touches the user's ~/.ssh.
+    pub fn ssh_key_path(&self, colab_session_name: &str) -> PathBuf {
+        self.session_ssh_dir(colab_session_name).join("id_ed25519")
+    }
+
+    /// SSH control socket of a session's tunnel. Colab allows one SSH
+    /// connection per runtime, so `cm ssh` multiplexes over the tunnel's.
+    pub fn ssh_control_path(&self, colab_session_name: &str) -> PathBuf {
+        self.session_ssh_dir(colab_session_name).join("control.sock")
+    }
+
+    /// Create a fresh key pair for a session (ed25519, no passphrase, mode
+    /// 0600, directory 0700), replacing any leftover one. Returns the
+    /// private key path.
+    pub fn create_session_ssh_key(&self, colab_session_name: &str) -> crate::Result<PathBuf> {
+        let dir = self.session_ssh_dir(colab_session_name);
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
+        }
+        let key = self.ssh_key_path(colab_session_name);
+        let out = std::process::Command::new("ssh-keygen")
+            .args(["-q", "-t", "ed25519", "-N", "", "-C"])
+            .arg(format!("colab-manager:{colab_session_name}"))
+            .arg("-f")
+            .arg(&key)
+            .stdin(std::process::Stdio::null())
+            .output()
+            .map_err(|e| crate::CmError::Bridge(format!("failed to run ssh-keygen: {e}")))?;
+        if !out.status.success() {
+            return Err(crate::CmError::Bridge(format!(
+                "ssh-keygen failed: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            )));
+        }
+        Ok(key)
+    }
+
+    /// Delete a session's key pair and control socket.
+    pub fn remove_session_ssh_key(&self, colab_session_name: &str) {
+        let _ = std::fs::remove_dir_all(self.session_ssh_dir(colab_session_name));
+    }
+
     pub fn daemon_base_url(&self) -> String {
         format!("http://{}:{}", self.daemon_host, self.daemon_port)
     }

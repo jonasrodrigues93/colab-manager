@@ -1,9 +1,10 @@
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use chrono::Utc;
 use cm_core::budget::{check_start_allowed, format_duration_secs, format_rate};
 use cm_core::templates::gpu_is_eligible;
-use cm_core::{EventKind, GpuTier, SessionState, SetupPhase, Template, TemplateView};
+use cm_core::{EventKind, GpuTier, PodView, SessionState, SetupPhase, Template, validate_pod_id};
 use topcoat::Result;
 use topcoat::context::{Cx, context};
 use topcoat::router::href;
@@ -11,40 +12,52 @@ use topcoat::runtime::{Event, Signal, connected, procedure, record, shard, signa
 use topcoat::view::{View, component, emit, live, view};
 
 use crate::history::{event_badge, spend_chart, tint_css_var};
-use crate::manager::ManagerState;
+use crate::manager::{ManagerState, format_bytes_short};
 use crate::templates::backup_now_proc;
-use crate::ui_icons::{chevron, template_icon, template_icon_sm};
+use crate::ui_icons::{chevron, play_icon, template_icon, template_icon_sm, trash_icon};
+
+/// Modal state for either deploying a new pod from a template (`mode = "deploy"`)
+/// or starting an existing stopped pod (`mode = "restart"`).
+#[record]
+#[derive(Clone, Default)]
+struct PodModal {
+    open: bool,
+    mode: String,
+    template: String,
+    pod_id: String,
+    gpu: String,
+    pod_name: String,
+    name_touched: bool,
+}
 
 #[record]
 #[derive(Clone)]
 struct HomeViewArgs {
     open: String,
     tech: String,
-    dialog_open: bool,
-    picked: StartPick,
-}
-
-/// Template and GPU chosen in the start dialog. Empty strings mean "default".
-#[record]
-#[derive(Clone)]
-struct StartPick {
-    template: String,
-    gpu: String,
+    modal: PodModal,
+    delete_pod: String,
 }
 
 #[component]
 pub async fn home_page(
     cx: &Cx,
-    initial_start_open: bool,
+    initial_deploy_open: bool,
     initial_pick: String,
+    initial_open_pod: String,
 ) -> Result<impl View> {
-    let open_card = signal(cx, String::new);
+    let open_card = signal(cx, || initial_open_pod);
     let tech_card = signal(cx, String::new);
-    let dialog_open = signal(cx, || initial_start_open);
-    let picked = signal(cx, || StartPick {
+    let modal = signal(cx, || PodModal {
+        open: initial_deploy_open,
+        mode: "deploy".to_owned(),
         template: initial_pick,
+        pod_id: String::new(),
         gpu: String::new(),
+        pod_name: String::new(),
+        name_touched: false,
     });
+    let delete_pod = signal(cx, String::new);
     let toast = signal(cx, || None::<String>);
 
     let cur_toast = toast.get();
@@ -55,13 +68,13 @@ pub async fn home_page(
             args: $(HomeViewArgs {
                 open: open_card.get(),
                 tech: tech_card.get(),
-                dialog_open: dialog_open.get(),
-                picked: picked.get(),
+                modal: modal.get(),
+                delete_pod: delete_pod.get(),
             }),
             open_card: open_card,
             tech_card: tech_card,
-            dialog_open: dialog_open,
-            picked: picked,
+            modal: modal,
+            delete_pod: delete_pod,
             toast: toast_for_live,
         )
 
@@ -82,6 +95,28 @@ pub async fn home_page(
     })
 }
 
+fn suggest_pod_slug(template_id: &str, existing_ids: &HashSet<String>) -> String {
+    if !existing_ids.contains(template_id) {
+        return template_id.to_owned();
+    }
+    let mut n = 2usize;
+    loop {
+        let candidate = format!("{template_id}-{n}");
+        if !existing_ids.contains(&candidate) {
+            return candidate;
+        }
+        n += 1;
+    }
+}
+
+fn next_free_port(base: Option<u16>, used_ports: &HashSet<u16>) -> Option<u16> {
+    let mut port = base?;
+    while used_ports.contains(&port) {
+        port = port.checked_add(1)?;
+    }
+    Some(port)
+}
+
 #[shard]
 #[allow(clippy::too_many_arguments)]
 async fn home_live(
@@ -89,15 +124,14 @@ async fn home_live(
     args: HomeViewArgs,
     open_card: Signal<String>,
     tech_card: Signal<String>,
-    dialog_open: Signal<bool>,
-    picked: Signal<StartPick>,
+    modal: Signal<PodModal>,
+    delete_pod: Signal<String>,
     toast: Signal<Option<String>>,
 ) -> Result<impl View> {
     let cur_open = args.open;
     let cur_tech = args.tech;
-    let is_dialog_open = args.dialog_open;
-    let cur_picked = args.picked.template;
-    let cur_picked_gpu = args.picked.gpu;
+    let cur_modal = args.modal;
+    let del_pod_id = args.delete_pod;
     let mgr = context::<Arc<ManagerState>>(cx).clone();
     let mut rx = mgr.subscribe_ui();
 
@@ -105,9 +139,10 @@ async fn home_live(
         loop {
             let open_card = open_card.clone();
             let tech_card = tech_card.clone();
-            let dialog_open = dialog_open.clone();
-            let picked = picked.clone();
+            let modal = modal.clone();
+            let delete_pod = delete_pod.clone();
             let toast = toast.clone();
+
             let snap = mgr.snapshot()?;
             let eligible = snap.eligible_gpus.clone();
             let hist = mgr.history_snapshot()?;
@@ -121,61 +156,145 @@ async fn home_live(
                 .unwrap_or(0.0);
             let has_templates = !snap.templates.is_empty();
 
-            let active_views: Vec<TemplateView> = snap
-                .templates
+            let active_pods: Vec<PodView> = snap
+                .pods
                 .iter()
-                .filter(|tv| tv.active_session.is_some())
+                .filter(|pv| pv.active_session.is_some())
                 .cloned()
                 .collect();
-            let off_views: Vec<TemplateView> = snap
-                .templates
+            let stopped_pods: Vec<PodView> = snap
+                .pods
                 .iter()
-                .filter(|tv| tv.active_session.is_none())
+                .filter(|pv| pv.active_session.is_none())
                 .cloned()
                 .collect();
 
-            let running_count = active_views
+            let running_count = active_pods
                 .iter()
-                .filter(|tv| {
-                    tv.active_session
+                .filter(|pv| {
+                    pv.active_session
                         .as_ref()
                         .is_some_and(|s| s.state != SessionState::Stopping)
                 })
                 .count();
 
-            let default_pick = if !cur_picked.is_empty()
-                && off_views.iter().any(|tv| tv.template.id == cur_picked)
-            {
-                cur_picked.clone()
+            let existing_pod_ids: HashSet<String> =
+                snap.pods.iter().map(|pv| pv.pod.id.clone()).collect();
+            let used_ports: HashSet<u16> = snap
+                .pods
+                .iter()
+                .filter_map(|pv| pv.pod.local_port)
+                .collect();
+            let missing_set: HashSet<String> = snap.missing_secrets.iter().cloned().collect();
+
+            let is_restart_mode = cur_modal.mode == "restart";
+            let restart_pod = if is_restart_mode {
+                snap.pods
+                    .iter()
+                    .find(|pv| pv.pod.id == cur_modal.pod_id)
+                    .cloned()
             } else {
-                off_views
+                None
+            };
+
+            let picked_tpl_id = if let Some(ref pv) = restart_pod {
+                pv.pod.template_id.clone()
+            } else if !cur_modal.template.is_empty()
+                && snap.templates.iter().any(|tv| tv.template.id == cur_modal.template)
+            {
+                cur_modal.template.clone()
+            } else {
+                snap.templates
                     .first()
                     .map(|tv| tv.template.id.clone())
                     .unwrap_or_default()
             };
 
-            let picked_tv = snap
+            let picked_tpl = snap
                 .templates
                 .iter()
-                .find(|tv| tv.template.id == default_pick)
-                .cloned();
-            // GPUs the picked template supports, each with whether this
-            // Colab account can get it. Unavailable ones are shown greyed out.
-            let gpu_choices: Vec<(GpuTier, bool)> = picked_tv
+                .find(|tv| tv.template.id == picked_tpl_id)
+                .map(|tv| tv.template.clone());
+
+            let gpu_choices: Vec<(GpuTier, bool)> = picked_tpl
                 .as_ref()
-                .map(|tv| gpu_options(&tv.template, eligible.as_deref()))
+                .map(|t| gpu_options(t, eligible.as_deref()))
                 .unwrap_or_default();
+            let preferred_gpu_str = if !cur_modal.gpu.is_empty() {
+                cur_modal.gpu.clone()
+            } else if let Some(ref pv) = restart_pod {
+                pv.pod.preferred_gpu.as_str().to_owned()
+            } else {
+                String::new()
+            };
             let chosen_gpu: Option<GpuTier> = gpu_choices
                 .iter()
-                .find(|(g, ok)| *ok && g.as_str() == cur_picked_gpu)
+                .find(|(g, ok)| *ok && g.as_str() == preferred_gpu_str)
                 .or_else(|| gpu_choices.iter().find(|(_, ok)| *ok))
                 .map(|(g, _)| *g);
+
+            let effective_pod_name = if cur_modal.name_touched {
+                cur_modal
+                    .pod_name
+                    .trim()
+                    .to_ascii_lowercase()
+                    .chars()
+                    .map(|c| if c.is_whitespace() || c == '_' { '-' } else { c })
+                    .collect()
+            } else if !picked_tpl_id.is_empty() {
+                suggest_pod_slug(&picked_tpl_id, &existing_pod_ids)
+            } else {
+                String::new()
+            };
+            let pod_name_err: Option<String> = if is_restart_mode {
+                None
+            } else if effective_pod_name.is_empty() {
+                Some("Give the pod a name.".to_owned())
+            } else if validate_pod_id(&effective_pod_name).is_err() {
+                Some("Use lowercase letters, numbers and dashes.".to_owned())
+            } else if existing_pod_ids.contains(&effective_pod_name) {
+                Some("A pod with this name already exists.".to_owned())
+            } else {
+                None
+            };
+            let preview_port = picked_tpl
+                .as_ref()
+                .and_then(|t| next_free_port(t.contract.local_port, &used_ports));
+
+            let modal_missing_secrets: Vec<String> = picked_tpl
+                .as_ref()
+                .map(|t| {
+                    t.secrets
+                        .iter()
+                        .filter(|s| missing_set.contains(*s))
+                        .cloned()
+                        .collect()
+                })
+                .unwrap_or_default();
+
             let start_allowed = check_start_allowed(
                 snap.balance_cu,
                 snap.today_spent_cu,
                 snap.month_spent_cu,
                 snap.limits,
             );
+
+            let del_target = if del_pod_id.is_empty() {
+                None
+            } else {
+                snap.pods.iter().find(|pv| pv.pod.id == del_pod_id).cloned()
+            };
+
+            let closed_modal = PodModal::default();
+            let open_deploy_modal = PodModal {
+                open: true,
+                mode: "deploy".to_owned(),
+                template: String::new(),
+                pod_id: String::new(),
+                gpu: String::new(),
+                pod_name: String::new(),
+                name_touched: false,
+            };
 
             let max_share_spend = hist
                 .template_summaries
@@ -283,26 +402,26 @@ async fn home_live(
                                 </div>
                                 <div class="kpi-sub">
                                     if running_count > 0 {
-                                        "Across " (running_count) " active machine" (if running_count > 1 { "s" } else { "" })
+                                        "Across " (running_count) " active pod" (if running_count > 1 { "s" } else { "" })
                                     } else {
-                                        "All machines off"
+                                        "All pods off"
                                     }
                                 </div>
                             </div>
                             <div class="burn-list">
-                                if active_views.is_empty() {
+                                if active_pods.is_empty() {
                                     <div class="burn-item">
-                                        <span class="muted">"Start a template below when you need a GPU."</span>
+                                        <span class="muted">"Start a stopped pod or deploy a new one."</span>
                                     </div>
                                 } else {
-                                    #[key(tv.template.id)]
-                                    for tv in &active_views {
-                                        if let Some(ref sess) = tv.active_session {
-                                            let dot_color = tint_css_var(&tv.template.tint);
+                                    #[key(pv.pod.id)]
+                                    for pv in &active_pods {
+                                        if let Some(ref sess) = pv.active_session {
+                                            let dot_color = tint_css_var(&pv.template.tint);
                                             <div class="burn-item">
                                                 <span class="name">
                                                     <i class="dot" style=(format!("background:{dot_color}"))></i>
-                                                    (tv.template.name.clone())
+                                                    (pv.pod.id.clone())
                                                     " "
                                                     <span class="muted">"(" (sess.gpu.display_name()) ")"</span>
                                                 </span>
@@ -350,24 +469,16 @@ async fn home_live(
                                         }
                                     </b>
                                 </div>
-                                if snap.auth_authenticated {
-                                    <div class="guard-row">
-                                        <span class="muted">
-                                            (snap.auth_email.clone().unwrap_or_else(|| "Signed in".to_owned()))
-                                        </span>
-                                        <button
-                                            type="button"
-                                            class="link"
-                                            style="font-size:12.5px"
-                                            @click=$(async |_e| {
-                                                let msg = logout_proc().await;
-                                                toast.set(Some(msg));
-                                            })
-                                        >
-                                            "Sign out"
-                                        </button>
-                                    </div>
-                                }
+                                <div class="guard-row">
+                                    <span>"Secrets"</span>
+                                    <a class="link" href=(href!(crate::secrets::page)) style="font-size:13.5px">
+                                        (snap.secrets_count) " stored"
+                                        if !snap.missing_secrets.is_empty() {
+                                            " · "
+                                            <span style="color:var(--red)">(snap.missing_secrets.len()) " missing"</span>
+                                        }
+                                    </a>
+                                </div>
                             </div>
                         </div>
                     </div>
@@ -377,19 +488,16 @@ async fn home_live(
                             <div>
                                 <div class="sec">
                                     <h2>
-                                        "Active machines"
-                                        <span class="sub">"(" (active_views.len()) ")"</span>
+                                        "Active pods"
+                                        <span class="sub">"(" (active_pods.len()) ")"</span>
                                     </h2>
                                     if has_templates {
                                         <button
                                             type="button"
                                             class="btn small"
-                                            @click=$(|_e| {
-                                                picked.set(StartPick { template: "".to_owned(), gpu: "".to_owned() });
-                                                dialog_open.set(true);
-                                            })
+                                            @click=$(|_e| modal.set(open_deploy_modal.clone()))
                                         >
-                                            "Start a machine"
+                                            "+ Deploy pod"
                                         </button>
                                     }
                                 </div>
@@ -403,17 +511,17 @@ async fn home_live(
                                             <code>"cm template create"</code>
                                             "."
                                         </div>
-                                    } else if active_views.is_empty() {
+                                    } else if active_pods.is_empty() {
                                         <div class="card empty">
-                                            "No machines are running right now. Pick a template below to start."
+                                            "No pods are running right now. Start a stopped pod below, or deploy a new one from a template."
                                         </div>
                                     } else {
-                                        #[key(tv.template.id)]
-                                        for tv in &active_views {
-                                            active_machine_card(
-                                                tv: tv.clone(),
-                                                is_open: cur_open == tv.template.id,
-                                                is_tech_open: cur_tech == tv.template.id,
+                                        #[key(pv.pod.id)]
+                                        for pv in &active_pods {
+                                            active_pod_card(
+                                                pv: pv.clone(),
+                                                is_open: cur_open == pv.pod.id,
+                                                is_tech_open: cur_tech == pv.pod.id,
                                                 open_card: open_card.clone(),
                                                 tech_card: tech_card.clone(),
                                                 toast: toast.clone(),
@@ -426,62 +534,112 @@ async fn home_live(
                             <div>
                                 <div class="sec">
                                     <h2>
-                                        "Ready to start"
-                                        <span class="sub">"cost nothing while off"</span>
+                                        "Stopped pods"
+                                        <span class="sub">"cost nothing while off · files kept locally"</span>
                                     </h2>
                                 </div>
                                 <div class="off-grid">
-                                    if off_views.is_empty() && has_templates {
+                                    if stopped_pods.is_empty() {
                                         <div class="card empty" style="grid-column:1/-1;padding:18px">
-                                            "Every template is currently active."
+                                            if has_templates {
+                                                "No stopped pods yet. Pods you turn off stay here with their saved files, ready to start again or delete."
+                                            } else {
+                                                "Create a template first to deploy your first pod."
+                                            }
                                         </div>
                                     } else {
-                                        #[key(tv.template.id)]
-                                        for tv in &off_views {
-                                            let tid = tv.template.id.clone();
-                                            let opts = gpu_options(&tv.template, eligible.as_deref());
+                                        #[key(pv.pod.id)]
+                                        for pv in &stopped_pods {
+                                            let pid = pv.pod.id.clone();
+                                            let pid_del = pv.pod.id.clone();
+                                            let pref_gpu = pv.pod.preferred_gpu;
+                                            let opts = gpu_options(&pv.template, eligible.as_deref());
                                             let startable = opts.iter().any(|(_, ok)| *ok);
-                                            let gpu_label = opts
+                                            let ready_m = pv.template.typical_ready_minutes();
+                                            let lost = pv.last_outcome == Some(SessionState::Lost);
+                                            let backup_txt = pv
+                                                .last_backup_bytes
+                                                .map(format_bytes_short)
+                                                .unwrap_or_else(|| "—".to_owned());
+                                            let last_txt = pv
+                                                .last_used_label
+                                                .clone()
+                                                .unwrap_or_else(|| "Never".to_owned());
+                                            let pod_missing: Vec<String> = pv
+                                                .template
+                                                .secrets
                                                 .iter()
-                                                .map(|(g, _)| g.display_name())
-                                                .collect::<Vec<_>>()
-                                                .join(" / ");
-                                            let rate_label = match opts.as_slice() {
-                                                [(g, _)] => format!(" · {} cr/h", format_rate(g.rate_cu_per_hour())),
-                                                _ => String::new(),
-                                            };
-                                            let ready_m = tv.template.typical_ready_minutes();
+                                                .filter(|s| missing_set.contains(*s))
+                                                .cloned()
+                                                .collect();
                                             <div class="card off-card">
                                                 <div class="off-card-top">
-                                                    template_icon(icon: tv.template.icon.clone(), tint: tv.template.tint.clone())
+                                                    template_icon(icon: pv.template.icon.clone(), tint: pv.template.tint.clone())
                                                     <div style="flex:1;min-width:0">
-                                                        <b>(tv.template.name.clone())</b>
-                                                        <small>(tv.template.description.clone())</small>
+                                                        <div class="off-name">
+                                                            <b>(pv.pod.id.clone())</b>
+                                                            if lost {
+                                                                <span class="pill err"><i></i>"Ended by Colab"</span>
+                                                            } else {
+                                                                <span class="pill off"><i></i>"Off"</span>
+                                                            }
+                                                        </div>
+                                                        <small>(pv.template.name.clone()) " · " (pref_gpu.display_name())</small>
                                                     </div>
+                                                </div>
+
+                                                <div class="off-facts">
+                                                    <div>
+                                                        <span>"Saved files"</span>
+                                                        <b>(backup_txt)</b>
+                                                    </div>
+                                                    <div>
+                                                        <span>"Last run"</span>
+                                                        <b title=(last_txt.clone())>(last_txt)</b>
+                                                    </div>
+                                                    <div>
+                                                        <span>"Spent so far"</span>
+                                                        <b>(format!("{:.1} cr", pv.pod.total_spent_cu))</b>
+                                                    </div>
+                                                </div>
+
+                                                if !pod_missing.is_empty() {
+                                                    <div class="warn-line">
+                                                        <span>"Needs " <b>(pod_missing.join(", "))</b></span>
+                                                        <a class="link" href=(href!(crate::secrets::page)) style="font-size:12.5px">"Add secret"</a>
+                                                    </div>
+                                                }
+
+                                                let restart_modal = PodModal {
+                                                    open: true,
+                                                    mode: "restart".to_owned(),
+                                                    template: String::new(),
+                                                    pod_id: pid.clone(),
+                                                    gpu: pref_gpu.as_str().to_owned(),
+                                                    pod_name: String::new(),
+                                                    name_touched: false,
+                                                };
+                                                <div class="off-actions">
                                                     <button
                                                         type="button"
-                                                        class="btn soft small"
+                                                        class="btn small"
                                                         disabled=(!startable)
                                                         title=(if startable { "" } else { "No supported GPU is available on your Colab account" })
-                                                        @click=$(|_e| {
-                                                            picked.set(StartPick { template: tid.clone(), gpu: "".to_owned() });
-                                                            dialog_open.set(true);
-                                                        })
+                                                        @click=$(|_e| modal.set(restart_modal.clone()))
                                                     >
-                                                        "Start"
+                                                        play_icon()
+                                                        "Start again"
                                                     </button>
-                                                </div>
-                                                <div class="off-meta">
-                                                    <span>
-                                                        (gpu_label) (rate_label) " · ~" (ready_m) "m"
+                                                    <span class="muted" style="font-size:12.5px">
+                                                        "~" (ready_m) " min · " (format_rate(pref_gpu.rate_cu_per_hour())) " cr/h"
                                                     </span>
-                                                    if tv.last_outcome == Some(SessionState::Lost) {
-                                                        <span class="pill err">"Ended by Colab"</span>
-                                                    } else {
-                                                        <span>
-                                                            (tv.last_used_label.clone().unwrap_or_else(|| "Never used".to_owned()))
-                                                        </span>
-                                                    }
+                                                    <button
+                                                        type="button"
+                                                        class="btn quiet-danger"
+                                                        @click=$(|_e| delete_pod.set(pid_del.clone()))
+                                                    >
+                                                        "Delete"
+                                                    </button>
                                                 </div>
                                             </div>
                                         }
@@ -517,7 +675,7 @@ async fn home_live(
                                                 <div class="sc-top">
                                                     <div>
                                                         <b>(row.template_name.clone())</b>
-                                                        <span>(row.sessions_count) " sessions"</span>
+                                                        <span>(row.sessions_count) " runs"</span>
                                                     </div>
                                                     <b>(format!("{:.1}", row.spent_cu)) " cr"</b>
                                                 </div>
@@ -561,49 +719,81 @@ async fn home_live(
                         </div>
                     </div>
 
-                    if is_dialog_open {
+                    if cur_modal.open {
                         <div class="modal-backdrop">
                             <div class="dlg" role="dialog" aria-modal="true" aria-labelledby="dlg-h">
-                                <h2 id="dlg-h">"Start a machine"</h2>
-                                <div class="choose">
-                                    #[key(tv.template.id)]
-                                    for tv in &snap.templates {
-                                        let busy = tv.active_session.is_some();
-                                        let tid = tv.template.id.clone();
-                                        let is_selected = default_pick == tid && !busy;
-                                        let cls = if busy {
-                                            "disabled"
-                                        } else if is_selected {
-                                            "picked"
-                                        } else {
-                                            ""
-                                        };
-                                        <label class=(cls)>
-                                            <input
-                                                type="radio"
-                                                name="pick"
-                                                disabled=(busy)
-                                                checked=(is_selected)
-                                                @change=$(|_e| {
-                                                    picked.set(StartPick { template: tid.clone(), gpu: "".to_owned() });
-                                                })
-                                            >
-                                            template_icon_sm(icon: tv.template.icon.clone(), tint: tv.template.tint.clone())
-                                            <span class="t">
-                                                <b>(tv.template.name.clone())</b>
-                                                <small>
-                                                    if busy { "Already active" } else { (tv.template.description.clone()) }
-                                                </small>
-                                            </span>
-                                            <small>
-                                                (tv.template.hardware.iter().map(|g| g.display_name()).collect::<Vec<_>>().join(" / "))
-                                            </small>
-                                        </label>
+                                <h2 id="dlg-h">
+                                    if let Some(ref pv) = restart_pod {
+                                        "Start " (pv.pod.id.clone()) " again"
+                                    } else {
+                                        "Deploy a pod"
                                     }
-                                </div>
+                                </h2>
+                                <p class="dlg-sub">
+                                    if let Some(ref pv) = restart_pod {
+                                        if pv.last_outcome == Some(SessionState::Lost) {
+                                            "Colab ended its last run. Starts with the current " (pv.template.name.clone()) " template and restores its last local backup."
+                                        } else {
+                                            "Starts with the current " (pv.template.name.clone()) " template. Saved files restore automatically."
+                                        }
+                                    } else {
+                                        "Pick a template, a GPU and a pod name. Each pod keeps its own saved files between runs."
+                                    }
+                                </p>
+
+                                if !is_restart_mode {
+                                    <span class="choose-label">"Template"</span>
+                                    <div class="choose">
+                                        #[key(tv.template.id)]
+                                        for tv in &snap.templates {
+                                            let tid = tv.template.id.clone();
+                                            let is_selected = picked_tpl_id == tid;
+                                            let cls = if is_selected { "picked" } else { "" };
+                                            let n_pods = tv.pod_count;
+                                            let pod_lbl = if n_pods == 0 {
+                                                "no pods yet".to_owned()
+                                            } else if n_pods == 1 {
+                                                "1 pod".to_owned()
+                                            } else {
+                                                format!("{n_pods} pods")
+                                            };
+                                            <label class=(cls)>
+                                                <input
+                                                    type="radio"
+                                                    name="pick"
+                                                    checked=(is_selected)
+                                                    @change=$(|_e| {
+                                                        let m = modal.get();
+                                                        modal.set(PodModal {
+                                                            open: m.open,
+                                                            mode: m.mode,
+                                                            template: tid.clone(),
+                                                            pod_id: m.pod_id,
+                                                            gpu: "".to_owned(),
+                                                            pod_name: m.pod_name,
+                                                            name_touched: m.name_touched,
+                                                        });
+                                                    })
+                                                >
+                                                template_icon_sm(icon: tv.template.icon.clone(), tint: tv.template.tint.clone())
+                                                <span class="t">
+                                                    <b>(tv.template.name.clone())</b>
+                                                    <small>(tv.template.description.clone())</small>
+                                                </span>
+                                                <span class="right">
+                                                    <small>
+                                                        (tv.template.hardware.iter().map(|g| g.display_name()).collect::<Vec<_>>().join(" / "))
+                                                    </small>
+                                                    <br>
+                                                    <small>(pod_lbl)</small>
+                                                </span>
+                                            </label>
+                                        }
+                                    </div>
+                                }
 
                                 if !gpu_choices.is_empty() {
-                                    <div class="choose-label">"GPU"</div>
+                                    <span class="choose-label">"GPU"</span>
                                     <div class="choose gpus">
                                         #[key(g.as_str())]
                                         for (g, ok) in &gpu_choices {
@@ -618,14 +808,24 @@ async fn home_live(
                                                 ""
                                             };
                                             let gid = g.as_str().to_owned();
-                                            let pick_tid = default_pick.clone();
                                             <label class=(cls) title=(if ok { "" } else { "Not available on your Colab account" })>
                                                 <input
                                                     type="radio"
                                                     name="gpu"
                                                     disabled=(!ok)
                                                     checked=(is_selected)
-                                                    @change=$(|_e| picked.set(StartPick { template: pick_tid.clone(), gpu: gid.clone() }))
+                                                    @change=$(|_e| {
+                                                        let m = modal.get();
+                                                        modal.set(PodModal {
+                                                            open: m.open,
+                                                            mode: m.mode,
+                                                            template: m.template,
+                                                            pod_id: m.pod_id,
+                                                            gpu: gid.clone(),
+                                                            pod_name: m.pod_name,
+                                                            name_touched: m.name_touched,
+                                                        });
+                                                    })
                                                 >
                                                 <span class="t">
                                                     <b>(g.display_name())</b>
@@ -642,9 +842,42 @@ async fn home_live(
                                     </div>
                                 }
 
-                                match (&picked_tv, &start_allowed) {
+                                if !is_restart_mode && picked_tpl.is_some() {
+                                    <div>
+                                        <label class="choose-label" for="m-name">"Pod name"</label>
+                                        <input
+                                            class="input mono-in"
+                                            id="m-name"
+                                            style="max-width:none"
+                                            autocomplete="off"
+                                            spellcheck="false"
+                                            :value=(effective_pod_name.clone())
+                                            @input=$(|e: Event| {
+                                                let m = modal.get();
+                                                modal.set(PodModal {
+                                                    open: m.open,
+                                                    mode: m.mode,
+                                                    template: m.template,
+                                                    pod_id: m.pod_id,
+                                                    gpu: m.gpu,
+                                                    pod_name: e.target.value,
+                                                    name_touched: true,
+                                                });
+                                            })
+                                        >
+                                        if let Some(ref err) = pod_name_err {
+                                            <p class="hint bad">(err.clone())</p>
+                                        } else if let Some(port) = preview_port {
+                                            <p class="hint">"Reachable at localhost:" (port) " once ready."</p>
+                                        } else {
+                                            <p class="hint">"Open a shell with cm ssh " (effective_pod_name.clone()) "."</p>
+                                        }
+                                    </div>
+                                }
+
+                                match (&picked_tpl, &start_allowed) {
                                     (None, _) => {
-                                        <div class="estimate">"All templates are already running."</div>
+                                        <div class="estimate warn">"Create a template first."</div>
                                     }
                                     (Some(_), Err(err)) => {
                                         <div class="estimate warn">
@@ -656,11 +889,16 @@ async fn home_live(
                                             "None of this template's GPUs are available on your Colab account."
                                         </div>
                                     }
-                                    (Some(tv), Ok(())) => {
+                                    (Some(tpl), Ok(())) => {
                                         let r = chosen_gpu.map(|g| g.rate_cu_per_hour()).unwrap_or(0.0);
                                         let total_rate = snap.live_rate_cu_h + r;
-                                        let ready_min = tv.template.typical_ready_minutes();
-                                        <div class="estimate">
+                                        let ready_min = tpl.typical_ready_minutes();
+                                        let est_cls = if modal_missing_secrets.is_empty() {
+                                            "estimate"
+                                        } else {
+                                            "estimate caution"
+                                        };
+                                        <div class=(est_cls)>
                                             "Costs "
                                             <b>(format_rate(r)) " credits/hour"</b>
                                             " and is usually ready in "
@@ -674,40 +912,134 @@ async fn home_live(
                                                     <b>"about " (hours.round().max(1.0) as i64) " hours"</b>
                                                 }
                                             }
-                                            ". Auto-closes after "
-                                            (tv.template.idle_minutes)
+                                            ". Turns off after "
+                                            (tpl.idle_minutes)
                                             " min unused."
+                                            if let Some(bytes) = restart_pod.as_ref().and_then(|p| p.last_backup_bytes) {
+                                                " Restores " <b>(format_bytes_short(bytes))</b> " of saved files."
+                                            }
+                                            if !modal_missing_secrets.is_empty() {
+                                                <span class="note">
+                                                    <b>(modal_missing_secrets.join(", "))</b>
+                                                    " missing from your keyring — add before starting. "
+                                                    <a class="link" href=(href!(crate::secrets::page))>"Open Secrets"</a>
+                                                </span>
+                                            }
                                         </div>
                                     }
                                 }
 
+                                let cancel_modal = closed_modal.clone();
+                                let submit_close_modal = closed_modal.clone();
                                 <div class="dlg-foot">
                                     <button
                                         type="button"
                                         class="btn soft"
-                                        @click=$(|_e| dialog_open.set(false))
+                                        @click=$(|_e| modal.set(cancel_modal.clone()))
                                     >
                                         "Cancel"
                                     </button>
-                                    let chosen_id = default_pick.clone();
                                     let chosen_gpu_id = chosen_gpu.map(|g| g.as_str().to_owned()).unwrap_or_default();
-                                    let can_start = picked_tv.is_some() && start_allowed.is_ok() && chosen_gpu.is_some();
+                                    let can_submit = picked_tpl.is_some()
+                                        && start_allowed.is_ok()
+                                        && chosen_gpu.is_some()
+                                        && pod_name_err.is_none()
+                                        && modal_missing_secrets.is_empty();
+                                    if let Some(ref pv) = restart_pod {
+                                        let target_pid = pv.pod.id.clone();
+                                        <button
+                                            type="button"
+                                            class="btn"
+                                            disabled=(!can_submit)
+                                            @click=$(async |_e| {
+                                                modal.set(submit_close_modal.clone());
+                                                let res = start_pod_proc(target_pid.clone(), chosen_gpu_id.clone()).await;
+                                                if res.is_ok() {
+                                                    open_card.set(target_pid.clone());
+                                                    toast.set(Some(res.unwrap()));
+                                                } else {
+                                                    toast.set(Some(res.unwrap_err()));
+                                                }
+                                            })
+                                        >
+                                            "Start again"
+                                        </button>
+                                    } else {
+                                        let deploy_tpl = picked_tpl_id.clone();
+                                        let deploy_name = effective_pod_name.clone();
+                                        <button
+                                            type="button"
+                                            class="btn"
+                                            disabled=(!can_submit)
+                                            @click=$(async |_e| {
+                                                modal.set(submit_close_modal.clone());
+                                                let res = deploy_pod_proc(
+                                                    deploy_tpl.clone(),
+                                                    deploy_name.clone(),
+                                                    chosen_gpu_id.clone(),
+                                                ).await;
+                                                if res.is_ok() {
+                                                    open_card.set(deploy_name.clone());
+                                                    toast.set(Some(res.unwrap()));
+                                                } else {
+                                                    toast.set(Some(res.unwrap_err()));
+                                                }
+                                            })
+                                        >
+                                            "Deploy pod"
+                                        </button>
+                                    }
+                                </div>
+                            </div>
+                        </div>
+                    }
+
+                    if let Some(ref pv) = del_target {
+                        let pid = pv.pod.id.clone();
+                        let bk_txt = pv
+                            .last_backup_bytes
+                            .map(format_bytes_short)
+                            .unwrap_or_else(|| "no saved files".to_owned());
+                        let folders = if pv.template.user_folders.is_empty() {
+                            "no folders".to_owned()
+                        } else {
+                            pv.template.user_folders.join(", ")
+                        };
+                        <div class="modal-backdrop">
+                            <div class="dlg narrow" role="dialog" aria-modal="true" aria-labelledby="del-pod-h">
+                                trash_icon()
+                                <h2 id="del-pod-h">"Delete pod " (pid.clone()) "?"</h2>
+                                <p class="dlg-body">
+                                    "This removes the pod and its saved files on this computer ("
+                                    <b>(bk_txt)</b>
+                                    " from "
+                                    (folders)
+                                    "). The "
+                                    <b>(pv.template.name.clone())</b>
+                                    " template stays, so you can deploy a fresh pod any time. This can't be undone."
+                                </p>
+                                <div class="dlg-foot">
                                     <button
                                         type="button"
-                                        class="btn"
-                                        disabled=(!can_start)
+                                        class="btn soft"
+                                        @click=$(|_e| delete_pod.set("".to_owned()))
+                                    >
+                                        "Cancel"
+                                    </button>
+                                    <button
+                                        type="button"
+                                        class="btn danger"
                                         @click=$(async |_e| {
-                                            dialog_open.set(false);
-                                            let res = start_machine_proc(chosen_id.clone(), chosen_gpu_id.clone()).await;
+                                            let res = delete_pod_proc(pid.clone()).await;
+                                            delete_pod.set("".to_owned());
                                             if res.is_ok() {
-                                                open_card.set(chosen_id.clone());
                                                 toast.set(Some(res.unwrap()));
                                             } else {
                                                 toast.set(Some(res.unwrap_err()));
                                             }
                                         })
                                     >
-                                        "Start"
+                                        "Delete pod"
                                     </button>
                                 </div>
                             </div>
@@ -838,17 +1170,19 @@ async fn auth_card(cx: &Cx, toast: Signal<Option<String>>) -> Result<impl View> 
 }
 
 #[component]
-async fn active_machine_card(
+async fn active_pod_card(
     cx: &Cx,
-    tv: TemplateView,
+    pv: PodView,
     is_open: bool,
     is_tech_open: bool,
     open_card: Signal<String>,
     tech_card: Signal<String>,
     toast: Signal<Option<String>>,
 ) -> Result<impl View> {
-    let sess = tv.active_session.clone().unwrap();
-    let tid = tv.template.id.clone();
+    let sess = pv.active_session.clone().unwrap();
+    let pid = pv.pod.id.clone();
+    let tid = pv.template.id.clone();
+    let local_port = pv.pod.local_port.or(pv.template.contract.local_port);
     let now = Utc::now();
     let up_secs = (now - sess.started_at).num_seconds();
     let card_cls = if is_open {
@@ -863,32 +1197,32 @@ async fn active_machine_card(
         .phase_started_at
         .map(|t| (now - t).num_seconds().max(0) as u64)
         .unwrap_or(0);
-    let rem_secs: u64 = tv
+    let rem_secs: u64 = pv
         .typical_phases_secs
         .iter()
         .skip(current_step_idx)
         .sum::<u64>()
-        .saturating_sub(phase_elapsed.min(tv.typical_phases_secs[current_step_idx]));
+        .saturating_sub(phase_elapsed.min(pv.typical_phases_secs[current_step_idx]));
     let left_mins = (rem_secs + 30) / 60;
 
     let idle_secs = (now - sess.last_use_at).num_seconds().max(0);
-    let idle_left_secs = ((tv.template.idle_minutes as i64) * 60 - idle_secs).max(0);
+    let idle_left_secs = ((pv.template.idle_minutes as i64) * 60 - idle_secs).max(0);
 
-    let users_label = if tv.leases.is_empty() {
+    let users_label = if pv.leases.is_empty() {
         if sess.state.is_preparing() {
             format!("{} waiting", sess.initiator)
         } else {
             sess.initiator.clone()
         }
     } else {
-        tv.leases
+        pv.leases
             .iter()
             .map(|l| l.owner.clone())
             .collect::<Vec<_>>()
             .join(" + ")
     };
 
-    let rule_label = if let Some(lease) = tv.leases.first() {
+    let rule_label = if let Some(lease) = pv.leases.first() {
         format!("Paused ({} lease)", lease.owner)
     } else if let Some(ext) = sess.extended_until
         && ext > now
@@ -899,27 +1233,27 @@ async fn active_machine_card(
         format!("In {} if idle", format_duration_secs(idle_left_secs))
     };
 
-    let cap = tv.template.budget_per_session.max(1.0);
+    let cap = pv.template.budget_per_session.max(1.0);
     let cap_pct = ((sess.spent_cu / cap) * 100.0).clamp(0.0, 100.0);
     let rate_cu_h = sess.gpu.rate_cu_per_hour().max(0.01);
     let cap_rem_secs = (((cap - sess.spent_cu).max(0.0) / rate_cu_h) * 3600.0).round() as i64;
-    let backup_summary = if tv.template.user_folders.is_empty() {
+    let backup_summary = if pv.template.user_folders.is_empty() {
         "No user folders configured".to_owned()
     } else {
         format!(
             "{} ({})",
-            tv.template.user_folders.join(", "),
-            format_backup_label(tv.last_backup_at, tv.last_backup_bytes)
+            pv.template.user_folders.join(", "),
+            format_backup_label(pv.last_backup_at, pv.last_backup_bytes)
         )
     };
 
     Ok(view! {
         <div class=(card_cls)>
             <div class="m-head">
-                template_icon(icon: tv.template.icon.clone(), tint: tv.template.tint.clone())
+                template_icon(icon: pv.template.icon.clone(), tint: pv.template.tint.clone())
                 <div class="m-title">
                     <div class="m-title-row">
-                        <b>(tv.template.name.clone())</b>
+                        <b>(pid.clone())</b>
                         <span class="pill gpu">(sess.gpu.display_name())</span>
                         match sess.state {
                             SessionState::Ready | SessionState::Idle => {
@@ -948,7 +1282,7 @@ async fn active_machine_card(
                             _ => {}
                         }
                     </div>
-                    <div class="m-desc">(tv.template.description.clone())</div>
+                    <div class="m-desc">(pv.template.name.clone()) " · " (pv.template.description.clone())</div>
                 </div>
                 <div class="m-cost">
                     <b>(format!("{:.1}", sess.spent_cu)) " cr"</b>
@@ -961,7 +1295,7 @@ async fn active_machine_card(
                     <div class="m-strip">
                         <div class="m-kv">
                             <span>"Open at"</span>
-                            if let Some(port) = tv.template.contract.local_port {
+                            if let Some(port) = local_port {
                                 let addr = format!("localhost:{port}");
                                 let copied_msg = format!("Copied localhost:{port}");
                                 <span class="inline-act">
@@ -977,7 +1311,7 @@ async fn active_machine_card(
                                     </button>
                                 </span>
                             } else {
-                                <strong>"cm ssh " (tid.clone())</strong>
+                                <strong>"cm ssh " (pid.clone())</strong>
                             }
                         </div>
                         <div class="m-kv">
@@ -990,32 +1324,32 @@ async fn active_machine_card(
                         </div>
                     </div>
                     <div class="m-foot">
-                        if let Some(port) = tv.template.contract.local_port
-                            && tv.template.contract.service.as_str() == "comfyui"
+                        if let Some(port) = local_port
+                            && pv.template.contract.service.as_str() == "comfyui"
                         {
                             let url = format!("http://localhost:{port}");
                             <a class="btn small" href=(url) target="_blank" rel="noreferrer">
-                                "Open ComfyUI"
+                                "Open"
                             </a>
                         }
-                        let tid_ext = tid.clone();
+                        let pid_ext = pid.clone();
                         <button
                             type="button"
                             class="btn soft small"
                             @click=$(async |_e| {
-                                let msg = extend_machine_proc(tid_ext.clone()).await;
+                                let msg = extend_machine_proc(pid_ext.clone()).await;
                                 toast.set(Some(msg));
                             })
                         >
                             "Keep +1h"
                         </button>
-                        if !tv.template.user_folders.is_empty() {
-                            let tid_bk = tid.clone();
+                        if !pv.template.user_folders.is_empty() {
+                            let pid_bk = pid.clone();
                             <button
                                 type="button"
                                 class="btn soft small"
                                 @click=$(async |_e| {
-                                    let res = backup_now_proc(tid_bk.clone()).await;
+                                    let res = backup_now_proc(pid_bk.clone()).await;
                                     if res.is_ok() {
                                         toast.set(Some(res.unwrap()));
                                     } else {
@@ -1026,19 +1360,19 @@ async fn active_machine_card(
                                 "Back up now"
                             </button>
                         }
-                        let tid_stop = tid.clone();
+                        let pid_stop = pid.clone();
                         <button
                             type="button"
                             class="btn quiet-danger"
                             @click=$(async |_e| {
-                                let msg = stop_machine_proc(tid_stop.clone()).await;
+                                let msg = stop_machine_proc(pid_stop.clone()).await;
                                 open_card.set("".to_owned());
                                 toast.set(Some(msg));
                             })
                         >
                             "Turn off"
                         </button>
-                        let tid_det = tid.clone();
+                        let pid_det = pid.clone();
                         <button
                             type="button"
                             class="toggle-det"
@@ -1047,7 +1381,7 @@ async fn active_machine_card(
                                 if is_open {
                                     open_card.set("".to_owned());
                                 } else {
-                                    open_card.set(tid_det.clone());
+                                    open_card.set(pid_det.clone());
                                 }
                             })
                         >
@@ -1072,7 +1406,7 @@ async fn active_machine_card(
                             #[key(phase.as_str())]
                             for phase in SetupPhase::ALL {
                                 let idx = phase.index();
-                                let typ = tv.typical_phases_secs[idx].max(1);
+                                let typ = pv.typical_phases_secs[idx].max(1);
                                 let pct = if idx < current_step_idx {
                                     100.0
                                 } else if idx == current_step_idx {
@@ -1097,25 +1431,25 @@ async fn active_machine_card(
                         </div>
                     </div>
                     <div class="m-foot">
-                        if let Some(port) = tv.template.contract.local_port {
+                        if let Some(port) = local_port {
                             <span class="muted" style="font-size:13px">
                                 "Will be at "
                                 <span class="mini-copy">"localhost:" (port)</span>
                             </span>
                         }
-                        let tid_cancel = tid.clone();
+                        let pid_cancel = pid.clone();
                         <button
                             type="button"
                             class="btn soft small"
                             @click=$(async |_e| {
-                                let msg = stop_machine_proc(tid_cancel.clone()).await;
+                                let msg = stop_machine_proc(pid_cancel.clone()).await;
                                 open_card.set("".to_owned());
                                 toast.set(Some(msg));
                             })
                         >
                             "Cancel"
                         </button>
-                        let tid_det = tid.clone();
+                        let pid_det = pid.clone();
                         <button
                             type="button"
                             class="toggle-det"
@@ -1124,7 +1458,7 @@ async fn active_machine_card(
                                 if is_open {
                                     open_card.set("".to_owned());
                                 } else {
-                                    open_card.set(tid_det.clone());
+                                    open_card.set(pid_det.clone());
                                 }
                             })
                         >
@@ -1143,7 +1477,7 @@ async fn active_machine_card(
                             <div class="det-grid">
                                 <div class="det-box">
                                     <span>
-                                        "Session budget (" (format!("{:.1}", sess.spent_cu)) " of " (format!("{:.0}", cap)) " credits)"
+                                        "This run's budget (" (format!("{:.1}", sess.spent_cu)) " of " (format!("{:.0}", cap)) " credits)"
                                     </span>
                                     <div class="track" style="margin:6px 0 4px;background:#fff">
                                         <span style=(format!("width:{cap_pct:.1}%;background:var(--warm)"))></span>
@@ -1151,16 +1485,20 @@ async fn active_machine_card(
                                     <b>"~" (format_duration_secs(cap_rem_secs)) " remaining before cap"</b>
                                 </div>
                                 <div class="det-box">
-                                    <span>"User folder backup"</span>
+                                    <span>"Saved files on this computer"</span>
                                     <b>(backup_summary)</b>
                                 </div>
                             </div>
                             <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap">
                                 <span>
-                                    "Machine: "
+                                    "From template "
+                                    <a class="link" href=(href!(crate::templates::page).query([("id", tid.as_str()), ("edit", "1")]))>
+                                        (pv.template.name.clone())
+                                    </a>
+                                    " · "
                                     <b>(sess.gpu.friendly_label()) " (" (sess.gpu.display_name()) ")"</b>
                                 </span>
-                                let tid_tech = tid.clone();
+                                let pid_tech = pid.clone();
                                 <button
                                     type="button"
                                     class="link"
@@ -1168,7 +1506,7 @@ async fn active_machine_card(
                                         if is_tech_open {
                                             tech_card.set("".to_owned());
                                         } else {
-                                            tech_card.set(tid_tech.clone());
+                                            tech_card.set(pid_tech.clone());
                                         }
                                     })
                                 >
@@ -1181,24 +1519,24 @@ async fn active_machine_card(
                                         "Running on "
                                         <b>(sess.gpu.display_name())</b>
                                         " (" (format_rate(sess.gpu.rate_cu_per_hour())) " credits/h)"
-                                        if let (Some(lp), Some(vp)) = (tv.template.contract.local_port, tv.template.contract.vm_port) {
+                                        if let (Some(lp), Some(vp)) = (local_port, pv.template.contract.vm_port) {
                                             " · Bridged " <b>"localhost:" (lp) " → vm:" (vp)</b>
                                         }
-                                        if let Some(ref health) = tv.template.contract.health {
+                                        if let Some(ref health) = pv.template.contract.health {
                                             " · Health " <b>(health.clone())</b>
                                         }
                                     </div>
                                     <pre>
-                                        if tv.recent_logs.is_empty() {
+                                        if pv.recent_logs.is_empty() {
                                             "No log lines recorded yet."
                                         } else {
-                                            (tv.recent_logs.join("\n"))
+                                            (pv.recent_logs.join("\n"))
                                         }
                                     </pre>
                                     <div class="cmds">
-                                        <button type="button" class="cmd" data-copy=(format!("cm status {} --json", tid))>"cm status " (tid.clone()) " --json"</button>
-                                        <button type="button" class="cmd" data-copy=(format!("cm logs {} -f", tid))>"cm logs " (tid.clone()) " -f"</button>
-                                        <button type="button" class="cmd" data-copy=(format!("cm down {}", tid))>"cm down " (tid.clone())</button>
+                                        <button type="button" class="cmd" data-copy=(format!("cm status {} --json", pid))>"cm status " (pid.clone()) " --json"</button>
+                                        <button type="button" class="cmd" data-copy=(format!("cm logs {} -f", pid))>"cm logs " (pid.clone()) " -f"</button>
+                                        <button type="button" class="cmd" data-copy=(format!("cm pod stop {}", pid))>"cm pod stop " (pid.clone())</button>
                                     </div>
                                 </div>
                             }
@@ -1209,13 +1547,13 @@ async fn active_machine_card(
                                     <b>(users_label)</b>
                                 </div>
                                 <div class="det-box">
-                                    <span>"Allocated machine"</span>
+                                    <span>"Allocated VM"</span>
                                     <b>(sess.gpu.display_name()) " (" (sess.gpu.friendly_label()) ")"</b>
                                 </div>
                             </div>
-                            if !tv.recent_logs.is_empty() {
+                            if !pv.recent_logs.is_empty() {
                                 <div class="tech">
-                                    <pre>(tv.recent_logs.join("\n"))</pre>
+                                    <pre>(pv.recent_logs.join("\n"))</pre>
                                 </div>
                             }
                         }
@@ -1238,60 +1576,79 @@ pub fn format_backup_label(
             } else {
                 format!("{} ago", format_duration_secs(secs))
             };
-            let size = if bytes >= 1024 * 1024 {
-                format!("{:.1} MiB", bytes as f64 / (1024.0 * 1024.0))
-            } else if bytes >= 1024 {
-                format!("{:.1} KiB", bytes as f64 / 1024.0)
-            } else {
-                format!("{bytes} B")
-            };
-            format!("Last backup: {rel} ({size})")
+            format!("Last backup: {rel} ({})", format_bytes_short(bytes))
         }
         _ => "No backup yet".to_owned(),
     }
 }
 
 #[procedure]
-pub async fn start_machine_proc(
+pub async fn deploy_pod_proc(
     cx: &Cx,
     template_id: String,
+    pod_name: String,
     gpu: String,
 ) -> Result<Result<String, String>> {
     let mgr = context::<Arc<ManagerState>>(cx);
     let gpu = GpuTier::parse(&gpu);
+    let name_opt = if pod_name.trim().is_empty() {
+        None
+    } else {
+        Some(pod_name.trim())
+    };
     match mgr
-        .start_template(&template_id, "You", gpu, None, 3600, false)
+        .deploy_pod(&template_id, name_opt, gpu, "You", None, 3600, false)
         .await
     {
-        Ok(_) => {
-            let t = mgr.get_template(&template_id);
-            let name = t.map(|x| x.name).unwrap_or(template_id);
-            Ok(Ok(format!("Starting {name}.")))
-        }
+        Ok((pod, _)) => Ok(Ok(format!("Deploying pod {}.", pod.id))),
         Err(e) => Ok(Err(e.to_string())),
     }
 }
 
 #[procedure]
-pub async fn stop_machine_proc(cx: &Cx, template_id: String) -> Result<String> {
+pub async fn start_pod_proc(
+    cx: &Cx,
+    pod_id: String,
+    gpu: String,
+) -> Result<Result<String, String>> {
     let mgr = context::<Arc<ManagerState>>(cx);
+    let gpu = GpuTier::parse(&gpu);
     match mgr
-        .stop_template(&template_id, "Stopped from dashboard", EventKind::You)
+        .start_pod(&pod_id, "You", gpu, None, 3600, false)
         .await
     {
-        Ok(_) => Ok(format!("{template_id} turned off.")),
-        Err(e) => Ok(format!("Could not stop {template_id}: {e}")),
+        Ok(_) => Ok(Ok(format!("Starting pod {pod_id}."))),
+        Err(e) => Ok(Err(e.to_string())),
     }
 }
 
 #[procedure]
-pub async fn extend_machine_proc(cx: &Cx, template_id: String) -> Result<String> {
+pub async fn delete_pod_proc(cx: &Cx, pod_id: String) -> Result<Result<String, String>> {
     let mgr = context::<Arc<ManagerState>>(cx);
-    match mgr.extend_session(&template_id, 60) {
-        Ok(_) => Ok(format!(
-            "{template_id} stays on for at least one more hour."
-        )),
-        Err(e) => Ok(format!("Could not extend {template_id}: {e}")),
+    match mgr.delete_pod(&pod_id) {
+        Ok(()) => Ok(Ok(format!("Pod {pod_id} deleted."))),
+        Err(e) => Ok(Err(e.to_string())),
+    }
+}
+
+#[procedure]
+pub async fn stop_machine_proc(cx: &Cx, pod_id: String) -> Result<String> {
+    let mgr = context::<Arc<ManagerState>>(cx);
+    match mgr
+        .stop_pod(&pod_id, "Stopped from dashboard", EventKind::You)
+        .await
+    {
+        Ok(_) => Ok(format!("{pod_id} turned off. Files saved; start it again any time.")),
+        Err(e) => Ok(format!("Could not stop {pod_id}: {e}")),
+    }
+}
+
+#[procedure]
+pub async fn extend_machine_proc(cx: &Cx, pod_id: String) -> Result<String> {
+    let mgr = context::<Arc<ManagerState>>(cx);
+    match mgr.extend_session(&pod_id, 60) {
+        Ok(_) => Ok(format!("{pod_id} stays on for at least one more hour.")),
+        Err(e) => Ok(format!("Could not extend {pod_id}: {e}")),
     }
 }
 

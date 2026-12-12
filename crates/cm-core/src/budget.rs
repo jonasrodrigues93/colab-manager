@@ -188,6 +188,7 @@ mod tests {
         };
         let sess = SessionRecord {
             id: "s1".to_owned(),
+            pod_id: "t".to_owned(),
             template_id: "t".to_owned(),
             colab_session_name: "cm-t".to_owned(),
             endpoint: None,
