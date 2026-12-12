@@ -12,7 +12,7 @@ fn temp_paths() -> (std::path::PathBuf, AppPaths) {
     let root = std::env::temp_dir().join(format!("cm-int-{}", uuid::Uuid::new_v4()));
     let paths = AppPaths {
         config_dir: root.join("config"),
-        profiles_dir: root.join("config/profiles"),
+        templates_dir: root.join("config/templates"),
         scripts_dir: root.join("config/setup"),
         data_dir: root.join("data"),
         db_path: root.join("data/state.db"),
@@ -34,7 +34,7 @@ async fn spawn_test_server(
     tokio::task::JoinHandle<()>,
 ) {
     let (root, paths) = temp_paths();
-    cm_core::profiles::ensure_default_profiles(&paths.profiles_dir, &paths.scripts_dir).unwrap();
+    cm_core::templates::ensure_default_templates(&paths.templates_dir, &paths.scripts_dir).unwrap();
     let db = Database::open(&paths.db_path).unwrap();
     let state = ManagerState::new(paths, db, Arc::new(mock), false).unwrap();
     let assets = cm_web::ensure_asset_bundle().ok();
@@ -58,7 +58,7 @@ async fn web_pages_and_api_lifecycle() {
     let client = reqwest::Client::new();
 
     // 1. Topcoat SSR pages & CSS
-    for path in ["/", "/profiles", "/history", "/app.css"] {
+    for path in ["/", "/templates", "/history", "/app.css"] {
         let resp = client
             .get(format!("{base_url}{path}"))
             .send()
@@ -87,7 +87,7 @@ async fn web_pages_and_api_lifecycle() {
         .json()
         .await
         .unwrap();
-    assert_eq!(status.profiles.len(), 3);
+    assert_eq!(status.templates.len(), 3);
     assert!((status.balance_cu.unwrap() - 185.4).abs() < 1e-6);
 
     // 3. Start workbench session and wait until Ready
@@ -110,10 +110,10 @@ async fn web_pages_and_api_lifecycle() {
             .await
             .unwrap();
         if let Some(sess) = snap
-            .profiles
+            .templates
             .iter()
-            .find(|p| p.profile.id == "workbench")
-            .and_then(|p| p.active_session.as_ref())
+            .find(|t| t.template.id == "workbench")
+            .and_then(|t| t.active_session.as_ref())
             && sess.state == SessionState::Ready
         {
             ready = true;
@@ -164,7 +164,7 @@ async fn web_pages_and_api_lifecycle() {
 }
 
 #[tokio::test]
-async fn empty_state_has_no_fake_profiles_or_balance() {
+async fn empty_state_has_no_fake_templates_or_balance() {
     let (root, paths) = temp_paths();
     let db = Database::open(&paths.db_path).unwrap();
     let mock = MockColabClient::default();
@@ -188,10 +188,10 @@ async fn empty_state_has_no_fake_profiles_or_balance() {
         .json()
         .await
         .unwrap();
-    assert!(snap.profiles.is_empty());
+    assert!(snap.templates.is_empty());
     assert_eq!(snap.balance_cu, None);
 
-    for path in ["/", "/profiles", "/history"] {
+    for path in ["/", "/templates", "/history"] {
         let resp = client
             .get(format!("{base_url}{path}"))
             .send()
@@ -285,16 +285,16 @@ async fn gpu_fallback_and_lease_idle_shutdown() {
     let mut lease_id = None;
     for _ in 0..40 {
         let snap = state.snapshot().unwrap();
-        let pv = snap
-            .profiles
+        let tv = snap
+            .templates
             .iter()
-            .find(|p| p.profile.id == "image-studio")
+            .find(|t| t.template.id == "image-studio")
             .unwrap();
-        if let Some(ref s) = pv.active_session
+        if let Some(ref s) = tv.active_session
             && s.state == SessionState::Ready
         {
             chosen_gpu = Some(s.gpu);
-            lease_id = pv.leases.first().map(|l| l.id.clone());
+            lease_id = tv.leases.first().map(|l| l.id.clone());
             break;
         }
         tokio::time::sleep(Duration::from_millis(25)).await;
@@ -302,13 +302,13 @@ async fn gpu_fallback_and_lease_idle_shutdown() {
     assert_eq!(chosen_gpu, Some(GpuTier::T4));
     let lid = lease_id.expect("lease should be acquired");
 
-    // Simulate idle elapsed beyond profile idle_minutes while lease is held -> must stay alive
+    // Simulate idle elapsed beyond template idle_minutes while lease is held -> must stay alive
     let mut sess = state
         .db
         .active_sessions()
         .unwrap()
         .into_iter()
-        .find(|s| s.profile_id == "image-studio")
+        .find(|s| s.template_id == "image-studio")
         .unwrap();
     sess.last_use_at = Utc::now() - chrono::Duration::minutes(30);
     state.db.update_session(&sess).unwrap();

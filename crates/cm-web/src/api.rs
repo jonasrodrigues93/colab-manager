@@ -1,8 +1,8 @@
 use std::sync::Arc;
 
 use cm_core::{
-    CmError, EventKind, HistorySnapshot, Lease, Profile, SessionRecord, SpendingLimits,
-    StatusSnapshot,
+    CmError, EventKind, HistorySnapshot, Lease, SessionRecord, SpendingLimits, StatusSnapshot,
+    Template,
 };
 use futures_core::Stream;
 use futures_util::stream;
@@ -28,10 +28,10 @@ pub struct ApiErrorBody {
 
 fn api_err(err: CmError) -> topcoat::Error {
     match err {
-        CmError::ProfileNotFound(_) | CmError::SessionNotActive(_) => not_found().into(),
-        CmError::InvalidProfileId(msg)
+        CmError::TemplateNotFound(_) | CmError::SessionNotActive(_) => not_found().into(),
+        CmError::InvalidTemplateId(msg)
         | CmError::Validation(msg)
-        | CmError::ProfileAlreadyExists(msg)
+        | CmError::TemplateAlreadyExists(msg)
         | CmError::SessionAlreadyActive(msg) => bad_request(msg).into(),
         CmError::BudgetBlocked(msg) => bad_request(format!("BUDGET_BLOCKED: {msg}")).into(),
         other => other.into(),
@@ -88,7 +88,7 @@ fn default_extend_mins() -> i64 {
 
 #[derive(Debug, Deserialize)]
 pub struct AcquireLeaseRequest {
-    pub profile_id: String,
+    pub template_id: String,
     pub owner: String,
     #[serde(default = "default_lease_ttl")]
     pub ttl_secs: u64,
@@ -96,7 +96,7 @@ pub struct AcquireLeaseRequest {
 
 #[derive(Debug, Serialize)]
 pub struct LogsResponse {
-    pub profile_id: String,
+    pub template_id: String,
     pub lines: Vec<String>,
 }
 
@@ -130,49 +130,49 @@ pub async fn history(cx: &Cx) -> Result<Json<HistorySnapshot>> {
     Ok(Json(hist))
 }
 
-#[route(GET "/api/v1/profiles")]
-pub async fn list_profiles(cx: &Cx) -> Result<Json<Vec<Profile>>> {
+#[route(GET "/api/v1/templates")]
+pub async fn list_templates(cx: &Cx) -> Result<Json<Vec<Template>>> {
     let mgr = context::<Arc<ManagerState>>(cx);
-    let list = mgr.list_profiles().map_err(api_err)?;
+    let list = mgr.list_templates().map_err(api_err)?;
     Ok(Json(list))
 }
 
-#[route(GET "/api/v1/profiles/{id}")]
-pub async fn get_profile(cx: &Cx) -> Result<Json<Profile>> {
+#[route(GET "/api/v1/templates/{id}")]
+pub async fn get_template(cx: &Cx) -> Result<Json<Template>> {
     let mgr = context::<Arc<ManagerState>>(cx);
-    let pid = id(cx);
-    let p = mgr.get_profile(pid).map_err(api_err)?;
-    Ok(Json(p))
+    let tid = id(cx);
+    let t = mgr.get_template(tid).map_err(api_err)?;
+    Ok(Json(t))
 }
 
-#[route(POST "/api/v1/profiles")]
-pub async fn create_profile(cx: &Cx, Json(profile): Json<Profile>) -> Result<Response> {
+#[route(POST "/api/v1/templates")]
+pub async fn create_template(cx: &Cx, Json(template): Json<Template>) -> Result<Response> {
     let mgr = context::<Arc<ManagerState>>(cx);
-    if mgr.get_profile(&profile.id).is_ok() {
+    if mgr.get_template(&template.id).is_ok() {
         return json_error_response(
             StatusCode::CONFLICT,
             "ALREADY_EXISTS",
-            format!("profile '{}' already exists", profile.id),
+            format!("template '{}' already exists", template.id),
         );
     }
-    let saved = mgr.upsert_profile(profile).map_err(api_err)?;
+    let saved = mgr.upsert_template(template).map_err(api_err)?;
     Json(saved).into_response(cx)
 }
 
-#[route(PUT "/api/v1/profiles/{id}")]
-pub async fn update_profile(cx: &Cx, Json(mut profile): Json<Profile>) -> Result<Json<Profile>> {
+#[route(PUT "/api/v1/templates/{id}")]
+pub async fn update_template(cx: &Cx, Json(mut template): Json<Template>) -> Result<Json<Template>> {
     let mgr = context::<Arc<ManagerState>>(cx);
-    let pid = id(cx).to_owned();
-    profile.id = pid;
-    let saved = mgr.upsert_profile(profile).map_err(api_err)?;
+    let tid = id(cx).to_owned();
+    template.id = tid;
+    let saved = mgr.upsert_template(template).map_err(api_err)?;
     Ok(Json(saved))
 }
 
-#[route(DELETE "/api/v1/profiles/{id}")]
-pub async fn delete_profile(cx: &Cx) -> Result<Json<OkResponse>> {
+#[route(DELETE "/api/v1/templates/{id}")]
+pub async fn delete_template(cx: &Cx) -> Result<Json<OkResponse>> {
     let mgr = context::<Arc<ManagerState>>(cx);
-    let pid = id(cx);
-    mgr.remove_profile(pid).map_err(api_err)?;
+    let tid = id(cx);
+    mgr.remove_template(tid).map_err(api_err)?;
     Ok(Json(OkResponse { ok: true }))
 }
 
@@ -183,34 +183,34 @@ pub struct SetupScriptRequest {
 
 #[derive(Debug, Serialize)]
 pub struct SetupScriptResponse {
-    pub profile_id: String,
+    pub template_id: String,
     pub path: String,
     pub content: Option<String>,
 }
 
-#[route(GET "/api/v1/profiles/{id}/setup")]
-pub async fn get_profile_setup(cx: &Cx) -> Result<Json<SetupScriptResponse>> {
+#[route(GET "/api/v1/templates/{id}/setup")]
+pub async fn get_template_setup(cx: &Cx) -> Result<Json<SetupScriptResponse>> {
     let mgr = context::<Arc<ManagerState>>(cx);
-    let pid = id(cx);
-    let profile = mgr.get_profile(pid).map_err(api_err)?;
-    let content = mgr.read_setup_script(pid).map_err(api_err)?;
+    let tid = id(cx);
+    let template = mgr.get_template(tid).map_err(api_err)?;
+    let content = mgr.read_setup_script(tid).map_err(api_err)?;
     Ok(Json(SetupScriptResponse {
-        profile_id: profile.id,
-        path: profile.setup,
+        template_id: template.id,
+        path: template.setup,
         content,
     }))
 }
 
-#[route(PUT "/api/v1/profiles/{id}/setup")]
-pub async fn put_profile_setup(
+#[route(PUT "/api/v1/templates/{id}/setup")]
+pub async fn put_template_setup(
     cx: &Cx,
     Json(req): Json<SetupScriptRequest>,
 ) -> Result<Json<SetupScriptResponse>> {
     let mgr = context::<Arc<ManagerState>>(cx);
-    let pid = id(cx);
-    let saved_path = mgr.save_setup_script(pid, &req.content).map_err(api_err)?;
+    let tid = id(cx);
+    let saved_path = mgr.save_setup_script(tid, &req.content).map_err(api_err)?;
     Ok(Json(SetupScriptResponse {
-        profile_id: pid.to_owned(),
+        template_id: tid.to_owned(),
         path: saved_path.to_string_lossy().to_string(),
         content: Some(req.content),
     }))
@@ -219,14 +219,14 @@ pub async fn put_profile_setup(
 #[route(POST "/api/v1/sessions/{id}/up")]
 pub async fn session_up(cx: &Cx, body: Option<Json<StartRequest>>) -> Result<Response> {
     let mgr = context::<Arc<ManagerState>>(cx);
-    let pid = id(cx);
+    let tid = id(cx);
     let req = body.map(|b| b.0).unwrap_or(StartRequest {
         initiator: "cli".to_owned(),
         lease_owner: None,
         lease_ttl_secs: 3600,
     });
     match mgr
-        .start_profile(pid, &req.initiator, req.lease_owner, req.lease_ttl_secs)
+        .start_template(tid, &req.initiator, req.lease_owner, req.lease_ttl_secs)
         .await
     {
         Ok(sess) => Json(sess).into_response(cx),
@@ -243,12 +243,12 @@ pub async fn session_up(cx: &Cx, body: Option<Json<StartRequest>>) -> Result<Res
 #[route(POST "/api/v1/sessions/{id}/down")]
 pub async fn session_down(cx: &Cx, body: Option<Json<StopRequest>>) -> Result<Json<SessionRecord>> {
     let mgr = context::<Arc<ManagerState>>(cx);
-    let pid = id(cx);
+    let tid = id(cx);
     let req = body.map(|b| b.0).unwrap_or(StopRequest {
         reason: "Stopped via API".to_owned(),
     });
     let sess = mgr
-        .stop_profile(pid, &req.reason, EventKind::You)
+        .stop_template(tid, &req.reason, EventKind::You)
         .await
         .map_err(api_err)?;
     Ok(Json(sess))
@@ -260,20 +260,20 @@ pub async fn session_extend(
     body: Option<Json<ExtendRequest>>,
 ) -> Result<Json<SessionRecord>> {
     let mgr = context::<Arc<ManagerState>>(cx);
-    let pid = id(cx);
+    let tid = id(cx);
     let mins = body.map(|b| b.0.minutes).unwrap_or(60);
-    let sess = mgr.extend_session(pid, mins).map_err(api_err)?;
+    let sess = mgr.extend_session(tid, mins).map_err(api_err)?;
     Ok(Json(sess))
 }
 
 #[route(GET "/api/v1/sessions/{id}/logs")]
 pub async fn session_logs(cx: &Cx) -> Result<Json<LogsResponse>> {
     let mgr = context::<Arc<ManagerState>>(cx);
-    let pid = id(cx).to_owned();
+    let tid = id(cx).to_owned();
     let tail = query_params::<LogsQuery>(cx)?.tail.unwrap_or(100);
-    let lines = mgr.recent_logs(&pid, tail);
+    let lines = mgr.recent_logs(&tid, tail);
     Ok(Json(LogsResponse {
-        profile_id: pid,
+        template_id: tid,
         lines,
     }))
 }
@@ -283,8 +283,8 @@ pub async fn session_logs_stream(
     cx: &Cx,
 ) -> Result<Sse<impl Stream<Item = Result<Event>> + use<>>> {
     let mgr = context::<Arc<ManagerState>>(cx).clone();
-    let pid = id(cx).to_owned();
-    let (initial, rx) = mgr.subscribe_logs(&pid);
+    let tid = id(cx).to_owned();
+    let (initial, rx) = mgr.subscribe_logs(&tid);
 
     let initial_stream = stream::iter(
         initial
@@ -313,7 +313,7 @@ pub async fn session_logs_stream(
 pub async fn acquire_lease(cx: &Cx, Json(req): Json<AcquireLeaseRequest>) -> Result<Json<Lease>> {
     let mgr = context::<Arc<ManagerState>>(cx);
     let lease = mgr
-        .acquire_lease(&req.profile_id, req.owner, req.ttl_secs)
+        .acquire_lease(&req.template_id, req.owner, req.ttl_secs)
         .map_err(api_err)?;
     Ok(Json(lease))
 }

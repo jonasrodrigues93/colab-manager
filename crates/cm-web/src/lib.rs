@@ -1,7 +1,7 @@
 pub mod api;
 pub mod history;
 pub mod manager;
-pub mod profiles;
+pub mod templates;
 pub mod ui_home;
 pub mod ui_icons;
 
@@ -71,11 +71,11 @@ pub fn default_pid_file(data_dir: &std::path::Path) -> PathBuf {
 #[layout]
 async fn root_layout(cx: &Cx, slot: Slot<'_>) -> Result<impl View> {
     let is_home = href!(page).is_current(cx);
-    let is_profiles = href!(profiles::page).is_current(cx);
+    let is_templates = href!(templates::page).is_current(cx);
     let is_history = href!(history::page).is_current(cx);
     let mode = prefetch_mode(cx);
     let home_attrs = link_attrs(cx, href!(page), mode);
-    let profiles_attrs = link_attrs(cx, href!(profiles::page), mode);
+    let templates_attrs = link_attrs(cx, href!(templates::page), mode);
     let history_attrs = link_attrs(cx, href!(history::page), mode);
 
     Ok(view! {
@@ -109,10 +109,10 @@ async fn root_layout(cx: &Cx, slot: Slot<'_>) -> Result<impl View> {
                             "Home"
                         </a>
                         <a
-                            (profiles_attrs)
-                            aria-current=(if is_profiles { "page" } else { "false" })
+                            (templates_attrs)
+                            aria-current=(if is_templates { "page" } else { "false" })
                         >
-                            "Profiles"
+                            "Templates"
                         </a>
                         <a
                             (history_attrs)

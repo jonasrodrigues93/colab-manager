@@ -1,5 +1,5 @@
 use crate::error::{CmError, Result};
-use crate::models::{GpuTier, Profile, SessionRecord, SpendingLimits};
+use crate::models::{GpuTier, SessionRecord, SpendingLimits, Template};
 
 /// Compute forecast hours remaining at the given hourly burn rate.
 pub fn forecast_hours(balance_cu: f64, live_rate_cu_h: f64) -> Option<f64> {
@@ -74,14 +74,14 @@ pub fn accrue_cost(gpu: GpuTier, elapsed_secs: f64) -> f64 {
 /// Check if an active session exceeded its per-session cap or global daily cap.
 pub fn session_budget_exceeded(
     session: &SessionRecord,
-    profile: &Profile,
+    template: &Template,
     today_spent_cu: f64,
     limits: SpendingLimits,
 ) -> Option<String> {
-    if session.spent_cu >= profile.budget_per_session {
+    if session.spent_cu >= template.budget_per_session {
         return Some(format!(
             "Reached its {:.0}-credit session limit",
-            profile.budget_per_session
+            template.budget_per_session
         ));
     }
     if today_spent_cu >= limits.daily_limit_cu {

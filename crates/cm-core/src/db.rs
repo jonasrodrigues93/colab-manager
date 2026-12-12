@@ -7,8 +7,8 @@ use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::error::Result;
 use crate::models::{
-    DailyProfileSpend, EventKind, EventRecord, GpuTier, Lease, Profile, ProfileSpendSummary,
-    SessionRecord, SessionState, SetupPhase, SpendingLimits, UsageSample,
+    DailyTemplateSpend, EventKind, EventRecord, GpuTier, Lease, SessionRecord, SessionState,
+    SetupPhase, SpendingLimits, Template, TemplateSpendSummary, UsageSample,
 };
 
 #[derive(Clone)]
@@ -51,7 +51,7 @@ impl Database {
             "
             CREATE TABLE IF NOT EXISTS sessions (
                 id TEXT PRIMARY KEY,
-                profile_id TEXT NOT NULL,
+                template_id TEXT NOT NULL,
                 colab_session_name TEXT NOT NULL,
                 endpoint TEXT,
                 gpu TEXT NOT NULL,
@@ -68,21 +68,17 @@ impl Database {
                 error_message TEXT,
                 initiator TEXT NOT NULL DEFAULT 'you'
             );
-            CREATE INDEX IF NOT EXISTS idx_sessions_profile_state
-                ON sessions(profile_id, state);
             CREATE INDEX IF NOT EXISTS idx_sessions_started
                 ON sessions(started_at);
 
             CREATE TABLE IF NOT EXISTS setup_phases (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 session_id TEXT NOT NULL,
-                profile_id TEXT NOT NULL,
+                template_id TEXT NOT NULL,
                 phase TEXT NOT NULL,
                 duration_secs INTEGER NOT NULL,
                 recorded_at TEXT NOT NULL
             );
-            CREATE INDEX IF NOT EXISTS idx_setup_phases_profile
-                ON setup_phases(profile_id, phase);
 
             CREATE TABLE IF NOT EXISTS usage_samples (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -97,7 +93,7 @@ impl Database {
             CREATE TABLE IF NOT EXISTS leases (
                 id TEXT PRIMARY KEY,
                 session_id TEXT NOT NULL,
-                profile_id TEXT NOT NULL,
+                template_id TEXT NOT NULL,
                 owner TEXT NOT NULL,
                 acquired_at TEXT NOT NULL,
                 expires_at TEXT NOT NULL
@@ -109,7 +105,7 @@ impl Database {
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 ts TEXT NOT NULL,
                 kind TEXT NOT NULL,
-                profile_id TEXT,
+                template_id TEXT,
                 title TEXT NOT NULL,
                 detail TEXT NOT NULL DEFAULT ''
             );
@@ -125,6 +121,29 @@ impl Database {
             VALUES (1, 20.0, 15.0);
             ",
         )?;
+
+        for table in ["sessions", "setup_phases", "leases", "events"] {
+            let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+            let cols: Vec<String> = stmt
+                .query_map([], |row| row.get::<_, String>(1))?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            if cols.iter().any(|c| c == "profile_id") {
+                conn.execute_batch(&format!(
+                    "ALTER TABLE {table} RENAME COLUMN profile_id TO template_id;"
+                ))?;
+            }
+        }
+
+        conn.execute_batch(
+            "
+            DROP INDEX IF EXISTS idx_sessions_profile_state;
+            DROP INDEX IF EXISTS idx_setup_phases_profile;
+            CREATE INDEX IF NOT EXISTS idx_sessions_template_state
+                ON sessions(template_id, state);
+            CREATE INDEX IF NOT EXISTS idx_setup_phases_template
+                ON setup_phases(template_id, phase);
+            ",
+        )?;
         Ok(())
     }
 
@@ -132,13 +151,13 @@ impl Database {
         let conn = self.conn.lock().unwrap();
         conn.execute(
             "INSERT INTO sessions (
-                id, profile_id, colab_session_name, endpoint, gpu, state,
+                id, template_id, colab_session_name, endpoint, gpu, state,
                 current_phase, phase_started_at, started_at, ready_at, stopped_at,
                 last_use_at, extended_until, spent_cu, stop_reason, error_message, initiator
             ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17)",
             params![
                 s.id,
-                s.profile_id,
+                s.template_id,
                 s.colab_session_name,
                 s.endpoint,
                 s.gpu.as_str(),
@@ -198,7 +217,7 @@ impl Database {
     pub fn active_sessions(&self) -> Result<Vec<SessionRecord>> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
-            "SELECT id, profile_id, colab_session_name, endpoint, gpu, state,
+            "SELECT id, template_id, colab_session_name, endpoint, gpu, state,
                     current_phase, phase_started_at, started_at, ready_at, stopped_at,
                     last_use_at, extended_until, spent_cu, stop_reason, error_message, initiator
              FROM sessions
@@ -213,17 +232,17 @@ impl Database {
         Ok(out)
     }
 
-    pub fn last_finished_session(&self, profile_id: &str) -> Result<Option<SessionRecord>> {
+    pub fn last_finished_session(&self, template_id: &str) -> Result<Option<SessionRecord>> {
         let conn = self.conn.lock().unwrap();
         conn.query_row(
-            "SELECT id, profile_id, colab_session_name, endpoint, gpu, state,
+            "SELECT id, template_id, colab_session_name, endpoint, gpu, state,
                     current_phase, phase_started_at, started_at, ready_at, stopped_at,
                     last_use_at, extended_until, spent_cu, stop_reason, error_message, initiator
              FROM sessions
-             WHERE profile_id = ?1 AND state IN ('stopped','failed')
+             WHERE template_id = ?1 AND state IN ('stopped','failed')
              ORDER BY started_at DESC
              LIMIT 1",
-            params![profile_id],
+            params![template_id],
             map_session_row,
         )
         .optional()
@@ -233,17 +252,17 @@ impl Database {
     pub fn record_setup_phase(
         &self,
         session_id: &str,
-        profile_id: &str,
+        template_id: &str,
         phase: SetupPhase,
         duration_secs: u64,
     ) -> Result<()> {
         let conn = self.conn.lock().unwrap();
         conn.execute(
-            "INSERT INTO setup_phases (session_id, profile_id, phase, duration_secs, recorded_at)
+            "INSERT INTO setup_phases (session_id, template_id, phase, duration_secs, recorded_at)
              VALUES (?1, ?2, ?3, ?4, ?5)",
             params![
                 session_id,
-                profile_id,
+                template_id,
                 phase.as_str(),
                 duration_secs as i64,
                 Utc::now().to_rfc3339(),
@@ -252,21 +271,21 @@ impl Database {
         Ok(())
     }
 
-    pub fn typical_phases_for_profile(&self, profile: &Profile) -> Result<[u64; 4]> {
+    pub fn typical_phases_for_template(&self, template: &Template) -> Result<[u64; 4]> {
         let conn = self.conn.lock().unwrap();
-        let mut out = profile.typical_phases_secs;
+        let mut out = template.typical_phases_secs;
         let mut stmt = conn.prepare(
             "SELECT phase, AVG(duration_secs)
              FROM (
                  SELECT phase, duration_secs
                  FROM setup_phases
-                 WHERE profile_id = ?1
+                 WHERE template_id = ?1
                  ORDER BY id DESC
                  LIMIT 40
              )
              GROUP BY phase",
         )?;
-        let rows = stmt.query_map(params![profile.id], |row| {
+        let rows = stmt.query_map(params![template.id], |row| {
             let phase: String = row.get(0)?;
             let avg: f64 = row.get(1)?;
             Ok((phase, avg))
@@ -352,12 +371,12 @@ impl Database {
     pub fn acquire_lease(&self, lease: &Lease) -> Result<()> {
         let conn = self.conn.lock().unwrap();
         conn.execute(
-            "INSERT INTO leases (id, session_id, profile_id, owner, acquired_at, expires_at)
+            "INSERT INTO leases (id, session_id, template_id, owner, acquired_at, expires_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
             params![
                 lease.id,
                 lease.session_id,
-                lease.profile_id,
+                lease.template_id,
                 lease.owner,
                 lease.acquired_at.to_rfc3339(),
                 lease.expires_at.to_rfc3339(),
@@ -386,7 +405,7 @@ impl Database {
         let conn = self.conn.lock().unwrap();
         conn.execute("DELETE FROM leases WHERE expires_at <= ?1", params![now])?;
         let mut stmt = conn.prepare(
-            "SELECT id, session_id, profile_id, owner, acquired_at, expires_at
+            "SELECT id, session_id, template_id, owner, acquired_at, expires_at
              FROM leases
              ORDER BY acquired_at ASC",
         )?;
@@ -396,7 +415,7 @@ impl Database {
             Ok(Lease {
                 id: row.get(0)?,
                 session_id: row.get(1)?,
-                profile_id: row.get(2)?,
+                template_id: row.get(2)?,
                 owner: row.get(3)?,
                 acquired_at: parse_dt(&acq),
                 expires_at: parse_dt(&exp),
@@ -412,18 +431,18 @@ impl Database {
     pub fn record_event(
         &self,
         kind: EventKind,
-        profile_id: Option<&str>,
+        template_id: Option<&str>,
         title: &str,
         detail: &str,
     ) -> Result<()> {
         let conn = self.conn.lock().unwrap();
         conn.execute(
-            "INSERT INTO events (ts, kind, profile_id, title, detail)
+            "INSERT INTO events (ts, kind, template_id, title, detail)
              VALUES (?1, ?2, ?3, ?4, ?5)",
             params![
                 Utc::now().to_rfc3339(),
                 kind.as_str(),
-                profile_id,
+                template_id,
                 title,
                 detail,
             ],
@@ -434,7 +453,7 @@ impl Database {
     pub fn recent_events(&self, limit: usize) -> Result<Vec<EventRecord>> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
-            "SELECT id, ts, kind, profile_id, title, detail
+            "SELECT id, ts, kind, template_id, title, detail
              FROM events
              ORDER BY id DESC
              LIMIT ?1",
@@ -446,7 +465,7 @@ impl Database {
                 id: row.get(0)?,
                 ts: parse_dt(&ts),
                 kind: EventKind::parse(&kind_s),
-                profile_id: row.get(3)?,
+                template_id: row.get(3)?,
                 title: row.get(4)?,
                 detail: row.get(5)?,
             })
@@ -515,22 +534,22 @@ impl Database {
         Ok(total)
     }
 
-    pub fn daily_spend_last_30_days(&self) -> Result<Vec<DailyProfileSpend>> {
+    pub fn daily_spend_last_30_days(&self) -> Result<Vec<DailyTemplateSpend>> {
         let cutoff = (Utc::now() - Duration::days(30))
             .format("%Y-%m-%d")
             .to_string();
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
-            "SELECT substr(started_at, 1, 10) AS day, profile_id, COALESCE(SUM(spent_cu), 0.0)
+            "SELECT substr(started_at, 1, 10) AS day, template_id, COALESCE(SUM(spent_cu), 0.0)
              FROM sessions
              WHERE substr(started_at, 1, 10) >= ?1
-             GROUP BY day, profile_id
+             GROUP BY day, template_id
              ORDER BY day ASC",
         )?;
         let rows = stmt.query_map(params![cutoff], |row| {
-            Ok(DailyProfileSpend {
+            Ok(DailyTemplateSpend {
                 day: row.get(0)?,
-                profile_id: row.get(1)?,
+                template_id: row.get(1)?,
                 spent_cu: row.get(2)?,
             })
         })?;
@@ -541,14 +560,17 @@ impl Database {
         Ok(out)
     }
 
-    pub fn month_spend_by_profile(&self, profiles: &[Profile]) -> Result<Vec<ProfileSpendSummary>> {
+    pub fn month_spend_by_template(
+        &self,
+        templates: &[Template],
+    ) -> Result<Vec<TemplateSpendSummary>> {
         let month_prefix = Utc::now().format("%Y-%m").to_string();
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
-            "SELECT profile_id, COUNT(*), COALESCE(SUM(spent_cu), 0.0)
+            "SELECT template_id, COUNT(*), COALESCE(SUM(spent_cu), 0.0)
              FROM sessions
              WHERE substr(started_at, 1, 7) = ?1
-             GROUP BY profile_id",
+             GROUP BY template_id",
         )?;
         let rows = stmt.query_map(params![month_prefix], |row| {
             Ok((
@@ -562,17 +584,17 @@ impl Database {
             let (id, count, spent) = r?;
             map.insert(id, (count, spent));
         }
-        let mut out: Vec<ProfileSpendSummary> = profiles
+        let mut out: Vec<TemplateSpendSummary> = templates
             .iter()
-            .map(|p| {
-                let (sessions_count, spent_cu) = map.get(&p.id).copied().unwrap_or((0, 0.0));
-                ProfileSpendSummary {
-                    profile_id: p.id.clone(),
-                    profile_name: p.name.clone(),
-                    tint: p.tint.clone(),
+            .map(|t| {
+                let (sessions_count, spent_cu) = map.get(&t.id).copied().unwrap_or((0, 0.0));
+                TemplateSpendSummary {
+                    template_id: t.id.clone(),
+                    template_name: t.name.clone(),
+                    tint: t.tint.clone(),
                     sessions_count,
                     spent_cu,
-                    rate_cu_h: p.primary_gpu().rate_cu_per_hour(),
+                    rate_cu_h: t.primary_gpu().rate_cu_per_hour(),
                 }
             })
             .collect();
@@ -598,7 +620,7 @@ fn map_session_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<SessionRecord> {
 
     Ok(SessionRecord {
         id: row.get(0)?,
-        profile_id: row.get(1)?,
+        template_id: row.get(1)?,
         colab_session_name: row.get(2)?,
         endpoint: row.get(3)?,
         gpu: GpuTier::parse(&gpu_s).unwrap_or(GpuTier::Cpu),
@@ -638,5 +660,72 @@ mod tests {
         let loaded = db.spending_limits().unwrap();
         assert_eq!(loaded.min_balance_cu, 25.0);
         assert_eq!(loaded.daily_limit_cu, 18.0);
+    }
+
+    #[test]
+    fn migrates_legacy_profile_id_columns() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "
+            CREATE TABLE sessions (
+                id TEXT PRIMARY KEY,
+                profile_id TEXT NOT NULL,
+                colab_session_name TEXT NOT NULL,
+                endpoint TEXT,
+                gpu TEXT NOT NULL,
+                state TEXT NOT NULL,
+                current_phase TEXT,
+                phase_started_at TEXT,
+                started_at TEXT NOT NULL,
+                ready_at TEXT,
+                stopped_at TEXT,
+                last_use_at TEXT NOT NULL,
+                extended_until TEXT,
+                spent_cu REAL NOT NULL DEFAULT 0.0,
+                stop_reason TEXT,
+                error_message TEXT,
+                initiator TEXT NOT NULL DEFAULT 'you'
+            );
+            CREATE INDEX idx_sessions_profile_state ON sessions(profile_id, state);
+            CREATE TABLE setup_phases (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                session_id TEXT NOT NULL,
+                profile_id TEXT NOT NULL,
+                phase TEXT NOT NULL,
+                duration_secs INTEGER NOT NULL,
+                recorded_at TEXT NOT NULL
+            );
+            CREATE INDEX idx_setup_phases_profile ON setup_phases(profile_id, phase);
+            CREATE TABLE leases (
+                id TEXT PRIMARY KEY,
+                session_id TEXT NOT NULL,
+                profile_id TEXT NOT NULL,
+                owner TEXT NOT NULL,
+                acquired_at TEXT NOT NULL,
+                expires_at TEXT NOT NULL
+            );
+            CREATE TABLE events (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                ts TEXT NOT NULL,
+                kind TEXT NOT NULL,
+                profile_id TEXT,
+                title TEXT NOT NULL,
+                detail TEXT NOT NULL DEFAULT ''
+            );
+            INSERT INTO sessions (
+                id, profile_id, colab_session_name, gpu, state, started_at, last_use_at
+            ) VALUES ('s1', 'workbench', 'cm-workbench', 'cpu', 'ready', '2026-12-12T00:00:00Z', '2026-12-12T00:00:00Z');
+            ",
+        )
+        .unwrap();
+
+        let db = Database {
+            conn: Arc::new(Mutex::new(conn)),
+        };
+        db.migrate().unwrap();
+
+        let active = db.active_sessions().unwrap();
+        assert_eq!(active.len(), 1);
+        assert_eq!(active[0].template_id, "workbench");
     }
 }

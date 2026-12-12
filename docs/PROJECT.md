@@ -31,42 +31,42 @@ wasting them on idle VMs.
 
 ## Features
 
-### CLI to start/stop a profile
+### CLI to start/stop a template
 
-The most important resource of the manager. Whit a cli interface models can start and use a profile to execute tasks. 
+The most important resource of the manager. Whit a cli interface models can start and use a template to execute tasks. 
 
-Each profile has a contract communication. The contract is the real endpoints of service. For example: confyUI, llama.cpp. The manager start a VM and return or bridge the communication (need analyze) 
+Each template has a contract communication. The contract is the real endpoints of service. For example: confyUI, llama.cpp. The manager start a VM and return or bridge the communication (need analyze) 
 
 **Proposed details**
 
 - Every command accepts `--json` and returns stable exit codes.
 - Session states: `creating → setup → ready → idle → stopping → stopped`, plus `failed`.
-- `cm profile show X --json` returns the profile's contract (see *Communication*).
+- `cm template show X --json` returns the template's contract (see *Communication*).
 - `cm wait-ready X --timeout N` blocks until the health check passes, so agents
   do not have to poll.
 
 ### UI/UX with dashboards, history use credit and consumption/hour by running VM
 
-All profile should save your costs and it will show as costs/hour. The user can see used credit history, actual balance and use by hour (for running VM) with prevision of how many hours have with actual consumption.
+All template should save your costs and it will show as costs/hour. The user can see used credit history, actual balance and use by hour (for running VM) with prevision of how many hours have with actual consumption.
 
 **Proposed details**
 
 - `colab usage` only gives the balance and the current rate. The daemon samples
   it every N minutes and stores the samples to build the history.
-- Cost per profile = measured rate × running time, saved per session.
+- Cost per template = measured rate × running time, saved per session.
 - Forecast = balance ÷ current rate (hours left at this pace).
 - The UI is a local web dashboard served by the daemon. It uses the same API as
   the CLI, so they never disagree.
 
-### UI Profiles
+### UI Templates
 
-User can see the profiles setup, with history use and configurations. User can change the VM setup in interface without need edit any file.
+User can see the templates setup, with history use and configurations. User can change the VM setup in interface without need edit any file.
 
 User can start/stop each time a new VM. 
 
 ### Agent first management
 
-Agents is the principal user for: create profiles, start/stop profiles. The specs/docs should clear for agents.
+Agents is the principal user for: create templates, start/stop templates. The specs/docs should clear for agents.
 
 When a VM is starting (setup, downloading, not ready) the agents receive this information. We save statistics of setup time and return to agent, then he can test if VM is done.
 
@@ -75,12 +75,12 @@ When a VM is starting (setup, downloading, not ready) the agents receive this in
 - Setup is recorded per phase, with its duration: VM allocation, setup script,
   model download, health check.
 - Status returns the current phase and the estimated time left, based on the
-  profile's history.
+  template's history.
 - An agent skill/doc file ships with the project, like the Colab CLI's own.
 
 ## Communication (agents, opencode, UI)
 
-The manager exposes each running profile on a fixed local port. Clients never
+The manager exposes each running template on a fixed local port. Clients never
 talk to Colab directly.
 
 ```
@@ -91,12 +91,12 @@ opencode / agent / browser
 colab-manager (local bridge)  ──tunnel──►  Colab VM :8080 / :8188
 ```
 
-- **Contract per profile:** service name, VM port, local port, health check
+- **Contract per template:** service name, VM port, local port, health check
   (`/health` for llama.cpp, `/system_stats` for ComfyUI) and protocol
   (`openai`, `comfyui`).
 - **Activity signal:** the bridge sees every request, so "no request in N
   minutes" is the main idle rule. It is simpler and more reliable than GPU usage.
-- **llama-swap integration:** a Colab profile can be a llama-swap entry whose
+- **llama-swap integration:** a Colab template can be a llama-swap entry whose
   `cmd` runs `cm up` and points at the local port. opencode asks for a model
   such as `colab/qwen-72b`; the VM starts on the first request and stops when
   idle (scale to zero).
@@ -134,8 +134,8 @@ the house at dusk. Each room type is a floor, a running VM is a lit window.
 | In the interface | Meaning | Behind the scenes |
 |---|---|---|
 | Room | A machine rented right now | Colab VM (session) |
-| Room type | Recipe for a room: size, tools, rules | Profile |
-| Open a room | Start a machine from a room type | `cm up <profile>` |
+| Room type | Recipe for a room: size, tools, rules | Template |
+| Open a room | Start a machine from a room type | `cm up <template>` |
 | Close the room | Stop the machine; it stops costing credits | `cm down`, Colab unassign |
 | Credits | What renting costs; 200 a month | Colab compute units (CU) |
 | Address | Where you or your tools reach the room | Local bridge port from the contract, e.g. `localhost:18188` |

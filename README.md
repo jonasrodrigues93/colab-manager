@@ -6,7 +6,7 @@ Local manager for Google Colab VMs built with **Rust 1.100.1** and **Topcoat 0.1
 
 - **`colab-managerd`** (`crates/cm-web`): Local daemon serving the Topcoat Web UI (`http://127.0.0.1:3840`), the `/api/v1/*` JSON/SSE API, local HTTP/WebSocket bridges (`cm-bridge`), keepalive heartbeats for the on-VM dead-man switch (`vm_watchdog.py`), usage sampling, and idle/budget enforcement.
 - **`cm`** (`crates/cm-cli`): Agent-first CLI communicating with `colab-managerd` (supports `--json` and deterministic exit codes).
-- **`cm-core`**, **`cm-colab`**, **`cm-bridge`**: Domain models/SQLite/YAML profiles, `google-colab-cli` adapter + watchdog, and local port forwarding bridge.
+- **`cm-core`**, **`cm-colab`**, **`cm-bridge`**: Domain models/SQLite/YAML templates, `google-colab-cli` adapter + watchdog, and local port forwarding bridge.
 
 ## Build & Run
 

@@ -4,7 +4,7 @@ use std::path::PathBuf;
 #[derive(Debug, Clone)]
 pub struct AppPaths {
     pub config_dir: PathBuf,
-    pub profiles_dir: PathBuf,
+    pub templates_dir: PathBuf,
     pub scripts_dir: PathBuf,
     pub data_dir: PathBuf,
     pub db_path: PathBuf,
@@ -45,7 +45,7 @@ impl AppPaths {
             .unwrap_or(3840);
 
         Self {
-            profiles_dir: config_dir.join("profiles"),
+            templates_dir: config_dir.join("templates"),
             scripts_dir: config_dir.join("setup"),
             db_path: data_dir.join("state.db"),
             logs_dir: data_dir.join("logs"),
@@ -61,7 +61,7 @@ impl AppPaths {
     /// Ensure all required configuration and data directories exist.
     pub fn ensure_dirs(&self) -> std::io::Result<()> {
         std::fs::create_dir_all(&self.config_dir)?;
-        std::fs::create_dir_all(&self.profiles_dir)?;
+        std::fs::create_dir_all(&self.templates_dir)?;
         std::fs::create_dir_all(&self.scripts_dir)?;
         std::fs::create_dir_all(&self.data_dir)?;
         std::fs::create_dir_all(&self.logs_dir)?;

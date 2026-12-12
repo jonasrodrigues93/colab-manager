@@ -5,8 +5,8 @@ use std::time::{Duration, Instant};
 use clap::{Parser, Subcommand};
 use cm_core::budget::{format_duration_secs, format_rate};
 use cm_core::{
-    AppPaths, GpuTier, Lease, Profile, ServiceContract, ServiceKind, SessionRecord, SessionState,
-    SpendingLimits, StatusSnapshot,
+    AppPaths, GpuTier, Lease, ServiceContract, ServiceKind, SessionRecord, SessionState,
+    SpendingLimits, StatusSnapshot, Template, TemplateView,
 };
 use futures_util::StreamExt;
 use reqwest::{Client, StatusCode};
@@ -41,9 +41,9 @@ enum Commands {
         #[command(subcommand)]
         action: DaemonAction,
     },
-    /// Start a profile VM
+    /// Start a template VM
     Up {
-        profile: String,
+        template: String,
         /// Wait until the VM passes its health check
         #[arg(long)]
         wait: bool,
@@ -60,38 +60,38 @@ enum Commands {
         #[arg(long, default_value = "cli")]
         initiator: String,
     },
-    /// Stop a running profile VM
+    /// Stop a running template VM
     Down {
-        profile: String,
+        template: String,
         #[arg(long, default_value = "Stopped via cm down")]
         reason: String,
     },
     /// Keep an active machine running longer
     Extend {
-        profile: String,
+        template: String,
         #[arg(long, default_value_t = 60)]
         minutes: i64,
     },
-    /// Show status of all profiles or one specific profile
-    Status { profile: Option<String> },
-    /// Block until a starting profile becomes ready
+    /// Show status of all templates or one specific template
+    Status { template: Option<String> },
+    /// Block until a starting template becomes ready
     WaitReady {
-        profile: String,
+        template: String,
         #[arg(long, default_value_t = 600)]
         timeout: u64,
     },
-    /// Show or stream setup/bridge logs for a profile
+    /// Show or stream setup/bridge logs for a template
     Logs {
-        profile: String,
+        template: String,
         #[arg(long, default_value_t = 50)]
         tail: usize,
         #[arg(short, long)]
         follow: bool,
     },
-    /// Manage profiles and communication contracts
-    Profile {
+    /// Manage templates and communication contracts
+    Template {
         #[command(subcommand)]
-        action: Box<ProfileAction>,
+        action: Box<TemplateAction>,
     },
     /// Manage leases held by agents
     Lease {
@@ -108,9 +108,9 @@ enum Commands {
         #[command(subcommand)]
         action: LimitsAction,
     },
-    /// Open an SSH shell or run a command on a running profile
+    /// Open an SSH shell or run a command on a running template
     Ssh {
-        profile: String,
+        template: String,
         #[arg(last = true)]
         cmd: Vec<String>,
     },
@@ -134,20 +134,20 @@ enum DaemonAction {
 }
 
 #[derive(Debug, Subcommand)]
-enum ProfileAction {
+enum TemplateAction {
     List,
     Show {
         id: String,
     },
     Create {
-        /// Profile ID slug (required unless --from-yaml is used)
+        /// Template ID slug (required unless --from-yaml is used)
         id: Option<String>,
-        /// Load complete profile definition from a YAML file
+        /// Load complete template definition from a YAML file
         #[arg(long)]
         from_yaml: Option<String>,
         #[arg(long)]
         name: Option<String>,
-        #[arg(long, default_value = "Custom Colab profile")]
+        #[arg(long, default_value = "Custom Colab template")]
         description: String,
         /// Comma-separated fallback GPUs (e.g. l4,t4 or cpu)
         #[arg(long, default_value = "cpu")]
@@ -169,10 +169,10 @@ enum ProfileAction {
         /// Relative or absolute path for the setup script
         #[arg(long)]
         setup: Option<String>,
-        /// Inline bash script content to write to the profile's setup script
+        /// Inline bash script content to write to the template's setup script
         #[arg(long)]
         setup_script: Option<String>,
-        /// Local script file whose contents will be saved as the profile's setup script
+        /// Local script file whose contents will be saved as the template's setup script
         #[arg(long)]
         setup_file: Option<String>,
         #[arg(long)]
@@ -226,7 +226,7 @@ enum ProfileAction {
 enum LeaseAction {
     List,
     Acquire {
-        profile: String,
+        template: String,
         #[arg(long)]
         owner: String,
         #[arg(long, default_value_t = 3600)]
@@ -368,7 +368,7 @@ async fn run(cli: Cli) -> Result<u8, CliFailure> {
         },
 
         Commands::Up {
-            profile,
+            template,
             wait,
             timeout,
             lease,
@@ -377,7 +377,7 @@ async fn run(cli: Cli) -> Result<u8, CliFailure> {
         } => {
             ensure_daemon_running(&http, &base_url, &paths).await?;
             let resp = http
-                .post(format!("{base_url}/api/v1/sessions/{profile}/up"))
+                .post(format!("{base_url}/api/v1/sessions/{template}/up"))
                 .json(&json!({
                     "initiator": initiator,
                     "lease_owner": lease,
@@ -389,7 +389,8 @@ async fn run(cli: Cli) -> Result<u8, CliFailure> {
 
             let sess: SessionRecord = decode_response(resp).await?;
             if wait {
-                let ready = wait_until_ready(&http, &base_url, &profile, timeout, cli.json).await?;
+                let ready =
+                    wait_until_ready(&http, &base_url, &template, timeout, cli.json).await?;
                 return Ok(ready);
             }
             if cli.json {
@@ -397,7 +398,7 @@ async fn run(cli: Cli) -> Result<u8, CliFailure> {
             } else {
                 println!(
                     "started {} (session {}, state={})",
-                    sess.profile_id,
+                    sess.template_id,
                     sess.colab_session_name,
                     sess.state.as_str()
                 );
@@ -405,9 +406,9 @@ async fn run(cli: Cli) -> Result<u8, CliFailure> {
             Ok(EXIT_OK)
         }
 
-        Commands::Down { profile, reason } => {
+        Commands::Down { template, reason } => {
             let resp = http
-                .post(format!("{base_url}/api/v1/sessions/{profile}/down"))
+                .post(format!("{base_url}/api/v1/sessions/{template}/down"))
                 .json(&json!({ "reason": reason }))
                 .send()
                 .await
@@ -418,15 +419,15 @@ async fn run(cli: Cli) -> Result<u8, CliFailure> {
             } else {
                 println!(
                     "stopped {} ({:.1} credits spent)",
-                    sess.profile_id, sess.spent_cu
+                    sess.template_id, sess.spent_cu
                 );
             }
             Ok(EXIT_OK)
         }
 
-        Commands::Extend { profile, minutes } => {
+        Commands::Extend { template, minutes } => {
             let resp = http
-                .post(format!("{base_url}/api/v1/sessions/{profile}/extend"))
+                .post(format!("{base_url}/api/v1/sessions/{template}/extend"))
                 .json(&json!({ "minutes": minutes }))
                 .send()
                 .await
@@ -435,23 +436,23 @@ async fn run(cli: Cli) -> Result<u8, CliFailure> {
             if cli.json {
                 print_json(&sess);
             } else {
-                println!("extended {} by {} minutes", sess.profile_id, minutes);
+                println!("extended {} by {} minutes", sess.template_id, minutes);
             }
             Ok(EXIT_OK)
         }
 
-        Commands::Status { profile } => {
+        Commands::Status { template } => {
             let snap: StatusSnapshot = fetch_status(&http, &base_url).await?;
-            if let Some(pid) = profile {
-                let pv = snap
-                    .profiles
+            if let Some(tid) = template {
+                let tv = snap
+                    .templates
                     .into_iter()
-                    .find(|p| p.profile.id == pid)
-                    .ok_or_else(|| CliFailure::usage(format!("profile '{pid}' not found")))?;
+                    .find(|t| t.template.id == tid)
+                    .ok_or_else(|| CliFailure::usage(format!("template '{tid}' not found")))?;
                 if cli.json {
-                    print_json(&pv);
+                    print_json(&tv);
                 } else {
-                    print_profile_status(&pv);
+                    print_template_status(&tv);
                 }
             } else if cli.json {
                 print_json(&snap);
@@ -470,24 +471,24 @@ async fn run(cli: Cli) -> Result<u8, CliFailure> {
                 if let Some(ref err) = snap.usage_error {
                     println!("Colab usage error: {err}");
                 }
-                for pv in &snap.profiles {
-                    print_profile_status(pv);
+                for tv in &snap.templates {
+                    print_template_status(tv);
                 }
             }
             Ok(EXIT_OK)
         }
 
-        Commands::WaitReady { profile, timeout } => {
-            wait_until_ready(&http, &base_url, &profile, timeout, cli.json).await
+        Commands::WaitReady { template, timeout } => {
+            wait_until_ready(&http, &base_url, &template, timeout, cli.json).await
         }
 
         Commands::Logs {
-            profile,
+            template,
             tail,
             follow,
         } => {
             if follow {
-                let url = format!("{base_url}/api/v1/sessions/{profile}/logs/stream");
+                let url = format!("{base_url}/api/v1/sessions/{template}/logs/stream");
                 let resp = http
                     .get(url)
                     .send()
@@ -510,7 +511,7 @@ async fn run(cli: Cli) -> Result<u8, CliFailure> {
                         if let Some(data) = line.strip_prefix("data:") {
                             let msg = data.trim();
                             if cli.json {
-                                print_json(&json!({ "profile": profile, "line": msg }));
+                                print_json(&json!({ "template": template, "line": msg }));
                             } else {
                                 println!("{msg}");
                             }
@@ -521,7 +522,7 @@ async fn run(cli: Cli) -> Result<u8, CliFailure> {
             } else {
                 let resp = http
                     .get(format!(
-                        "{base_url}/api/v1/sessions/{profile}/logs?tail={tail}"
+                        "{base_url}/api/v1/sessions/{template}/logs?tail={tail}"
                     ))
                     .send()
                     .await
@@ -540,60 +541,60 @@ async fn run(cli: Cli) -> Result<u8, CliFailure> {
             }
         }
 
-        Commands::Profile { action } => match *action {
-            ProfileAction::List => {
+        Commands::Template { action } => match *action {
+            TemplateAction::List => {
                 let resp = http
-                    .get(format!("{base_url}/api/v1/profiles"))
+                    .get(format!("{base_url}/api/v1/templates"))
                     .send()
                     .await
                     .map_err(|e| CliFailure::runtime(e.to_string()))?;
-                let list: Vec<Profile> = decode_response(resp).await?;
+                let list: Vec<Template> = decode_response(resp).await?;
                 if cli.json {
                     print_json(&list);
                 } else {
-                    for p in list {
+                    for t in list {
                         println!(
                             "{:<16} {:<16} gpu={} idle={}m cap={:.0}CU",
-                            p.id,
-                            p.name,
-                            p.gpu
+                            t.id,
+                            t.name,
+                            t.gpu
                                 .iter()
                                 .map(|g| g.display_name())
                                 .collect::<Vec<_>>()
                                 .join(","),
-                            p.idle_minutes,
-                            p.budget_per_session
+                            t.idle_minutes,
+                            t.budget_per_session
                         );
                     }
                 }
                 Ok(EXIT_OK)
             }
-            ProfileAction::Show { id } => {
+            TemplateAction::Show { id } => {
                 let resp = http
-                    .get(format!("{base_url}/api/v1/profiles/{id}"))
+                    .get(format!("{base_url}/api/v1/templates/{id}"))
                     .send()
                     .await
                     .map_err(|e| CliFailure::runtime(e.to_string()))?;
-                let p: Profile = decode_response(resp).await?;
+                let t: Template = decode_response(resp).await?;
                 if cli.json {
                     print_json(&json!({
-                        "profile": p,
-                        "endpoint_url": p.endpoint_url(),
+                        "template": t,
+                        "endpoint_url": t.endpoint_url(),
                     }));
                 } else {
-                    println!("{} ({})", p.name, p.id);
-                    println!("  description: {}", p.description);
-                    println!("  service: {}", p.contract.service.as_str());
-                    if let Some(url) = p.endpoint_url() {
+                    println!("{} ({})", t.name, t.id);
+                    println!("  description: {}", t.description);
+                    println!("  service: {}", t.contract.service.as_str());
+                    if let Some(url) = t.endpoint_url() {
                         println!("  endpoint: {url}");
                     }
-                    if let Some(h) = &p.contract.health {
+                    if let Some(h) = &t.contract.health {
                         println!("  health: {h}");
                     }
                 }
                 Ok(EXIT_OK)
             }
-            ProfileAction::Create {
+            TemplateAction::Create {
                 id,
                 from_yaml,
                 name,
@@ -613,12 +614,12 @@ async fn run(cli: Cli) -> Result<u8, CliFailure> {
                 pre_stop,
                 sync,
             } => {
-                let prof = if let Some(yaml_path) = from_yaml {
+                let tpl = if let Some(yaml_path) = from_yaml {
                     let raw = std::fs::read_to_string(&yaml_path).map_err(|e| {
                         CliFailure::usage(format!("failed reading {yaml_path}: {e}"))
                     })?;
-                    let mut parsed: Profile = serde_yaml::from_str(&raw).map_err(|e| {
-                        CliFailure::usage(format!("invalid profile YAML {yaml_path}: {e}"))
+                    let mut parsed: Template = serde_yaml::from_str(&raw).map_err(|e| {
+                        CliFailure::usage(format!("invalid template YAML {yaml_path}: {e}"))
                     })?;
                     if let Some(override_id) = id {
                         parsed.id = override_id;
@@ -626,7 +627,7 @@ async fn run(cli: Cli) -> Result<u8, CliFailure> {
                     parsed
                 } else {
                     let id = id.ok_or_else(|| {
-                        CliFailure::usage("profile <id> is required unless --from-yaml is provided")
+                        CliFailure::usage("template <id> is required unless --from-yaml is provided")
                     })?;
                     let gpus: Vec<GpuTier> = gpu.split(',').filter_map(GpuTier::parse).collect();
                     if gpus.is_empty() {
@@ -643,7 +644,7 @@ async fn run(cli: Cli) -> Result<u8, CliFailure> {
                     for item in sync {
                         pre_stop_sync.insert(item, true);
                     }
-                    Profile {
+                    Template {
                         id: id.clone(),
                         name: name.unwrap_or_else(|| id.clone()),
                         description,
@@ -667,12 +668,12 @@ async fn run(cli: Cli) -> Result<u8, CliFailure> {
                     }
                 };
                 let resp = http
-                    .post(format!("{base_url}/api/v1/profiles"))
-                    .json(&prof)
+                    .post(format!("{base_url}/api/v1/templates"))
+                    .json(&tpl)
                     .send()
                     .await
                     .map_err(|e| CliFailure::runtime(e.to_string()))?;
-                let saved: Profile = decode_response(resp).await?;
+                let saved: Template = decode_response(resp).await?;
 
                 let script_body = match (setup_script, setup_file) {
                     (Some(s), _) => Some(s),
@@ -683,7 +684,7 @@ async fn run(cli: Cli) -> Result<u8, CliFailure> {
                 };
                 if let Some(content) = script_body {
                     let sresp = http
-                        .put(format!("{base_url}/api/v1/profiles/{}/setup", saved.id))
+                        .put(format!("{base_url}/api/v1/templates/{}/setup", saved.id))
                         .json(&json!({ "content": content }))
                         .send()
                         .await
@@ -694,11 +695,11 @@ async fn run(cli: Cli) -> Result<u8, CliFailure> {
                 if cli.json {
                     print_json(&saved);
                 } else {
-                    println!("created profile '{}'", saved.id);
+                    println!("created template '{}'", saved.id);
                 }
                 Ok(EXIT_OK)
             }
-            ProfileAction::Update {
+            TemplateAction::Update {
                 id,
                 name,
                 description,
@@ -717,63 +718,63 @@ async fn run(cli: Cli) -> Result<u8, CliFailure> {
                 pre_stop,
             } => {
                 let cur_resp = http
-                    .get(format!("{base_url}/api/v1/profiles/{id}"))
+                    .get(format!("{base_url}/api/v1/templates/{id}"))
                     .send()
                     .await
                     .map_err(|e| CliFailure::runtime(e.to_string()))?;
-                let mut prof: Profile = decode_response(cur_resp).await?;
+                let mut tpl: Template = decode_response(cur_resp).await?;
                 if let Some(v) = name {
-                    prof.name = v;
+                    tpl.name = v;
                 }
                 if let Some(v) = description {
-                    prof.description = v;
+                    tpl.description = v;
                 }
                 if let Some(v) = gpu {
                     let gpus: Vec<GpuTier> = v.split(',').filter_map(GpuTier::parse).collect();
                     if gpus.is_empty() {
                         return Err(CliFailure::usage("invalid --gpu list"));
                     }
-                    prof.gpu = gpus;
+                    tpl.gpu = gpus;
                 }
                 if let Some(v) = high_mem {
-                    prof.high_mem = v;
+                    tpl.high_mem = v;
                 }
                 if let Some(v) = service {
-                    prof.contract.service = ServiceKind::parse(&v)
+                    tpl.contract.service = ServiceKind::parse(&v)
                         .ok_or_else(|| CliFailure::usage("invalid --service"))?;
                 }
                 if let Some(v) = local_port {
-                    prof.contract.local_port = Some(v);
+                    tpl.contract.local_port = Some(v);
                 }
                 if let Some(v) = vm_port {
-                    prof.contract.vm_port = Some(v);
+                    tpl.contract.vm_port = Some(v);
                 }
                 if let Some(v) = health {
-                    prof.contract.health = Some(v);
+                    tpl.contract.health = Some(v);
                 }
                 if let Some(v) = idle_minutes {
-                    prof.idle_minutes = v;
+                    tpl.idle_minutes = v;
                 }
                 if let Some(v) = budget {
-                    prof.budget_per_session = v;
+                    tpl.budget_per_session = v;
                 }
                 if let Some(v) = setup {
-                    prof.setup = v;
+                    tpl.setup = v;
                 }
                 if let Some(v) = on_ready {
-                    prof.on_ready = Some(v);
+                    tpl.on_ready = Some(v);
                 }
                 if let Some(v) = pre_stop {
-                    prof.pre_stop = Some(v);
+                    tpl.pre_stop = Some(v);
                 }
 
                 let resp = http
-                    .put(format!("{base_url}/api/v1/profiles/{id}"))
-                    .json(&prof)
+                    .put(format!("{base_url}/api/v1/templates/{id}"))
+                    .json(&tpl)
                     .send()
                     .await
                     .map_err(|e| CliFailure::runtime(e.to_string()))?;
-                let saved: Profile = decode_response(resp).await?;
+                let saved: Template = decode_response(resp).await?;
 
                 let script_body = match (setup_script, setup_file) {
                     (Some(s), _) => Some(s),
@@ -784,7 +785,7 @@ async fn run(cli: Cli) -> Result<u8, CliFailure> {
                 };
                 if let Some(content) = script_body {
                     let sresp = http
-                        .put(format!("{base_url}/api/v1/profiles/{}/setup", saved.id))
+                        .put(format!("{base_url}/api/v1/templates/{}/setup", saved.id))
                         .json(&json!({ "content": content }))
                         .send()
                         .await
@@ -795,13 +796,13 @@ async fn run(cli: Cli) -> Result<u8, CliFailure> {
                 if cli.json {
                     print_json(&saved);
                 } else {
-                    println!("updated profile '{}'", saved.id);
+                    println!("updated template '{}'", saved.id);
                 }
                 Ok(EXIT_OK)
             }
-            ProfileAction::Delete { id } => {
+            TemplateAction::Delete { id } => {
                 let resp = http
-                    .delete(format!("{base_url}/api/v1/profiles/{id}"))
+                    .delete(format!("{base_url}/api/v1/templates/{id}"))
                     .send()
                     .await
                     .map_err(|e| CliFailure::runtime(e.to_string()))?;
@@ -809,7 +810,7 @@ async fn run(cli: Cli) -> Result<u8, CliFailure> {
                 if cli.json {
                     print_json(&val);
                 } else {
-                    println!("deleted profile '{id}'");
+                    println!("deleted template '{id}'");
                 }
                 Ok(EXIT_OK)
             }
@@ -818,7 +819,7 @@ async fn run(cli: Cli) -> Result<u8, CliFailure> {
         Commands::Lease { action } => match action {
             LeaseAction::List => {
                 let snap = fetch_status(&http, &base_url).await?;
-                let leases: Vec<Lease> = snap.profiles.into_iter().flat_map(|p| p.leases).collect();
+                let leases: Vec<Lease> = snap.templates.into_iter().flat_map(|t| t.leases).collect();
                 if cli.json {
                     print_json(&leases);
                 } else if leases.is_empty() {
@@ -826,22 +827,22 @@ async fn run(cli: Cli) -> Result<u8, CliFailure> {
                 } else {
                     for l in leases {
                         println!(
-                            "{}  profile={} owner={} expires={}",
-                            l.id, l.profile_id, l.owner, l.expires_at
+                            "{}  template={} owner={} expires={}",
+                            l.id, l.template_id, l.owner, l.expires_at
                         );
                     }
                 }
                 Ok(EXIT_OK)
             }
             LeaseAction::Acquire {
-                profile,
+                template,
                 owner,
                 ttl,
             } => {
                 let resp = http
                     .post(format!("{base_url}/api/v1/leases"))
                     .json(&json!({
-                        "profile_id": profile,
+                        "template_id": template,
                         "owner": owner,
                         "ttl_secs": ttl,
                     }))
@@ -854,7 +855,7 @@ async fn run(cli: Cli) -> Result<u8, CliFailure> {
                 } else {
                     println!(
                         "acquired lease {} for {} (expires {})",
-                        lease.id, lease.profile_id, lease.expires_at
+                        lease.id, lease.template_id, lease.expires_at
                     );
                 }
                 Ok(EXIT_OK)
@@ -964,8 +965,8 @@ async fn run(cli: Cli) -> Result<u8, CliFailure> {
             }
         },
 
-        Commands::Ssh { profile, cmd } => {
-            let sess_name = format!("cm-{profile}");
+        Commands::Ssh { template, cmd } => {
+            let sess_name = format!("cm-{template}");
             let mut command = std::process::Command::new("colab");
             command.args(["ssh", "-s", &sess_name]);
             if !cmd.is_empty() {
@@ -1120,32 +1121,32 @@ async fn fetch_status(http: &Client, base_url: &str) -> Result<StatusSnapshot, C
 async fn wait_until_ready(
     http: &Client,
     base_url: &str,
-    profile: &str,
+    template: &str,
     timeout_secs: u64,
     json_mode: bool,
 ) -> Result<u8, CliFailure> {
     let deadline = Instant::now() + Duration::from_secs(timeout_secs);
     loop {
         let snap = fetch_status(http, base_url).await?;
-        let pv = snap
-            .profiles
+        let tv = snap
+            .templates
             .into_iter()
-            .find(|p| p.profile.id == profile)
-            .ok_or_else(|| CliFailure::usage(format!("profile '{profile}' not found")))?;
+            .find(|t| t.template.id == template)
+            .ok_or_else(|| CliFailure::usage(format!("template '{template}' not found")))?;
 
-        match pv.active_session.as_ref() {
+        match tv.active_session.as_ref() {
             Some(sess) if sess.state.is_running_or_ready() => {
                 if json_mode {
                     print_json(&json!({
                         "ready": true,
-                        "profile": pv.profile.id,
-                        "endpoint": pv.profile.endpoint_url(),
+                        "template": tv.template.id,
+                        "endpoint": tv.template.endpoint_url(),
                         "session": sess,
                     }));
-                } else if let Some(url) = pv.profile.endpoint_url() {
-                    println!("{} ready at {url}", pv.profile.name);
+                } else if let Some(url) = tv.template.endpoint_url() {
+                    println!("{} ready at {url}", tv.template.name);
                 } else {
-                    println!("{} ready", pv.profile.name);
+                    println!("{} ready", tv.template.name);
                 }
                 return Ok(EXIT_OK);
             }
@@ -1159,14 +1160,14 @@ async fn wait_until_ready(
             Some(_) => {}
             None => {
                 return Err(CliFailure::runtime(format!(
-                    "no active session for '{profile}'"
+                    "no active session for '{template}'"
                 )));
             }
         }
 
         if Instant::now() >= deadline {
             return Err(CliFailure::timeout(format!(
-                "timed out after {timeout_secs}s waiting for '{profile}' to become ready"
+                "timed out after {timeout_secs}s waiting for '{template}' to become ready"
             )));
         }
         tokio::time::sleep(Duration::from_secs(1)).await;
@@ -1196,21 +1197,21 @@ async fn decode_response<T: serde::de::DeserializeOwned>(
     Err(CliFailure::runtime(format!("HTTP {status}: {text}")))
 }
 
-fn print_profile_status(pv: &cm_core::ProfileView) {
-    match &pv.active_session {
+fn print_template_status(tv: &TemplateView) {
+    match &tv.active_session {
         Some(sess) => {
             let up = (chrono::Utc::now() - sess.started_at).num_seconds();
             let phase = sess
                 .current_phase
                 .map(|p| format!(" phase={}", p.as_str()))
                 .unwrap_or_default();
-            let addr = pv
-                .profile
+            let addr = tv
+                .template
                 .endpoint_url()
                 .unwrap_or_else(|| "ssh".to_owned());
             println!(
                 "  {:<16} {:<10} gpu={:<4} up={} spent={:.2}CU addr={}{}",
-                pv.profile.id,
+                tv.template.id,
                 sess.state.as_str(),
                 sess.gpu.display_name(),
                 format_duration_secs(up),
@@ -1220,7 +1221,7 @@ fn print_profile_status(pv: &cm_core::ProfileView) {
             );
         }
         None => {
-            println!("  {:<16} off", pv.profile.id);
+            println!("  {:<16} off", tv.template.id);
         }
     }
 }

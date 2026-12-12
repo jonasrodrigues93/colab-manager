@@ -8,12 +8,12 @@ use cm_colab::{AuthMode, AuthStatus, ColabClient, PendingOAuthLogin};
 use cm_core::budget::{
     accrue_cost, check_start_allowed, forecast_hours, format_duration_secs, session_budget_exceeded,
 };
-use cm_core::profiles::{
-    delete_profile, load_all_profiles, load_profile, save_profile, validate_profile_id,
+use cm_core::templates::{
+    delete_template, load_all_templates, load_template, save_template, validate_template_id,
 };
 use cm_core::{
-    AppPaths, CmError, Database, EventKind, GpuTier, HistorySnapshot, Lease, Profile, ProfileView,
-    Result, SessionRecord, SessionState, SetupPhase, SpendingLimits, StatusSnapshot,
+    AppPaths, CmError, Database, EventKind, GpuTier, HistorySnapshot, Lease, Result, SessionRecord,
+    SessionState, SetupPhase, SpendingLimits, StatusSnapshot, Template, TemplateView,
     WatchdogStatus,
 };
 use tokio::sync::broadcast;
@@ -101,10 +101,10 @@ impl ManagerState {
         let _ = self.ui_events.send(());
     }
 
-    pub fn append_log(&self, profile_id: &str, line: impl Into<String>) {
+    pub fn append_log(&self, template_id: &str, line: impl Into<String>) {
         let entry = format!("{}  {}", Utc::now().format("%H:%M:%S"), line.into());
         let mut logs = self.logs.lock().unwrap();
-        let chan = logs.entry(profile_id.to_owned()).or_default();
+        let chan = logs.entry(template_id.to_owned()).or_default();
         if chan.lines.len() >= 250 {
             chan.lines.remove(0);
         }
@@ -114,51 +114,51 @@ impl ManagerState {
         self.notify_ui();
     }
 
-    pub fn recent_logs(&self, profile_id: &str, tail: usize) -> Vec<String> {
+    pub fn recent_logs(&self, template_id: &str, tail: usize) -> Vec<String> {
         let logs = self.logs.lock().unwrap();
-        let Some(chan) = logs.get(profile_id) else {
+        let Some(chan) = logs.get(template_id) else {
             return Vec::new();
         };
         let start = chan.lines.len().saturating_sub(tail);
         chan.lines[start..].to_vec()
     }
 
-    pub fn subscribe_logs(&self, profile_id: &str) -> (Vec<String>, broadcast::Receiver<String>) {
+    pub fn subscribe_logs(&self, template_id: &str) -> (Vec<String>, broadcast::Receiver<String>) {
         let mut logs = self.logs.lock().unwrap();
-        let chan = logs.entry(profile_id.to_owned()).or_default();
+        let chan = logs.entry(template_id.to_owned()).or_default();
         (chan.lines.clone(), chan.tx.subscribe())
     }
 
-    pub fn list_profiles(&self) -> Result<Vec<Profile>> {
-        load_all_profiles(&self.paths.profiles_dir)
+    pub fn list_templates(&self) -> Result<Vec<Template>> {
+        load_all_templates(&self.paths.templates_dir)
     }
 
-    pub fn get_profile(&self, id: &str) -> Result<Profile> {
-        load_profile(&self.paths.profiles_dir, id)
+    pub fn get_template(&self, id: &str) -> Result<Template> {
+        load_template(&self.paths.templates_dir, id)
     }
 
-    pub fn upsert_profile(&self, profile: Profile) -> Result<Profile> {
-        save_profile(&self.paths.profiles_dir, &profile)?;
+    pub fn upsert_template(&self, template: Template) -> Result<Template> {
+        save_template(&self.paths.templates_dir, &template)?;
         self.notify_ui();
-        Ok(profile)
+        Ok(template)
     }
 
-    pub fn remove_profile(&self, id: &str) -> Result<()> {
+    pub fn remove_template(&self, id: &str) -> Result<()> {
         let active = self.db.active_sessions()?;
-        if active.iter().any(|s| s.profile_id == id) {
+        if active.iter().any(|s| s.template_id == id) {
             return Err(CmError::SessionAlreadyActive(id.to_owned()));
         }
-        delete_profile(&self.paths.profiles_dir, id)?;
+        delete_template(&self.paths.templates_dir, id)?;
         self.notify_ui();
         Ok(())
     }
 
-    pub fn save_setup_script(&self, profile_id: &str, content: &str) -> Result<std::path::PathBuf> {
-        let profile = self.get_profile(profile_id)?;
-        let script_path = if std::path::Path::new(&profile.setup).is_absolute() {
-            std::path::PathBuf::from(&profile.setup)
+    pub fn save_setup_script(&self, template_id: &str, content: &str) -> Result<std::path::PathBuf> {
+        let template = self.get_template(template_id)?;
+        let script_path = if std::path::Path::new(&template.setup).is_absolute() {
+            std::path::PathBuf::from(&template.setup)
         } else {
-            self.paths.config_dir.join(&profile.setup)
+            self.paths.config_dir.join(&template.setup)
         };
         if let Some(parent) = script_path.parent() {
             std::fs::create_dir_all(parent)?;
@@ -173,12 +173,12 @@ impl ManagerState {
         Ok(script_path)
     }
 
-    pub fn read_setup_script(&self, profile_id: &str) -> Result<Option<String>> {
-        let profile = self.get_profile(profile_id)?;
-        let script_path = if std::path::Path::new(&profile.setup).is_absolute() {
-            std::path::PathBuf::from(&profile.setup)
+    pub fn read_setup_script(&self, template_id: &str) -> Result<Option<String>> {
+        let template = self.get_template(template_id)?;
+        let script_path = if std::path::Path::new(&template.setup).is_absolute() {
+            std::path::PathBuf::from(&template.setup)
         } else {
-            self.paths.config_dir.join(&profile.setup)
+            self.paths.config_dir.join(&template.setup)
         };
         if !script_path.exists() {
             return Ok(None);
@@ -199,7 +199,7 @@ impl ManagerState {
 
     pub fn snapshot(&self) -> Result<StatusSnapshot> {
         let now = Utc::now();
-        let profiles = self.list_profiles()?;
+        let templates = self.list_templates()?;
         let active_sessions = self.db.active_sessions()?;
         let leases = self.db.active_leases()?;
         let limits = self.db.spending_limits()?;
@@ -208,12 +208,12 @@ impl ManagerState {
         let month_spent_cu = self.db.spend_month_cu()?;
 
         let mut live_rate_cu_h = 0.0;
-        let mut profile_views = Vec::with_capacity(profiles.len());
+        let mut template_views = Vec::with_capacity(templates.len());
 
-        for p in profiles {
+        for t in templates {
             let active_session = active_sessions
                 .iter()
-                .find(|s| s.profile_id == p.id)
+                .find(|s| s.template_id == t.id)
                 .cloned();
             if let Some(ref sess) = active_session
                 && sess.state != SessionState::Stopping
@@ -221,13 +221,13 @@ impl ManagerState {
                 live_rate_cu_h += sess.gpu.rate_cu_per_hour();
             }
 
-            let prof_leases: Vec<Lease> = leases
+            let tpl_leases: Vec<Lease> = leases
                 .iter()
-                .filter(|l| l.profile_id == p.id)
+                .filter(|l| l.template_id == t.id)
                 .cloned()
                 .collect();
 
-            let last_used_label = match self.db.last_finished_session(&p.id)? {
+            let last_used_label = match self.db.last_finished_session(&t.id)? {
                 Some(prev) => {
                     let dur = prev
                         .stopped_at
@@ -247,13 +247,13 @@ impl ManagerState {
                 None => None,
             };
 
-            let typical_phases_secs = self.db.typical_phases_for_profile(&p)?;
-            let recent_logs = self.recent_logs(&p.id, 12);
+            let typical_phases_secs = self.db.typical_phases_for_template(&t)?;
+            let recent_logs = self.recent_logs(&t.id, 12);
 
-            profile_views.push(ProfileView {
-                profile: p,
+            template_views.push(TemplateView {
+                template: t,
                 active_session,
-                leases: prof_leases,
+                leases: tpl_leases,
                 last_used_label,
                 recent_logs,
                 typical_phases_secs,
@@ -280,47 +280,47 @@ impl ManagerState {
             forecast_hours,
             limits,
             watchdog,
-            profiles: profile_views,
+            templates: template_views,
         })
     }
 
     pub fn history_snapshot(&self) -> Result<HistorySnapshot> {
-        let profiles = self.list_profiles()?;
+        let templates = self.list_templates()?;
         let month_spent_cu = self.db.spend_month_cu()?;
-        let daily_by_profile = self.db.daily_spend_last_30_days()?;
-        let profile_summaries = self.db.month_spend_by_profile(&profiles)?;
+        let daily_by_template = self.db.daily_spend_last_30_days()?;
+        let template_summaries = self.db.month_spend_by_template(&templates)?;
         let usage_samples = self.db.recent_usage_samples(30)?;
         let events = self.db.recent_events(60)?;
         let limits = self.db.spending_limits()?;
 
         Ok(HistorySnapshot {
             month_spent_cu,
-            daily_by_profile,
-            profile_summaries,
+            daily_by_template,
+            template_summaries,
             usage_samples,
             events,
             limits,
         })
     }
 
-    /// Start a profile session asynchronously and begin setup phases.
-    pub async fn start_profile(
+    /// Start a template session asynchronously and begin setup phases.
+    pub async fn start_template(
         self: &Arc<Self>,
-        profile_id: &str,
+        template_id: &str,
         initiator: &str,
         lease_owner: Option<String>,
         lease_ttl_secs: u64,
     ) -> Result<SessionRecord> {
-        validate_profile_id(profile_id)?;
-        let profile = self.get_profile(profile_id)?;
+        validate_template_id(template_id)?;
+        let template = self.get_template(template_id)?;
 
         if self
             .db
             .active_sessions()?
             .iter()
-            .any(|s| s.profile_id == profile_id)
+            .any(|s| s.template_id == template_id)
         {
-            return Err(CmError::SessionAlreadyActive(profile_id.to_owned()));
+            return Err(CmError::SessionAlreadyActive(template_id.to_owned()));
         }
 
         let limits = self.db.spending_limits()?;
@@ -330,12 +330,12 @@ impl ManagerState {
 
         let now = Utc::now();
         let session_id = uuid::Uuid::new_v4().to_string();
-        let colab_session_name = format!("cm-{profile_id}");
-        let gpu = profile.primary_gpu();
+        let colab_session_name = format!("cm-{template_id}");
+        let gpu = template.primary_gpu();
 
         let session = SessionRecord {
             id: session_id.clone(),
-            profile_id: profile.id.clone(),
+            template_id: template.id.clone(),
             colab_session_name,
             endpoint: None,
             gpu,
@@ -359,7 +359,7 @@ impl ManagerState {
             let lease = Lease {
                 id: uuid::Uuid::new_v4().to_string(),
                 session_id: session.id.clone(),
-                profile_id: profile.id.clone(),
+                template_id: template.id.clone(),
                 owner,
                 acquired_at: now,
                 expires_at: now + chrono::Duration::seconds(lease_ttl_secs as i64),
@@ -373,13 +373,13 @@ impl ManagerState {
             EventKind::Agent
         };
         let title = if initiator == "you" {
-            format!("You started {}.", profile.name)
+            format!("You started {}.", template.name)
         } else {
-            format!("{initiator} started {}.", profile.name)
+            format!("{initiator} started {}.", template.name)
         };
         self.db.record_event(
             kind,
-            Some(&profile.id),
+            Some(&template.id),
             &title,
             &format!(
                 "{}, {:.1} credits/h.",
@@ -389,30 +389,30 @@ impl ManagerState {
         )?;
 
         self.append_log(
-            &profile.id,
+            &template.id,
             format!("starting session {}", session.colab_session_name),
         );
         self.notify_ui();
 
         let state = Arc::clone(self);
-        let prof_clone = profile.clone();
+        let tpl_clone = template.clone();
         let sess_clone = session.clone();
         tokio::spawn(async move {
-            state.run_setup_pipeline(prof_clone, sess_clone).await;
+            state.run_setup_pipeline(tpl_clone, sess_clone).await;
         });
 
         Ok(session)
     }
 
-    async fn run_setup_pipeline(self: Arc<Self>, profile: Profile, mut session: SessionRecord) {
+    async fn run_setup_pipeline(self: Arc<Self>, template: Template, mut session: SessionRecord) {
         // Phase 0: Allocation with GPU fallback list
         let p0_start = Utc::now();
         let mut allocated: Option<(GpuTier, String)> = None;
         let mut last_err = String::new();
 
-        for (idx, gpu) in profile.gpu.iter().copied().enumerate() {
+        for (idx, gpu) in template.gpu.iter().copied().enumerate() {
             self.append_log(
-                &profile.id,
+                &template.id,
                 format!(
                     "allocating {} ({})...",
                     gpu.display_name(),
@@ -421,18 +421,18 @@ impl ManagerState {
             );
             match self
                 .colab
-                .new_session(&session.colab_session_name, gpu, profile.high_mem)
+                .new_session(&session.colab_session_name, gpu, template.high_mem)
                 .await
             {
                 Ok(endpoint) => {
                     if idx > 0 {
                         let _ = self.db.record_event(
                             EventKind::Err,
-                            Some(&profile.id),
+                            Some(&template.id),
                             &format!(
                                 "No {} was free for {}.",
-                                profile.gpu[0].friendly_label().to_lowercase(),
-                                profile.name
+                                template.gpu[0].friendly_label().to_lowercase(),
+                                template.name
                             ),
                             &format!(
                                 "{} ({}) was used instead.",
@@ -445,9 +445,9 @@ impl ManagerState {
                     break;
                 }
                 Err(e) => {
-                    warn!(profile = %profile.id, gpu = %gpu.display_name(), "allocation failed: {e}");
+                    warn!(template = %template.id, gpu = %gpu.display_name(), "allocation failed: {e}");
                     self.append_log(
-                        &profile.id,
+                        &template.id,
                         format!("{} unavailable: {e}", gpu.display_name()),
                     );
                     last_err = e.to_string();
@@ -458,7 +458,7 @@ impl ManagerState {
         let Some((chosen_gpu, endpoint)) = allocated else {
             self.fail_session(
                 &mut session,
-                &profile,
+                &template,
                 format!("allocation failed: {last_err}"),
             )
             .await;
@@ -468,7 +468,7 @@ impl ManagerState {
         let p0_secs = (Utc::now() - p0_start).num_seconds().max(1) as u64;
         let _ =
             self.db
-                .record_setup_phase(&session.id, &profile.id, SetupPhase::Allocation, p0_secs);
+                .record_setup_phase(&session.id, &template.id, SetupPhase::Allocation, p0_secs);
 
         session.gpu = chosen_gpu;
         session.endpoint = Some(endpoint.clone());
@@ -481,7 +481,7 @@ impl ManagerState {
         // Phase 1: Watchdog bootstrap + setup script
         let p1_start = Utc::now();
         self.append_log(
-            &profile.id,
+            &template.id,
             "uploading heartbeat & starting VM watchdog (5m timeout)",
         );
         if let Err(e) = self
@@ -496,22 +496,22 @@ impl ManagerState {
         {
             self.fail_session(
                 &mut session,
-                &profile,
+                &template,
                 format!("watchdog bootstrap failed: {e}"),
             )
             .await;
             return;
         }
 
-        let script_path = if std::path::Path::new(&profile.setup).is_absolute() {
-            std::path::PathBuf::from(&profile.setup)
+        let script_path = if std::path::Path::new(&template.setup).is_absolute() {
+            std::path::PathBuf::from(&template.setup)
         } else {
-            self.paths.config_dir.join(&profile.setup)
+            self.paths.config_dir.join(&template.setup)
         };
         if script_path.exists() {
             self.append_log(
-                &profile.id,
-                format!("running setup script {}", profile.setup),
+                &template.id,
+                format!("running setup script {}", template.setup),
             );
             match std::fs::read_to_string(&script_path) {
                 Ok(script) => {
@@ -522,7 +522,7 @@ impl ManagerState {
                     {
                         self.fail_session(
                             &mut session,
-                            &profile,
+                            &template,
                             format!("setup script failed: {e}"),
                         )
                         .await;
@@ -532,7 +532,7 @@ impl ManagerState {
                 Err(e) => {
                     self.fail_session(
                         &mut session,
-                        &profile,
+                        &template,
                         format!("failed reading setup script: {e}"),
                     )
                     .await;
@@ -541,7 +541,7 @@ impl ManagerState {
             }
         } else {
             self.append_log(
-                &profile.id,
+                &template.id,
                 format!(
                     "setup script {} not found locally; skipping",
                     script_path.display()
@@ -552,7 +552,7 @@ impl ManagerState {
         let p1_secs = (Utc::now() - p1_start).num_seconds().max(1) as u64;
         let _ =
             self.db
-                .record_setup_phase(&session.id, &profile.id, SetupPhase::SetupScript, p1_secs);
+                .record_setup_phase(&session.id, &template.id, SetupPhase::SetupScript, p1_secs);
 
         // Phase 2: Model download / warm step (when typical > 0)
         session.current_phase = Some(SetupPhase::ModelDownload);
@@ -562,10 +562,10 @@ impl ManagerState {
 
         let p2_start = Utc::now();
         let p2_secs = (Utc::now() - p2_start).num_seconds().max(1) as u64;
-        if profile.typical_phases_secs[2] > 0 {
+        if template.typical_phases_secs[2] > 0 {
             let _ = self.db.record_setup_phase(
                 &session.id,
-                &profile.id,
+                &template.id,
                 SetupPhase::ModelDownload,
                 p2_secs,
             );
@@ -579,11 +579,11 @@ impl ManagerState {
 
         let p3_start = Utc::now();
         if let (Some(local_port), Some(vm_port)) =
-            (profile.contract.local_port, profile.contract.vm_port)
+            (template.contract.local_port, template.contract.vm_port)
         {
             if self.enable_tunnels {
                 self.append_log(
-                    &profile.id,
+                    &template.id,
                     format!("opening tunnel localhost:{local_port} -> VM :{vm_port}"),
                 );
                 let (auth_flags, env_vars) = self.colab.colab_cli_auth_env();
@@ -601,23 +601,23 @@ impl ManagerState {
                         self.tunnels
                             .lock()
                             .unwrap()
-                            .insert(profile.id.clone(), tunnel);
+                            .insert(template.id.clone(), tunnel);
                         let state_cb = Arc::clone(&self);
-                        let cb = Arc::new(move |pid: &str, note: &str| {
-                            state_cb.record_bridge_activity(pid, note);
+                        let cb = Arc::new(move |tid: &str, note: &str| {
+                            state_cb.record_bridge_activity(tid, note);
                         });
                         if let Err(e) = self
                             .bridges
-                            .start_bridge(profile.id.clone(), local_port, upstream, cb)
+                            .start_bridge(template.id.clone(), local_port, upstream, cb)
                             .await
                         {
-                            self.fail_session(&mut session, &profile, format!("bridge error: {e}"))
+                            self.fail_session(&mut session, &template, format!("bridge error: {e}"))
                                 .await;
                             return;
                         }
                     }
                     Err(e) => {
-                        self.fail_session(&mut session, &profile, format!("tunnel failed: {e}"))
+                        self.fail_session(&mut session, &template, format!("tunnel failed: {e}"))
                             .await;
                         return;
                     }
@@ -625,10 +625,10 @@ impl ManagerState {
             }
 
             if self.enable_tunnels
-                && let Some(ref health_path) = profile.contract.health
+                && let Some(ref health_path) = template.contract.health
             {
                 self.append_log(
-                    &profile.id,
+                    &template.id,
                     format!("waiting for health check {health_path}"),
                 );
                 let mut healthy = false;
@@ -642,7 +642,7 @@ impl ManagerState {
                 if !healthy {
                     self.fail_session(
                         &mut session,
-                        &profile,
+                        &template,
                         format!("health check {health_path} did not pass in time"),
                     )
                     .await;
@@ -651,8 +651,8 @@ impl ManagerState {
             }
         }
 
-        if let Some(ref on_ready) = profile.on_ready {
-            self.append_log(&profile.id, format!("running on_ready hook: {on_ready}"));
+        if let Some(ref on_ready) = template.on_ready {
+            self.append_log(&template.id, format!("running on_ready hook: {on_ready}"));
             let _ = self
                 .colab
                 .exec_bash(&session.colab_session_name, on_ready)
@@ -662,7 +662,7 @@ impl ManagerState {
         let p3_secs = (Utc::now() - p3_start).num_seconds().max(1) as u64;
         let _ =
             self.db
-                .record_setup_phase(&session.id, &profile.id, SetupPhase::HealthCheck, p3_secs);
+                .record_setup_phase(&session.id, &template.id, SetupPhase::HealthCheck, p3_secs);
 
         let now = Utc::now();
         session.state = SessionState::Ready;
@@ -673,30 +673,30 @@ impl ManagerState {
         let _ = self.db.update_session(&session);
 
         let ready_secs = (now - session.started_at).num_seconds();
-        let detail = profile
+        let detail = template
             .contract
             .local_port
             .map(|p| format!("Open it at localhost:{p}."))
             .unwrap_or_else(|| format!("Took {}.", format_duration_secs(ready_secs)));
         let _ = self.db.record_event(
             EventKind::System,
-            Some(&profile.id),
-            &format!("{} is ready.", profile.name),
+            Some(&template.id),
+            &format!("{} is ready.", template.name),
             &detail,
         );
         self.append_log(
-            &profile.id,
+            &template.id,
             format!("ready in {}", format_duration_secs(ready_secs)),
         );
         self.notify_ui();
     }
 
-    async fn fail_session(&self, session: &mut SessionRecord, profile: &Profile, reason: String) {
-        error!(profile = %profile.id, "session failed: {reason}");
-        self.append_log(&profile.id, format!("ERROR: {reason}"));
+    async fn fail_session(&self, session: &mut SessionRecord, template: &Template, reason: String) {
+        error!(template = %template.id, "session failed: {reason}");
+        self.append_log(&template.id, format!("ERROR: {reason}"));
         let _ = self.colab.stop_session(&session.colab_session_name).await;
-        self.bridges.stop_bridge(&profile.id);
-        let tunnel = { self.tunnels.lock().unwrap().remove(&profile.id) };
+        self.bridges.stop_bridge(&template.id);
+        let tunnel = { self.tunnels.lock().unwrap().remove(&template.id) };
         if let Some(t) = tunnel {
             t.stop().await;
         }
@@ -708,47 +708,47 @@ impl ManagerState {
         let _ = self.db.update_session(session);
         let _ = self.db.record_event(
             EventKind::Err,
-            Some(&profile.id),
-            &format!("{} failed to start.", profile.name),
+            Some(&template.id),
+            &format!("{} failed to start.", template.name),
             &reason,
         );
         self.notify_ui();
     }
 
-    pub async fn stop_profile(
+    pub async fn stop_template(
         &self,
-        profile_id: &str,
+        template_id: &str,
         reason: &str,
         kind: EventKind,
     ) -> Result<SessionRecord> {
-        let profile = self.get_profile(profile_id)?;
+        let template = self.get_template(template_id)?;
         let mut session = self
             .db
             .active_sessions()?
             .into_iter()
-            .find(|s| s.profile_id == profile_id)
-            .ok_or_else(|| CmError::SessionNotActive(profile_id.to_owned()))?;
+            .find(|s| s.template_id == template_id)
+            .ok_or_else(|| CmError::SessionNotActive(template_id.to_owned()))?;
 
         session.state = SessionState::Stopping;
         self.db.update_session(&session)?;
-        self.append_log(&profile.id, format!("stopping ({reason})"));
+        self.append_log(&template.id, format!("stopping ({reason})"));
         self.notify_ui();
 
-        if let Some(ref pre_stop) = profile.pre_stop {
-            self.append_log(&profile.id, "running pre_stop hook");
+        if let Some(ref pre_stop) = template.pre_stop {
+            self.append_log(&template.id, "running pre_stop hook");
             let _ = self
                 .colab
                 .exec_bash(&session.colab_session_name, pre_stop)
                 .await;
         }
 
-        self.bridges.stop_bridge(&profile.id);
-        let tunnel = { self.tunnels.lock().unwrap().remove(&profile.id) };
+        self.bridges.stop_bridge(&template.id);
+        let tunnel = { self.tunnels.lock().unwrap().remove(&template.id) };
         if let Some(t) = tunnel {
             t.stop().await;
         }
         if let Err(e) = self.colab.stop_session(&session.colab_session_name).await {
-            warn!(profile = %profile.id, "colab stop warning: {e}");
+            warn!(template = %template.id, "colab stop warning: {e}");
         }
         self.db.release_session_leases(&session.id)?;
 
@@ -760,8 +760,8 @@ impl ManagerState {
 
         let dur = (now - session.started_at).num_seconds();
         let title = match kind {
-            EventKind::Auto => format!("{} turned itself off.", profile.name),
-            _ => format!("You turned off {}.", profile.name),
+            EventKind::Auto => format!("{} turned itself off.", template.name),
+            _ => format!("You turned off {}.", template.name),
         };
         let detail = format!(
             "{reason} ({:.1} credits in {}).",
@@ -769,20 +769,20 @@ impl ManagerState {
             format_duration_secs(dur)
         );
         self.db
-            .record_event(kind, Some(&profile.id), &title, &detail)?;
-        self.append_log(&profile.id, "stopped");
+            .record_event(kind, Some(&template.id), &title, &detail)?;
+        self.append_log(&template.id, "stopped");
         self.notify_ui();
         Ok(session)
     }
 
-    pub fn extend_session(&self, profile_id: &str, minutes: i64) -> Result<SessionRecord> {
-        let profile = self.get_profile(profile_id)?;
+    pub fn extend_session(&self, template_id: &str, minutes: i64) -> Result<SessionRecord> {
+        let template = self.get_template(template_id)?;
         let mut session = self
             .db
             .active_sessions()?
             .into_iter()
-            .find(|s| s.profile_id == profile_id)
-            .ok_or_else(|| CmError::SessionNotActive(profile_id.to_owned()))?;
+            .find(|s| s.template_id == template_id)
+            .ok_or_else(|| CmError::SessionNotActive(template_id.to_owned()))?;
         let now = Utc::now();
         let base = session.extended_until.filter(|t| *t > now).unwrap_or(now);
         session.extended_until = Some(base + chrono::Duration::minutes(minutes));
@@ -791,33 +791,33 @@ impl ManagerState {
         self.db.update_session(&session)?;
         self.db.record_event(
             EventKind::You,
-            Some(profile_id),
-            &format!("Kept {} on for {} more min.", profile.name, minutes),
+            Some(template_id),
+            &format!("Kept {} on for {} more min.", template.name, minutes),
             "",
         )?;
         self.notify_ui();
         Ok(session)
     }
 
-    pub fn acquire_lease(&self, profile_id: &str, owner: String, ttl_secs: u64) -> Result<Lease> {
+    pub fn acquire_lease(&self, template_id: &str, owner: String, ttl_secs: u64) -> Result<Lease> {
         let session = self
             .db
             .active_sessions()?
             .into_iter()
-            .find(|s| s.profile_id == profile_id)
-            .ok_or_else(|| CmError::SessionNotActive(profile_id.to_owned()))?;
+            .find(|s| s.template_id == template_id)
+            .ok_or_else(|| CmError::SessionNotActive(template_id.to_owned()))?;
         let now = Utc::now();
         let lease = Lease {
             id: uuid::Uuid::new_v4().to_string(),
             session_id: session.id.clone(),
-            profile_id: profile_id.to_owned(),
+            template_id: template_id.to_owned(),
             owner: owner.clone(),
             acquired_at: now,
             expires_at: now + chrono::Duration::seconds(ttl_secs as i64),
         };
         self.db.acquire_lease(&lease)?;
         self.append_log(
-            profile_id,
+            template_id,
             format!("lease acquired by {owner} ({ttl_secs}s)"),
         );
         self.notify_ui();
@@ -832,9 +832,9 @@ impl ManagerState {
         Ok(removed)
     }
 
-    pub fn record_bridge_activity(&self, profile_id: &str, note: &str) {
+    pub fn record_bridge_activity(&self, template_id: &str, note: &str) {
         if let Ok(active) = self.db.active_sessions()
-            && let Some(mut session) = active.into_iter().find(|s| s.profile_id == profile_id)
+            && let Some(mut session) = active.into_iter().find(|s| s.template_id == template_id)
         {
             session.last_use_at = Utc::now();
             if session.state == SessionState::Idle {
@@ -843,7 +843,7 @@ impl ManagerState {
             let _ = self.db.update_session(&session);
         }
         if note != "traffic" {
-            self.append_log(profile_id, format!("bridge: {note}"));
+            self.append_log(template_id, format!("bridge: {note}"));
         } else {
             self.notify_ui();
         }
@@ -879,13 +879,13 @@ impl ManagerState {
             today_spent += delta_cu;
             let _ = self.db.update_session(&sess);
 
-            let Ok(profile) = self.get_profile(&sess.profile_id) else {
+            let Ok(template) = self.get_template(&sess.template_id) else {
                 continue;
             };
 
-            if let Some(reason) = session_budget_exceeded(&sess, &profile, today_spent, limits) {
+            if let Some(reason) = session_budget_exceeded(&sess, &template, today_spent, limits) {
                 let _ = self
-                    .stop_profile(&profile.id, &reason, EventKind::Auto)
+                    .stop_template(&template.id, &reason, EventKind::Auto)
                     .await;
                 continue;
             }
@@ -894,12 +894,12 @@ impl ManagerState {
                 let has_lease = leases.iter().any(|l| l.session_id == sess.id);
                 let extended = sess.extended_until.is_some_and(|t| t > now);
                 let idle_secs = (now - sess.last_use_at).num_seconds();
-                let limit_secs = (profile.idle_minutes as i64) * 60;
+                let limit_secs = (template.idle_minutes as i64) * 60;
 
                 if !has_lease && !extended && idle_secs >= limit_secs {
-                    let reason = format!("Nobody used it for {} minutes", profile.idle_minutes);
+                    let reason = format!("Nobody used it for {} minutes", template.idle_minutes);
                     let _ = self
-                        .stop_profile(&profile.id, &reason, EventKind::Auto)
+                        .stop_template(&template.id, &reason, EventKind::Auto)
                         .await;
                 }
             }
@@ -1069,8 +1069,8 @@ impl ManagerState {
             });
             if !still_exists {
                 warn!(session = %sess.colab_session_name, "session vanished on Colab backend");
-                self.bridges.stop_bridge(&sess.profile_id);
-                let tunnel = { self.tunnels.lock().unwrap().remove(&sess.profile_id) };
+                self.bridges.stop_bridge(&sess.template_id);
+                let tunnel = { self.tunnels.lock().unwrap().remove(&sess.template_id) };
                 if let Some(t) = tunnel {
                     t.stop().await;
                 }
@@ -1081,8 +1081,8 @@ impl ManagerState {
                 let _ = self.db.update_session(&sess);
                 let _ = self.db.record_event(
                     EventKind::Auto,
-                    Some(&sess.profile_id),
-                    &format!("{} ended on Colab.", sess.profile_id),
+                    Some(&sess.template_id),
+                    &format!("{} ended on Colab.", sess.template_id),
                     "Session was no longer listed by `colab sessions`.",
                 );
                 self.notify_ui();

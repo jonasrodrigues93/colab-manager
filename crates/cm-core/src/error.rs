@@ -2,19 +2,19 @@ use thiserror::Error;
 
 #[derive(Debug, Error)]
 pub enum CmError {
-    #[error("profile '{0}' not found")]
-    ProfileNotFound(String),
+    #[error("template '{0}' not found")]
+    TemplateNotFound(String),
 
-    #[error("profile '{0}' already exists")]
-    ProfileAlreadyExists(String),
+    #[error("template '{0}' already exists")]
+    TemplateAlreadyExists(String),
 
-    #[error("invalid profile id '{0}': use lowercase letters, digits, and hyphens")]
-    InvalidProfileId(String),
+    #[error("invalid template id '{0}': use lowercase letters, digits, and hyphens")]
+    InvalidTemplateId(String),
 
-    #[error("session for profile '{0}' is already active")]
+    #[error("session for template '{0}' is already active")]
     SessionAlreadyActive(String),
 
-    #[error("no active session for profile '{0}'")]
+    #[error("no active session for template '{0}'")]
     SessionNotActive(String),
 
     #[error("budget guard blocked start: {0}")]

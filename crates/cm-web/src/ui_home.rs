@@ -2,14 +2,14 @@ use std::sync::Arc;
 
 use chrono::{Local, Timelike, Utc};
 use cm_core::budget::{check_start_allowed, format_duration_secs, format_rate};
-use cm_core::{EventKind, ProfileView, SessionState, SetupPhase};
+use cm_core::{EventKind, SessionState, SetupPhase, TemplateView};
 use topcoat::Result;
 use topcoat::context::{Cx, context};
 use topcoat::runtime::{Event, Signal, connected, procedure, record, shard, signal};
 use topcoat::view::{View, component, emit, live, view};
 
 use crate::manager::ManagerState;
-use crate::ui_icons::{chevron, profile_icon};
+use crate::ui_icons::{chevron, template_icon};
 
 #[record]
 #[derive(Clone)]
@@ -97,36 +97,36 @@ async fn home_live(
             let greeting = format!("{} {}", local_now.format("%A"), part_of_day);
             let gauge_pct = ((snap.today_spent_cu / snap.limits.daily_limit_cu) * 100.0)
                 .clamp(0.0, 100.0);
-            let has_profiles = !snap.profiles.is_empty();
+            let has_templates = !snap.templates.is_empty();
 
-            let active_views: Vec<ProfileView> = snap
-                .profiles
+            let active_views: Vec<TemplateView> = snap
+                .templates
                 .iter()
-                .filter(|pv| pv.active_session.is_some())
+                .filter(|tv| tv.active_session.is_some())
                 .cloned()
                 .collect();
-            let off_views: Vec<ProfileView> = snap
-                .profiles
+            let off_views: Vec<TemplateView> = snap
+                .templates
                 .iter()
-                .filter(|pv| pv.active_session.is_none())
+                .filter(|tv| tv.active_session.is_none())
                 .cloned()
                 .collect();
 
             let default_pick = if !cur_picked.is_empty()
-                && off_views.iter().any(|pv| pv.profile.id == cur_picked)
+                && off_views.iter().any(|tv| tv.template.id == cur_picked)
             {
                 cur_picked.clone()
             } else {
                 off_views
                     .first()
-                    .map(|pv| pv.profile.id.clone())
+                    .map(|tv| tv.template.id.clone())
                     .unwrap_or_default()
             };
 
-            let picked_pv = snap
-                .profiles
+            let picked_tv = snap
+                .templates
                 .iter()
-                .find(|pv| pv.profile.id == default_pick)
+                .find(|tv| tv.template.id == default_pick)
                 .cloned();
             let start_allowed = check_start_allowed(
                 snap.balance_cu,
@@ -204,7 +204,7 @@ async fn home_live(
 
                     <div class="sec">
                         <h2>"Running now"</h2>
-                        if has_profiles {
+                        if has_templates {
                             <button
                                 type="button"
                                 class="btn"
@@ -219,12 +219,12 @@ async fn home_live(
                     </div>
 
                     <div class="list">
-                        if !has_profiles {
+                        if !has_templates {
                             <div class="card empty">
-                                "No profiles registered yet. Agents create profiles via "
-                                <code>"cm profile create"</code>
+                                "No templates registered yet. Agents create templates via "
+                                <code>"cm template create"</code>
                                 " or YAML files in "
-                                <code>"~/.config/colab-manager/profiles/"</code>
+                                <code>"~/.config/colab-manager/templates/"</code>
                                 "."
                             </div>
                         } else if active_views.is_empty() {
@@ -232,12 +232,12 @@ async fn home_live(
                                 "Nothing is on right now. Machines only cost credits while they are on."
                             </div>
                         } else {
-                            #[key(pv.profile.id)]
-                            for pv in &active_views {
+                            #[key(tv.template.id)]
+                            for tv in &active_views {
                                 active_machine_card(
-                                    pv: pv.clone(),
-                                    is_open: cur_open == pv.profile.id,
-                                    is_tech_open: cur_tech == pv.profile.id,
+                                    tv: tv.clone(),
+                                    is_open: cur_open == tv.template.id,
+                                    is_tech_open: cur_tech == tv.template.id,
                                     open_card: open_card.clone(),
                                     tech_card: tech_card.clone(),
                                     toast: toast.clone(),
@@ -247,15 +247,15 @@ async fn home_live(
                     </div>
 
                     <div class="off-list">
-                        #[key(pv.profile.id)]
-                        for pv in &off_views {
-                            let pid = pv.profile.id.clone();
+                        #[key(tv.template.id)]
+                        for tv in &off_views {
+                            let tid = tv.template.id.clone();
                             <div class="off">
-                                profile_icon(icon: pv.profile.icon.clone(), tint: pv.profile.tint.clone())
+                                template_icon(icon: tv.template.icon.clone(), tint: tv.template.tint.clone())
                                 <span class="txt">
-                                    <b>(pv.profile.name.clone())</b>
+                                    <b>(tv.template.name.clone())</b>
                                     " is off. "
-                                    if let Some(ref last) = pv.last_used_label {
+                                    if let Some(ref last) = tv.last_used_label {
                                         "Last used " (last.clone()) "."
                                     }
                                 </span>
@@ -263,7 +263,7 @@ async fn home_live(
                                     type="button"
                                     class="btn soft small"
                                     @click=$(|_e| {
-                                        picked.set(pid.clone());
+                                        picked.set(tid.clone());
                                         dialog_open.set(true);
                                     })
                                 >
@@ -311,11 +311,11 @@ async fn home_live(
                             <div class="dlg" role="dialog" aria-modal="true" aria-labelledby="dlg-h">
                                 <h2 id="dlg-h">"Start a machine"</h2>
                                 <div class="choose">
-                                    #[key(pv.profile.id)]
-                                    for pv in &snap.profiles {
-                                        let busy = pv.active_session.is_some();
-                                        let pid = pv.profile.id.clone();
-                                        let is_selected = default_pick == pid && !busy;
+                                    #[key(tv.template.id)]
+                                    for tv in &snap.templates {
+                                        let busy = tv.active_session.is_some();
+                                        let tid = tv.template.id.clone();
+                                        let is_selected = default_pick == tid && !busy;
                                         let cls = if busy {
                                             "disabled"
                                         } else if is_selected {
@@ -329,21 +329,21 @@ async fn home_live(
                                                 name="pick"
                                                 disabled=(busy)
                                                 checked=(is_selected)
-                                                @change=$(|_e| picked.set(pid.clone()))
+                                                @change=$(|_e| picked.set(tid.clone()))
                                             >
-                                            profile_icon(icon: pv.profile.icon.clone(), tint: pv.profile.tint.clone())
+                                            template_icon(icon: tv.template.icon.clone(), tint: tv.template.tint.clone())
                                             <span class="t">
-                                                <b>(pv.profile.name.clone())</b>
+                                                <b>(tv.template.name.clone())</b>
                                                 <small>
-                                                    if busy { "Already on" } else { (pv.profile.description.clone()) }
+                                                    if busy { "Already on" } else { (tv.template.description.clone()) }
                                                 </small>
                                             </span>
-                                            <small>(format_rate(pv.profile.primary_gpu().rate_cu_per_hour())) " / hour"</small>
+                                            <small>(format_rate(tv.template.primary_gpu().rate_cu_per_hour())) " / hour"</small>
                                         </label>
                                     }
                                 </div>
 
-                                match (&picked_pv, &start_allowed) {
+                                match (&picked_tv, &start_allowed) {
                                     (None, _) => {
                                         <div class="estimate">"Everything is already on."</div>
                                     }
@@ -352,10 +352,10 @@ async fn home_live(
                                             "Starting is blocked: " (err.to_string()) ". Adjust limits in History."
                                         </div>
                                     }
-                                    (Some(pv), Ok(())) => {
-                                        let r = pv.profile.primary_gpu().rate_cu_per_hour();
+                                    (Some(tv), Ok(())) => {
+                                        let r = tv.template.primary_gpu().rate_cu_per_hour();
                                         let total_rate = snap.live_rate_cu_h + r;
-                                        let ready_min = pv.profile.typical_ready_minutes();
+                                        let ready_min = tv.template.typical_ready_minutes();
                                         <div class="estimate">
                                             "Costs "
                                             <b>(format_rate(r)) " credits an hour"</b>
@@ -371,7 +371,7 @@ async fn home_live(
                                                 }
                                             }
                                             ". It turns itself off after "
-                                            (pv.profile.idle_minutes)
+                                            (tv.template.idle_minutes)
                                             " min unused."
                                         </div>
                                     }
@@ -386,7 +386,7 @@ async fn home_live(
                                         "Cancel"
                                     </button>
                                     let chosen_id = default_pick.clone();
-                                    let can_start = picked_pv.is_some() && start_allowed.is_ok();
+                                    let can_start = picked_tv.is_some() && start_allowed.is_ok();
                                     <button
                                         type="button"
                                         class="btn"
@@ -485,39 +485,39 @@ async fn auth_card(cx: &Cx, toast: Signal<Option<String>>) -> Result<impl View> 
 #[component]
 async fn active_machine_card(
     cx: &Cx,
-    pv: ProfileView,
+    tv: TemplateView,
     is_open: bool,
     is_tech_open: bool,
     open_card: Signal<String>,
     tech_card: Signal<String>,
     toast: Signal<Option<String>>,
 ) -> Result<impl View> {
-    let sess_opt = pv.active_session.clone();
-    let pid = pv.profile.id.clone();
+    let sess_opt = tv.active_session.clone();
+    let tid = tv.template.id.clone();
     let now = Utc::now();
     let card_cls = if is_open { "card m open" } else { "card m" };
 
-    let total_typical: u64 = pv.typical_phases_secs.iter().sum::<u64>().max(1);
+    let total_typical: u64 = tv.typical_phases_secs.iter().sum::<u64>().max(1);
     let current_step_idx = sess_opt
         .as_ref()
         .and_then(|s| s.current_phase)
         .map(|p| p.index())
         .unwrap_or(0);
-    let done_secs: u64 = pv.typical_phases_secs.iter().take(current_step_idx).sum();
+    let done_secs: u64 = tv.typical_phases_secs.iter().take(current_step_idx).sum();
     let step_elapsed = sess_opt
         .as_ref()
         .and_then(|s| s.phase_started_at)
         .map(|t| (now - t).num_seconds().max(0) as u64)
         .unwrap_or(0);
-    let current_cap = pv.typical_phases_secs[current_step_idx];
+    let current_cap = tv.typical_phases_secs[current_step_idx];
     let progress_pct =
         (((done_secs + step_elapsed.min(current_cap)) as f64 / total_typical as f64) * 100.0)
             .clamp(4.0, 98.0);
     let left_secs = total_typical.saturating_sub(done_secs + step_elapsed.min(current_cap));
     let left_mins = (left_secs + 30) / 60;
 
-    let idle_limit_secs = (pv.profile.idle_minutes as i64) * 60;
-    let lease_owners: Vec<String> = pv.leases.iter().map(|l| l.owner.clone()).collect();
+    let idle_limit_secs = (tv.template.idle_minutes as i64) * 60;
+    let lease_owners: Vec<String> = tv.leases.iter().map(|l| l.owner.clone()).collect();
 
     Ok(view! {
         if let Some(sess) = sess_opt {
@@ -531,19 +531,19 @@ async fn active_machine_card(
             let rule_label = if !lease_owners.is_empty() {
                 format!(
                     "After {} min unused, once leases finish. Or at {:.0} credits.",
-                    pv.profile.idle_minutes, pv.profile.budget_per_session
+                    tv.template.idle_minutes, tv.template.budget_per_session
                 )
             } else if let Some(ext) = sess.extended_until.filter(|t| *t > now) {
                 let mins = ((ext - now).num_seconds() / 60).max(1);
                 format!(
                     "Kept on for {mins} more min. Or at {:.0} credits.",
-                    pv.profile.budget_per_session
+                    tv.template.budget_per_session
                 )
             } else {
                 format!(
                     "In {} if nobody uses it. Or at {:.0} credits.",
                     format_duration_secs(idle_left_secs),
-                    pv.profile.budget_per_session
+                    tv.template.budget_per_session
                 )
             };
             <div class=(card_cls)>
@@ -555,13 +555,13 @@ async fn active_machine_card(
                     if is_open {
                         open_card.set("".to_owned());
                     } else {
-                        open_card.set(pid.clone());
+                        open_card.set(tid.clone());
                     }
                 })
             >
-                profile_icon(icon: pv.profile.icon.clone(), tint: pv.profile.tint.clone())
+                template_icon(icon: tv.template.icon.clone(), tint: tv.template.tint.clone())
                 <span class="m-main">
-                    <b>(pv.profile.name.clone())</b>
+                    <b>(tv.template.name.clone())</b>
                     match sess.state {
                         SessionState::Ready | SessionState::Idle => {
                             <span class="pill on">
@@ -610,7 +610,7 @@ async fn active_machine_card(
                             </div>
                             <div class="line">
                                 <span>"Open it at"</span>
-                                if let Some(port) = pv.profile.contract.local_port {
+                                if let Some(port) = tv.template.contract.local_port {
                                     let addr = format!("localhost:{port}");
                                     let copied_msg = format!("Copied localhost:{port}");
                                     <button
@@ -624,7 +624,7 @@ async fn active_machine_card(
                                         "localhost:" (port)
                                     </button>
                                 } else {
-                                    <span>"From the terminal: " <b>"cm ssh " (pid.clone())</b></span>
+                                    <span>"From the terminal: " <b>"cm ssh " (tid.clone())</b></span>
                                 }
                             </div>
                             <div class="line">
@@ -636,38 +636,38 @@ async fn active_machine_card(
                                 <span>(rule_label)</span>
                             </div>
                             <div class="acts">
-                                if let Some(port) = pv.profile.contract.local_port
-                                    && pv.profile.contract.service.as_str() == "comfyui"
+                                if let Some(port) = tv.template.contract.local_port
+                                    && tv.template.contract.service.as_str() == "comfyui"
                                 {
                                     let url = format!("http://localhost:{port}");
                                     <a class="btn small" href=(url) target="_blank" rel="noreferrer">
                                         "Open ComfyUI"
                                     </a>
                                 }
-                                let pid_ext = pid.clone();
+                                let tid_ext = tid.clone();
                                 <button
                                     type="button"
                                     class="btn soft small"
                                     @click=$(async |_e| {
-                                        let msg = extend_machine_proc(pid_ext.clone()).await;
+                                        let msg = extend_machine_proc(tid_ext.clone()).await;
                                         toast.set(Some(msg));
                                     })
                                 >
                                     "Keep on 1 more hour"
                                 </button>
-                                let pid_stop = pid.clone();
+                                let tid_stop = tid.clone();
                                 <button
                                     type="button"
                                     class="btn quiet-danger small"
                                     @click=$(async |_e| {
-                                        let msg = stop_machine_proc(pid_stop.clone()).await;
+                                        let msg = stop_machine_proc(tid_stop.clone()).await;
                                         open_card.set("".to_owned());
                                         toast.set(Some(msg));
                                     })
                                 >
                                     "Turn off"
                                 </button>
-                                let pid_tech = pid.clone();
+                                let tid_tech = tid.clone();
                                 <button
                                     type="button"
                                     class="link"
@@ -675,7 +675,7 @@ async fn active_machine_card(
                                         if is_tech_open {
                                             tech_card.set("".to_owned());
                                         } else {
-                                            tech_card.set(pid_tech.clone());
+                                            tech_card.set(tid_tech.clone());
                                         }
                                     })
                                 >
@@ -688,21 +688,21 @@ async fn active_machine_card(
                                         "Running on "
                                         <b>(sess.gpu.display_name())</b>
                                         " (" (format_rate(sess.gpu.rate_cu_per_hour())) " credits/h)"
-                                        if let (Some(lp), Some(vp)) = (pv.profile.contract.local_port, pv.profile.contract.vm_port) {
+                                        if let (Some(lp), Some(vp)) = (tv.template.contract.local_port, tv.template.contract.vm_port) {
                                             ", bridged localhost:" (lp) " -> machine port " (vp)
                                         }
                                     </div>
                                     <pre>
-                                        if pv.recent_logs.is_empty() {
+                                        if tv.recent_logs.is_empty() {
                                             "No log lines recorded yet."
                                         } else {
-                                            (pv.recent_logs.join("\n"))
+                                            (tv.recent_logs.join("\n"))
                                         }
                                     </pre>
                                     <div class="cmds">
-                                        <span class="cmd" data-copy=(format!("cm status {} --json", pid))>"cm status " (pid.clone()) " --json"</span>
-                                        <span class="cmd" data-copy=(format!("cm logs {} -f", pid))>"cm logs " (pid.clone()) " -f"</span>
-                                        <span class="cmd" data-copy=(format!("cm down {}", pid))>"cm down " (pid.clone())</span>
+                                        <span class="cmd" data-copy=(format!("cm status {} --json", tid))>"cm status " (tid.clone()) " --json"</span>
+                                        <span class="cmd" data-copy=(format!("cm logs {} -f", tid))>"cm logs " (tid.clone()) " -f"</span>
+                                        <span class="cmd" data-copy=(format!("cm down {}", tid))>"cm down " (tid.clone())</span>
                                     </div>
                                 </div>
                             }
@@ -712,7 +712,7 @@ async fn active_machine_card(
                                 <ul class="steps">
                                     #[key(phase.as_str())]
                                     for phase in SetupPhase::ALL {
-                                        if pv.typical_phases_secs[phase.index()] > 0 || phase.index() <= current_step_idx {
+                                        if tv.typical_phases_secs[phase.index()] > 0 || phase.index() <= current_step_idx {
                                             let cls = if phase.index() < current_step_idx {
                                                 "done"
                                             } else if phase.index() == current_step_idx {
@@ -720,7 +720,7 @@ async fn active_machine_card(
                                             } else {
                                                 ""
                                             };
-                                            let typical_m = (pv.typical_phases_secs[phase.index()] + 30) / 60;
+                                            let typical_m = (tv.typical_phases_secs[phase.index()] + 30) / 60;
                                             <li class=(cls)>
                                                 <span>(phase.label())</span>
                                                 if phase.index() == current_step_idx {
@@ -735,19 +735,19 @@ async fn active_machine_card(
                                 <span>"Who's waiting"</span>
                                 <span>(users_label)</span>
                             </div>
-                            if let Some(port) = pv.profile.contract.local_port {
+                            if let Some(port) = tv.template.contract.local_port {
                                 <div class="line">
                                     <span>"It will be at"</span>
                                     <span class="code">"localhost:" (port)</span>
                                 </div>
                             }
                             <div class="acts">
-                                let pid_cancel = pid.clone();
+                                let tid_cancel = tid.clone();
                                 <button
                                     type="button"
                                     class="btn soft small"
                                     @click=$(async |_e| {
-                                        let msg = stop_machine_proc(pid_cancel.clone()).await;
+                                        let msg = stop_machine_proc(tid_cancel.clone()).await;
                                         open_card.set("".to_owned());
                                         toast.set(Some(msg));
                                     })
@@ -767,12 +767,12 @@ async fn active_machine_card(
 }
 
 #[procedure]
-pub async fn start_machine_proc(cx: &Cx, profile_id: String) -> Result<Result<String, String>> {
+pub async fn start_machine_proc(cx: &Cx, template_id: String) -> Result<Result<String, String>> {
     let mgr = context::<Arc<ManagerState>>(cx);
-    match mgr.start_profile(&profile_id, "You", None, 3600).await {
+    match mgr.start_template(&template_id, "You", None, 3600).await {
         Ok(_) => {
-            let p = mgr.get_profile(&profile_id);
-            let name = p.map(|x| x.name).unwrap_or(profile_id);
+            let t = mgr.get_template(&template_id);
+            let name = t.map(|x| x.name).unwrap_or(template_id);
             Ok(Ok(format!("Starting {name}.")))
         }
         Err(e) => Ok(Err(e.to_string())),
@@ -780,23 +780,23 @@ pub async fn start_machine_proc(cx: &Cx, profile_id: String) -> Result<Result<St
 }
 
 #[procedure]
-pub async fn stop_machine_proc(cx: &Cx, profile_id: String) -> Result<String> {
+pub async fn stop_machine_proc(cx: &Cx, template_id: String) -> Result<String> {
     let mgr = context::<Arc<ManagerState>>(cx);
     match mgr
-        .stop_profile(&profile_id, "Stopped from dashboard", EventKind::You)
+        .stop_template(&template_id, "Stopped from dashboard", EventKind::You)
         .await
     {
-        Ok(_) => Ok(format!("{profile_id} turned off.")),
-        Err(e) => Ok(format!("Could not stop {profile_id}: {e}")),
+        Ok(_) => Ok(format!("{template_id} turned off.")),
+        Err(e) => Ok(format!("Could not stop {template_id}: {e}")),
     }
 }
 
 #[procedure]
-pub async fn extend_machine_proc(cx: &Cx, profile_id: String) -> Result<String> {
+pub async fn extend_machine_proc(cx: &Cx, template_id: String) -> Result<String> {
     let mgr = context::<Arc<ManagerState>>(cx);
-    match mgr.extend_session(&profile_id, 60) {
-        Ok(_) => Ok(format!("{profile_id} stays on for at least one more hour.")),
-        Err(e) => Ok(format!("Could not extend {profile_id}: {e}")),
+    match mgr.extend_session(&template_id, 60) {
+        Ok(_) => Ok(format!("{template_id} stays on for at least one more hour.")),
+        Err(e) => Ok(format!("Could not extend {template_id}: {e}")),
     }
 }
 

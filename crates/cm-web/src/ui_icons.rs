@@ -3,7 +3,7 @@ use topcoat::context::Cx;
 use topcoat::view::{View, component, view};
 
 #[component]
-pub async fn profile_icon(cx: &Cx, icon: String, tint: String) -> Result<impl View> {
+pub async fn template_icon(cx: &Cx, icon: String, tint: String) -> Result<impl View> {
     let cls = format!("ic {tint}");
     Ok(view! {
         <span class=(cls) aria-hidden="true">

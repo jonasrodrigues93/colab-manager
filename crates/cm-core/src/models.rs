@@ -130,9 +130,9 @@ pub struct ServiceContract {
     pub health: Option<String>,
 }
 
-/// Declarative machine recipe stored in `~/.config/colab-manager/profiles/<id>.yaml`.
+/// Declarative machine recipe stored in `~/.config/colab-manager/templates/<id>.yaml`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct Profile {
+pub struct Template {
     pub id: String,
     pub name: String,
     pub description: String,
@@ -169,7 +169,7 @@ fn default_typical_phases() -> [u64; 4] {
     [10, 60, 0, 10]
 }
 
-impl Profile {
+impl Template {
     pub fn primary_gpu(&self) -> GpuTier {
         self.gpu.first().copied().unwrap_or(GpuTier::Cpu)
     }
@@ -295,7 +295,7 @@ impl SetupPhase {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SessionRecord {
     pub id: String,
-    pub profile_id: String,
+    pub template_id: String,
     pub colab_session_name: String,
     pub endpoint: Option<String>,
     pub gpu: GpuTier,
@@ -318,7 +318,7 @@ pub struct SessionRecord {
 pub struct Lease {
     pub id: String,
     pub session_id: String,
-    pub profile_id: String,
+    pub template_id: String,
     pub owner: String,
     pub acquired_at: DateTime<Utc>,
     pub expires_at: DateTime<Utc>,
@@ -372,7 +372,7 @@ pub struct EventRecord {
     pub id: i64,
     pub ts: DateTime<Utc>,
     pub kind: EventKind,
-    pub profile_id: Option<String>,
+    pub template_id: Option<String>,
     pub title: String,
     pub detail: String,
 }
@@ -394,16 +394,16 @@ impl Default for SpendingLimits {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct DailyProfileSpend {
+pub struct DailyTemplateSpend {
     pub day: String,
-    pub profile_id: String,
+    pub template_id: String,
     pub spent_cu: f64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ProfileSpendSummary {
-    pub profile_id: String,
-    pub profile_name: String,
+pub struct TemplateSpendSummary {
+    pub template_id: String,
+    pub template_name: String,
     pub tint: String,
     pub sessions_count: u64,
     pub spent_cu: f64,
@@ -419,8 +419,8 @@ pub struct WatchdogStatus {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ProfileView {
-    pub profile: Profile,
+pub struct TemplateView {
+    pub template: Template,
     pub active_session: Option<SessionRecord>,
     pub leases: Vec<Lease>,
     pub last_used_label: Option<String>,
@@ -443,15 +443,15 @@ pub struct StatusSnapshot {
     pub forecast_hours: Option<f64>,
     pub limits: SpendingLimits,
     pub watchdog: WatchdogStatus,
-    pub profiles: Vec<ProfileView>,
+    pub templates: Vec<TemplateView>,
 }
 
 /// History payload for the History page and `/api/v1/history`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HistorySnapshot {
     pub month_spent_cu: f64,
-    pub daily_by_profile: Vec<DailyProfileSpend>,
-    pub profile_summaries: Vec<ProfileSpendSummary>,
+    pub daily_by_template: Vec<DailyTemplateSpend>,
+    pub template_summaries: Vec<TemplateSpendSummary>,
     pub usage_samples: Vec<UsageSample>,
     pub events: Vec<EventRecord>,
     pub limits: SpendingLimits,

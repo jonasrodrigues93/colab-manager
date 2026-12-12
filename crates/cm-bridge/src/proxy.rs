@@ -9,7 +9,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
 use tracing::{debug, warn};
 
-/// Callback invoked when traffic flows through a profile's bridge.
+/// Callback invoked when traffic flows through a template's bridge.
 pub type ActivityCallback = Arc<dyn Fn(&str, &str) + Send + Sync>;
 
 pub struct BridgeHandle {
@@ -24,7 +24,7 @@ impl BridgeHandle {
     }
 }
 
-/// Manages active local port bridges for running profiles.
+/// Manages active local port bridges for running templates.
 #[derive(Clone, Default)]
 pub struct BridgeManager {
     bridges: Arc<Mutex<HashMap<String, BridgeHandle>>>,
@@ -37,16 +37,16 @@ impl BridgeManager {
 
     pub async fn start_bridge(
         &self,
-        profile_id: String,
+        template_id: String,
         local_port: u16,
         upstream_addr: SocketAddr,
         on_activity: ActivityCallback,
     ) -> Result<()> {
-        self.stop_bridge(&profile_id);
+        self.stop_bridge(&template_id);
 
         let bind_addr: SocketAddr = ([127, 0, 0, 1], local_port).into();
         let listener = TcpListener::bind(bind_addr).await.map_err(|e| {
-            CmError::Bridge(format!("failed to bind {bind_addr} for {profile_id}: {e}"))
+            CmError::Bridge(format!("failed to bind {bind_addr} for {template_id}: {e}"))
         })?;
 
         let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
@@ -58,31 +58,31 @@ impl BridgeManager {
         self.bridges
             .lock()
             .unwrap()
-            .insert(profile_id.clone(), handle);
+            .insert(template_id.clone(), handle);
 
         tokio::spawn(async move {
             loop {
                 tokio::select! {
                     _ = shutdown_rx.changed() => {
                         if *shutdown_rx.borrow() {
-                            debug!(profile = %profile_id, "bridge shutting down");
+                            debug!(template = %template_id, "bridge shutting down");
                             break;
                         }
                     }
                     accepted = listener.accept() => {
                         match accepted {
                             Ok((client, peer)) => {
-                                let pid = profile_id.clone();
+                                let tid = template_id.clone();
                                 let cb = on_activity.clone();
                                 let mut conn_shutdown = shutdown_rx.clone();
                                 tokio::spawn(async move {
-                                    if let Err(e) = proxy_connection(client, upstream_addr, &pid, peer, cb, &mut conn_shutdown).await {
-                                        debug!(profile = %pid, "bridge connection closed: {e}");
+                                    if let Err(e) = proxy_connection(client, upstream_addr, &tid, peer, cb, &mut conn_shutdown).await {
+                                        debug!(template = %tid, "bridge connection closed: {e}");
                                     }
                                 });
                             }
                             Err(e) => {
-                                warn!(profile = %profile_id, "bridge accept error: {e}");
+                                warn!(template = %template_id, "bridge accept error: {e}");
                                 tokio::time::sleep(Duration::from_millis(50)).await;
                             }
                         }
@@ -94,26 +94,26 @@ impl BridgeManager {
         Ok(())
     }
 
-    pub fn stop_bridge(&self, profile_id: &str) {
-        if let Some(handle) = self.bridges.lock().unwrap().remove(profile_id) {
+    pub fn stop_bridge(&self, template_id: &str) {
+        if let Some(handle) = self.bridges.lock().unwrap().remove(template_id) {
             handle.stop();
         }
     }
 
-    pub fn is_bridged(&self, profile_id: &str) -> bool {
-        self.bridges.lock().unwrap().contains_key(profile_id)
+    pub fn is_bridged(&self, template_id: &str) -> bool {
+        self.bridges.lock().unwrap().contains_key(template_id)
     }
 }
 
 async fn proxy_connection(
     mut client: TcpStream,
     upstream_addr: SocketAddr,
-    profile_id: &str,
+    template_id: &str,
     peer: SocketAddr,
     on_activity: ActivityCallback,
     shutdown_rx: &mut watch::Receiver<bool>,
 ) -> std::io::Result<()> {
-    on_activity(profile_id, &format!("connection from {peer}"));
+    on_activity(template_id, &format!("connection from {peer}"));
 
     let mut upstream = match TcpStream::connect(upstream_addr).await {
         Ok(s) => s,
@@ -143,7 +143,7 @@ async fn proxy_connection(
                 break;
             }
             uw.write_all(&buf[..n]).await?;
-            maybe_report_activity(&last_reported, profile_id, &on_activity);
+            maybe_report_activity(&last_reported, template_id, &on_activity);
         }
         Ok::<(), std::io::Error>(())
     };
@@ -157,7 +157,7 @@ async fn proxy_connection(
                 break;
             }
             cw.write_all(&buf[..n]).await?;
-            maybe_report_activity(&last_reported, profile_id, &on_activity);
+            maybe_report_activity(&last_reported, template_id, &on_activity);
         }
         Ok::<(), std::io::Error>(())
     };
@@ -173,14 +173,14 @@ async fn proxy_connection(
 
 fn maybe_report_activity(
     last_reported: &Mutex<Instant>,
-    profile_id: &str,
+    template_id: &str,
     on_activity: &ActivityCallback,
 ) {
     let mut guard = last_reported.lock().unwrap();
     if guard.elapsed() >= Duration::from_secs(2) {
         *guard = Instant::now();
         drop(guard);
-        on_activity(profile_id, "traffic");
+        on_activity(template_id, "traffic");
     }
 }
 

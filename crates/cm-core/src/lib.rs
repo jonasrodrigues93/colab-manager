@@ -3,7 +3,7 @@ pub mod config;
 pub mod db;
 pub mod error;
 pub mod models;
-pub mod profiles;
+pub mod templates;
 
 pub use config::AppPaths;
 pub use db::Database;

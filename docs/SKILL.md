@@ -1,13 +1,13 @@
 ---
 name: colab-manager
-description: Create and manage Google Colab VM profiles, setup scripts, leases, and local service bridges via `cm` (`colab-manager`). Use when creating profiles (e.g. ComfyUI, llama.cpp), starting/stopping GPU/CPU VMs, or inspecting credit usage.
+description: Create and manage Google Colab VM templates, setup scripts, leases, and local service bridges via `cm` (`colab-manager`). Use when creating templates (e.g. ComfyUI, llama.cpp), starting/stopping GPU/CPU VMs, or inspecting credit usage.
 ---
 
 # `cm` — Agent Operator Guide
 
-`colab-manager` exposes each Colab profile on a fixed local port (`http://127.0.0.1:<port>`) and keeps VMs safe with idle auto-shutdown, per-session/daily credit caps, and an on-VM dead-man switch.
+`colab-manager` exposes each Colab template on a fixed local port (`http://127.0.0.1:<port>`) and keeps VMs safe with idle auto-shutdown, per-session/daily credit caps, and an on-VM dead-man switch.
 
-**Agents are the primary authors of profiles.** The Web UI lets the user inspect profiles, tune hardware/credit rules, and start/stop VMs, while agents create and update profile definitions + setup scripts via `cm` (or the HTTP API at `http://127.0.0.1:3840/api/v1`).
+**Agents are the primary authors of templates.** The Web UI lets the user inspect templates, tune hardware/credit rules, and start/stop VMs, while agents create and update template definitions + setup scripts via `cm` (or the HTTP API at `http://127.0.0.1:3840/api/v1`).
 
 Print this guide at any time with:
 
@@ -15,14 +15,14 @@ Print this guide at any time with:
 cm skill
 ```
 
-## Creating profiles (agent tools)
+## Creating templates (agent tools)
 
-### 1. Create a profile + setup script in one command
+### 1. Create a template + setup script in one command
 
-Example — **ComfyUI** profile on L4 (fallback T4), bridged to `http://127.0.0.1:18188`:
+Example — **ComfyUI** template on L4 (fallback T4), bridged to `http://127.0.0.1:18188`:
 
 ```bash
-cm profile create image-studio \
+cm template create image-studio \
   --name "Image studio" \
   --description "Makes images with ComfyUI" \
   --gpu l4,t4 \
@@ -37,12 +37,12 @@ cm profile create image-studio \
   --json
 ```
 
-You can also pass inline script text with `--setup-script '#!/usr/bin/env bash\n...'` or import a full YAML file with `cm profile create --from-yaml profile.yaml --json`.
+You can also pass inline script text with `--setup-script '#!/usr/bin/env bash\n...'` or import a full YAML file with `cm template create --from-yaml template.yaml --json`.
 
-Example — **llama.cpp / OpenAI-compatible** profile on A100 (fallback L4):
+Example — **llama.cpp / OpenAI-compatible** template on A100 (fallback L4):
 
 ```bash
-cm profile create chat-brain \
+cm template create chat-brain \
   --name "Chat brain" \
   --description "OpenAI-compatible llama.cpp server" \
   --gpu a100,l4 \
@@ -56,29 +56,29 @@ cm profile create chat-brain \
   --json
 ```
 
-### 2. Inspect, update, or delete profiles
+### 2. Inspect, update, or delete templates
 
 ```bash
-cm profile list --json
-cm profile show image-studio --json
-cm profile update image-studio --gpu l4,t4 --idle-minutes 5 --budget 15 --json
-cm profile update image-studio --setup-file ./updated-setup.sh --json
-cm profile delete image-studio --json
+cm template list --json
+cm template show image-studio --json
+cm template update image-studio --gpu l4,t4 --idle-minutes 5 --budget 15 --json
+cm template update image-studio --setup-file ./updated-setup.sh --json
+cm template delete image-studio --json
 ```
 
 ## Running VMs & Leases
 
-1. **Start a profile with a lease and block until ready:**
+1. **Start a template with a lease and block until ready:**
    ```bash
    cm up chat-brain --wait --timeout 600 --lease my-task --ttl 3600 --initiator opencode --json
    ```
    - While a lease is active, the VM will **not** idle-shutdown.
    - If the VM is already starting, `cm wait-ready chat-brain --timeout 600 --json` blocks until the health check passes.
 
-2. **Use the local endpoint from the profile contract:**
+2. **Use the local endpoint from the template contract:**
    - OpenAI-compatible (`chat-brain`): `http://127.0.0.1:18080/v1`
    - ComfyUI (`image-studio`): `http://127.0.0.1:18188`
-   - Shell profiles: `cm ssh <profile> -- <command>`
+   - Shell templates: `cm ssh <template> -- <command>`
 
 3. **Inspect logs & status:**
    ```bash
@@ -98,7 +98,7 @@ cm profile delete image-studio --json
 | Code | Meaning |
 |---|---|
 | `0` | Success |
-| `2` | Invalid arguments or profile not found |
+| `2` | Invalid arguments or template not found |
 | `3` | Blocked by spending limits (`min_balance_cu` or `daily_limit_cu`) |
 | `4` | Timed out waiting for VM readiness (`cm wait-ready`) |
 | `5` | Daemon unreachable or Colab runtime failure |

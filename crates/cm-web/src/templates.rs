@@ -2,8 +2,8 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use cm_core::budget::{format_duration_secs, format_rate};
-use cm_core::profiles::render_profile_yaml_lines;
-use cm_core::{GpuTier, Profile, ServiceContract, ServiceKind, SessionState};
+use cm_core::templates::render_template_yaml_lines;
+use cm_core::{GpuTier, ServiceContract, ServiceKind, SessionState, Template};
 use topcoat::Result;
 use topcoat::context::{Cx, context};
 use topcoat::router::{href, page, query_params};
@@ -12,16 +12,16 @@ use topcoat::view::{View, ViewExt, view};
 
 use crate::manager::ManagerState;
 use crate::ui_home::{start_machine_proc, stop_machine_proc};
-use crate::ui_icons::{chevron, profile_icon};
+use crate::ui_icons::{chevron, template_icon};
 
 #[topcoat::router::query_params(error = bad_request)]
-pub struct ProfilesQuery {
+pub struct TemplatesQuery {
     pub id: Option<String>,
 }
 
 #[record]
 #[derive(Clone, PartialEq)]
-pub struct ProfileDraft {
+pub struct TemplateDraft {
     pub id: String,
     pub name: String,
     pub description: String,
@@ -36,15 +36,15 @@ pub struct ProfileDraft {
     pub sync_csv: String,
 }
 
-impl ProfileDraft {
-    fn from_profile(p: &Profile) -> Self {
-        let gpu_csv = p
+impl TemplateDraft {
+    fn from_template(t: &Template) -> Self {
+        let gpu_csv = t
             .gpu
             .iter()
             .map(|g| g.as_str())
             .collect::<Vec<_>>()
             .join(",");
-        let sync_csv = p
+        let sync_csv = t
             .pre_stop_sync
             .iter()
             .filter(|(_, enabled)| **enabled)
@@ -52,30 +52,30 @@ impl ProfileDraft {
             .collect::<Vec<_>>()
             .join("|");
         Self {
-            id: p.id.clone(),
-            name: p.name.clone(),
-            description: p.description.clone(),
+            id: t.id.clone(),
+            name: t.name.clone(),
+            description: t.description.clone(),
             gpu_csv,
-            idle_str: p.idle_minutes.to_string(),
-            cap_str: format!("{:.0}", p.budget_per_session),
-            service: p.contract.service.as_str().to_owned(),
-            setup: p.setup.clone(),
-            local_port: p
+            idle_str: t.idle_minutes.to_string(),
+            cap_str: format!("{:.0}", t.budget_per_session),
+            service: t.contract.service.as_str().to_owned(),
+            setup: t.setup.clone(),
+            local_port: t
                 .contract
                 .local_port
                 .map(|x| x.to_string())
                 .unwrap_or_default(),
-            vm_port: p
+            vm_port: t
                 .contract
                 .vm_port
                 .map(|x| x.to_string())
                 .unwrap_or_default(),
-            health: p.contract.health.clone().unwrap_or_default(),
+            health: t.contract.health.clone().unwrap_or_default(),
             sync_csv,
         }
     }
 
-    fn to_profile(&self, base: &Profile) -> std::result::Result<Profile, String> {
+    fn to_template(&self, base: &Template) -> std::result::Result<Template, String> {
         let gpu: Vec<GpuTier> = self
             .gpu_csv
             .split(',')
@@ -136,7 +136,7 @@ impl ProfileDraft {
             pre_stop_sync.insert(k.clone(), enabled_sync.contains(&k.as_str()));
         }
 
-        Ok(Profile {
+        Ok(Template {
             id: base.id.clone(),
             name: self.name.trim().to_owned(),
             description: self.description.trim().to_owned(),
@@ -166,33 +166,33 @@ pub async fn page(cx: &Cx) -> Result<impl View> {
     let mgr = context::<Arc<ManagerState>>(cx);
     let snap = mgr.snapshot()?;
     let selected = {
-        let query = query_params::<ProfilesQuery>(cx)?;
+        let query = query_params::<TemplatesQuery>(cx)?;
         query
             .id
             .clone()
-            .filter(|id| snap.profiles.iter().any(|p| p.profile.id == *id))
+            .filter(|id| snap.templates.iter().any(|t| t.template.id == *id))
     }
-    .or_else(|| snap.profiles.first().map(|p| p.profile.id.clone()))
+    .or_else(|| snap.templates.first().map(|t| t.template.id.clone()))
     .unwrap_or_else(|| "workbench".to_owned());
 
-    let selected_pv = snap
-        .profiles
+    let selected_tv = snap
+        .templates
         .iter()
-        .find(|p| p.profile.id == selected)
+        .find(|t| t.template.id == selected)
         .cloned()
-        .or_else(|| snap.profiles.first().cloned());
+        .or_else(|| snap.templates.first().cloned());
 
-    let Some(pv) = selected_pv else {
+    let Some(tv) = selected_tv else {
         return Ok(view! {
             <div class="card empty">
                 <p style="margin-bottom:8px;color:var(--ink);font-weight:600">
-                    "No profiles registered yet."
+                    "No templates registered yet."
                 </p>
                 <p>
-                    "Profiles (with their service contract and setup script) are created by agents via "
-                    <code>"cm profile create"</code>
+                    "Templates (with their service contract and setup script) are created by agents via "
+                    <code>"cm template create"</code>
                     " or YAML files in "
-                    <code>"~/.config/colab-manager/profiles/"</code>
+                    <code>"~/.config/colab-manager/templates/"</code>
                     ". Once created, you can inspect usage, adjust VM hardware and credit rules, and start or stop them here."
                 </p>
             </div>
@@ -200,24 +200,24 @@ pub async fn page(cx: &Cx) -> Result<impl View> {
         .boxed());
     };
 
-    let draft = signal(cx, || ProfileDraft::from_profile(&pv.profile));
+    let draft = signal(cx, || TemplateDraft::from_template(&tv.template));
     let adv_open = signal(cx, || false);
     let toast = signal(cx, || None::<String>);
 
-    let ready_min = pv.profile.typical_ready_minutes();
-    let last_label = pv
+    let ready_min = tv.template.typical_ready_minutes();
+    let last_label = tv
         .last_used_label
         .clone()
         .unwrap_or_else(|| "Never".to_owned());
-    let sync_keys: Vec<String> = pv.profile.pre_stop_sync.keys().cloned().collect();
+    let sync_keys: Vec<String> = tv.template.pre_stop_sync.keys().cloned().collect();
     let cur_toast = toast.get();
 
     Ok(view! {
         <div class="p-layout">
-            <nav class="p-list" aria-label="Profiles">
-                #[key(item.profile.id)]
-                for item in &snap.profiles {
-                    let is_cur = item.profile.id == pv.profile.id;
+            <nav class="p-list" aria-label="Templates">
+                #[key(item.template.id)]
+                for item in &snap.templates {
+                    let is_cur = item.template.id == tv.template.id;
                     let state_word = match item.active_session.as_ref().map(|s| s.state) {
                         Some(SessionState::Ready | SessionState::Idle) => "Running",
                         Some(SessionState::Creating | SessionState::Setup) => "Getting ready",
@@ -225,12 +225,12 @@ pub async fn page(cx: &Cx) -> Result<impl View> {
                         _ => "Off",
                     };
                     <a
-                        href=(href!(crate::profiles::page).query([("id", item.profile.id.as_str())]))
+                        href=(href!(crate::templates::page).query([("id", item.template.id.as_str())]))
                         aria-current=(if is_cur { "true" } else { "false" })
                     >
-                        profile_icon(icon: item.profile.icon.clone(), tint: item.profile.tint.clone())
+                        template_icon(icon: item.template.icon.clone(), tint: item.template.tint.clone())
                         <span>
-                            <b>(item.profile.name.clone())</b>
+                            <b>(item.template.name.clone())</b>
                             <small>(state_word)</small>
                         </span>
                     </a>
@@ -239,8 +239,8 @@ pub async fn page(cx: &Cx) -> Result<impl View> {
 
             <form class="card editor" onsubmit="return false">
                 editor_header(
-                    icon: pv.profile.icon.clone(),
-                    tint: pv.profile.tint.clone(),
+                    icon: tv.template.icon.clone(),
+                    tint: tv.template.tint.clone(),
                     ready_min: ready_min,
                     last_label: last_label,
                     draft: $(draft.get()),
@@ -258,7 +258,7 @@ pub async fn page(cx: &Cx) -> Result<impl View> {
                                 :value=$(draft.read().name.to_owned())
                                 @input=$(|e: Event| {
                                     let d = draft.get();
-                                    draft.set(ProfileDraft {
+                                    draft.set(TemplateDraft {
                                         id: d.id,
                                         name: e.target.value,
                                         description: d.description,
@@ -283,7 +283,7 @@ pub async fn page(cx: &Cx) -> Result<impl View> {
                                 :value=$(draft.read().description.to_owned())
                                 @input=$(|e: Event| {
                                     let d = draft.get();
-                                    draft.set(ProfileDraft {
+                                    draft.set(TemplateDraft {
                                         id: d.id,
                                         name: d.name,
                                         description: e.target.value,
@@ -330,7 +330,7 @@ pub async fn page(cx: &Cx) -> Result<impl View> {
                             :value=$(draft.read().idle_str.to_owned())
                             @input=$(|e: Event| {
                                 let d = draft.get();
-                                draft.set(ProfileDraft {
+                                draft.set(TemplateDraft {
                                     id: d.id,
                                     name: d.name,
                                     description: d.description,
@@ -359,7 +359,7 @@ pub async fn page(cx: &Cx) -> Result<impl View> {
                                 :value=$(draft.read().cap_str.to_owned())
                                 @input=$(|e: Event| {
                                     let d = draft.get();
-                                    draft.set(ProfileDraft {
+                                    draft.set(TemplateDraft {
                                         id: d.id,
                                         name: d.name,
                                         description: d.description,
@@ -413,7 +413,7 @@ pub async fn page(cx: &Cx) -> Result<impl View> {
                                 :value=$(draft.read().service.to_owned())
                                 @change=$(|e: Event| {
                                     let d = draft.get();
-                                    draft.set(ProfileDraft {
+                                    draft.set(TemplateDraft {
                                         id: d.id,
                                         name: d.name,
                                         description: d.description,
@@ -442,7 +442,7 @@ pub async fn page(cx: &Cx) -> Result<impl View> {
                                 :value=$(draft.read().setup.to_owned())
                                 @input=$(|e: Event| {
                                     let d = draft.get();
-                                    draft.set(ProfileDraft {
+                                    draft.set(TemplateDraft {
                                         id: d.id,
                                         name: d.name,
                                         description: d.description,
@@ -470,7 +470,7 @@ pub async fn page(cx: &Cx) -> Result<impl View> {
                                 :value=$(draft.read().local_port.to_owned())
                                 @input=$(|e: Event| {
                                     let d = draft.get();
-                                    draft.set(ProfileDraft {
+                                    draft.set(TemplateDraft {
                                         id: d.id,
                                         name: d.name,
                                         description: d.description,
@@ -496,7 +496,7 @@ pub async fn page(cx: &Cx) -> Result<impl View> {
                                 :value=$(draft.read().vm_port.to_owned())
                                 @input=$(|e: Event| {
                                     let d = draft.get();
-                                    draft.set(ProfileDraft {
+                                    draft.set(TemplateDraft {
                                         id: d.id,
                                         name: d.name,
                                         description: d.description,
@@ -522,7 +522,7 @@ pub async fn page(cx: &Cx) -> Result<impl View> {
                                 :value=$(draft.read().health.to_owned())
                                 @input=$(|e: Event| {
                                     let d = draft.get();
-                                    draft.set(ProfileDraft {
+                                    draft.set(TemplateDraft {
                                         id: d.id,
                                         name: d.name,
                                         description: d.description,
@@ -541,7 +541,7 @@ pub async fn page(cx: &Cx) -> Result<impl View> {
                         </div>
                     </div>
 
-                    yaml_preview(profile_id: pv.profile.id.clone(), draft: $(draft.get()))
+                    yaml_preview(template_id: tv.template.id.clone(), draft: $(draft.get()))
                 </div>
 
                 <div class="save">
@@ -549,7 +549,7 @@ pub async fn page(cx: &Cx) -> Result<impl View> {
                         type="button"
                         class="btn"
                         @click=$(async |_e| {
-                            let res = save_profile_proc(draft.get()).await;
+                            let res = save_template_proc(draft.get()).await;
                             if res.is_ok() {
                                 toast.set(Some(res.unwrap()));
                             } else {
@@ -559,26 +559,26 @@ pub async fn page(cx: &Cx) -> Result<impl View> {
                     >
                         "Save"
                     </button>
-                    if pv.active_session.is_some() {
+                    if tv.active_session.is_some() {
                         <a class="btn soft" href=(href!(crate::page))>"View on Home"</a>
-                        let pid_stop = pv.profile.id.clone();
+                        let tid_stop = tv.template.id.clone();
                         <button
                             type="button"
                             class="btn quiet-danger"
                             @click=$(async |_e| {
-                                let msg = stop_machine_proc(pid_stop.clone()).await;
+                                let msg = stop_machine_proc(tid_stop.clone()).await;
                                 toast.set(Some(msg));
                             })
                         >
                             "Turn off"
                         </button>
                     } else {
-                        let pid = pv.profile.id.clone();
+                        let tid = tv.template.id.clone();
                         <button
                             type="button"
                             class="btn soft"
                             @click=$(async |_e| {
-                                let res = start_machine_proc(pid.clone()).await;
+                                let res = start_machine_proc(tid.clone()).await;
                                 if res.is_ok() {
                                     toast.set(Some(res.unwrap()));
                                 } else {
@@ -589,7 +589,7 @@ pub async fn page(cx: &Cx) -> Result<impl View> {
                             "Start it"
                         </button>
                     }
-                    dirty_status(profile_id: pv.profile.id.clone(), draft: $(draft.get()))
+                    dirty_status(template_id: tv.template.id.clone(), draft: $(draft.get()))
                 </div>
             </form>
         </div>
@@ -618,7 +618,7 @@ async fn editor_header(
     tint: String,
     ready_min: u64,
     last_label: String,
-    draft: ProfileDraft,
+    draft: TemplateDraft,
 ) -> Result<impl View> {
     let first_gpu = draft
         .gpu_csv
@@ -633,7 +633,7 @@ async fn editor_header(
 
     Ok(view! {
         <div class="e-head">
-            profile_icon(icon: icon, tint: tint)
+            template_icon(icon: icon, tint: tint)
             <h2>(title)</h2>
         </div>
         <p class="e-summary">(draft.description)</p>
@@ -660,7 +660,7 @@ async fn editor_header(
 async fn power_picker(
     cx: &Cx,
     gpu_csv: String,
-    draft: Signal<ProfileDraft>,
+    draft: Signal<TemplateDraft>,
     toast: Signal<Option<String>>,
 ) -> Result<impl View> {
     let picked: Vec<GpuTier> = gpu_csv.split(',').filter_map(GpuTier::parse).collect();
@@ -694,7 +694,7 @@ async fn power_picker(
                                 toast.set(Some("Pick at least one machine power tier.".to_owned()));
                             } else {
                                 let d = draft.get();
-                                draft.set(ProfileDraft {
+                                draft.set(TemplateDraft {
                                     id: d.id,
                                     name: d.name,
                                     description: d.description,
@@ -728,7 +728,7 @@ async fn power_picker(
 }
 
 #[shard]
-async fn cap_hint(cx: &Cx, draft: ProfileDraft) -> Result<impl View> {
+async fn cap_hint(cx: &Cx, draft: TemplateDraft) -> Result<impl View> {
     let first = draft
         .gpu_csv
         .split(',')
@@ -748,7 +748,7 @@ async fn sync_picker(
     cx: &Cx,
     keys: Vec<String>,
     sync_csv: String,
-    draft: Signal<ProfileDraft>,
+    draft: Signal<TemplateDraft>,
 ) -> Result<impl View> {
     let enabled: Vec<String> = sync_csv
         .split('|')
@@ -779,7 +779,7 @@ async fn sync_picker(
                         checked=(is_on)
                         @change=$(|_e| {
                             let d = draft.get();
-                            draft.set(ProfileDraft {
+                            draft.set(TemplateDraft {
                                 id: d.id,
                                 name: d.name,
                                 description: d.description,
@@ -803,12 +803,12 @@ async fn sync_picker(
 }
 
 #[shard]
-async fn yaml_preview(cx: &Cx, profile_id: String, draft: ProfileDraft) -> Result<impl View> {
+async fn yaml_preview(cx: &Cx, template_id: String, draft: TemplateDraft) -> Result<impl View> {
     let mgr = context::<Arc<ManagerState>>(cx);
-    let base = mgr.get_profile(&profile_id)?;
-    let saved_lines = render_profile_yaml_lines(&base);
-    let preview_profile = draft.to_profile(&base).unwrap_or(base);
-    let now_lines = render_profile_yaml_lines(&preview_profile);
+    let base = mgr.get_template(&template_id)?;
+    let saved_lines = render_template_yaml_lines(&base);
+    let preview_template = draft.to_template(&base).unwrap_or(base);
+    let now_lines = render_template_yaml_lines(&preview_template);
 
     let yaml_plain: String = now_lines
         .iter()
@@ -831,7 +831,7 @@ async fn yaml_preview(cx: &Cx, profile_id: String, draft: ProfileDraft) -> Resul
     Ok(view! {
         <div class="f">
             <span class="f-name" style="display:flex;justify-content:space-between;max-width:none">
-                "profile.yaml"
+                "template.yaml"
                 <button
                     type="button"
                     class="link"
@@ -871,7 +871,7 @@ async fn yaml_preview(cx: &Cx, profile_id: String, draft: ProfileDraft) -> Resul
             </pre>
             <p class="hint">
                 "Agents read the same thing with "
-                <code>"cm profile show " (profile_id) " --json"</code>
+                <code>"cm template show " (template_id) " --json"</code>
                 "."
             </p>
         </div>
@@ -879,16 +879,16 @@ async fn yaml_preview(cx: &Cx, profile_id: String, draft: ProfileDraft) -> Resul
 }
 
 #[shard]
-async fn dirty_status(cx: &Cx, profile_id: String, draft: ProfileDraft) -> Result<impl View> {
+async fn dirty_status(cx: &Cx, template_id: String, draft: TemplateDraft) -> Result<impl View> {
     let mgr = context::<Arc<ManagerState>>(cx);
-    let saved = mgr.get_profile(&profile_id)?;
-    let saved_draft = ProfileDraft::from_profile(&saved);
+    let saved = mgr.get_template(&template_id)?;
+    let saved_draft = TemplateDraft::from_template(&saved);
     let dirty = saved_draft != draft;
     let is_on = mgr
         .db
         .active_sessions()?
         .into_iter()
-        .any(|s| s.profile_id == profile_id);
+        .any(|s| s.template_id == template_id);
     let text = if dirty {
         if is_on {
             "Unsaved. A machine that is on keeps its old settings."
@@ -905,17 +905,17 @@ async fn dirty_status(cx: &Cx, profile_id: String, draft: ProfileDraft) -> Resul
 }
 
 #[procedure]
-pub async fn save_profile_proc(cx: &Cx, draft: ProfileDraft) -> Result<Result<String, String>> {
+pub async fn save_template_proc(cx: &Cx, draft: TemplateDraft) -> Result<Result<String, String>> {
     let mgr = context::<Arc<ManagerState>>(cx);
-    let base = match mgr.get_profile(&draft.id) {
-        Ok(p) => p,
+    let base = match mgr.get_template(&draft.id) {
+        Ok(t) => t,
         Err(e) => return Ok(Err(e.to_string())),
     };
-    let updated = match draft.to_profile(&base) {
-        Ok(p) => p,
+    let updated = match draft.to_template(&base) {
+        Ok(t) => t,
         Err(e) => return Ok(Err(e)),
     };
-    match mgr.upsert_profile(updated) {
+    match mgr.upsert_template(updated) {
         Ok(saved) => Ok(Ok(format!("{} saved. The next start uses it.", saved.name))),
         Err(e) => Ok(Err(e.to_string())),
     }

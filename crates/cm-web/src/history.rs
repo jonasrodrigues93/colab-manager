@@ -11,7 +11,7 @@ use topcoat::runtime::{Event, procedure, shard, signal};
 use topcoat::view::{View, view};
 
 use crate::manager::ManagerState;
-use crate::ui_icons::profile_icon;
+use crate::ui_icons::template_icon;
 
 struct BarRect {
     x: String,
@@ -35,8 +35,8 @@ pub async fn page(cx: &Cx) -> Result<impl View> {
     let toast = signal(cx, || None::<String>);
 
     let month_name = Utc::now().format("%B").to_string();
-    let max_profile_spend = hist
-        .profile_summaries
+    let max_template_spend = hist
+        .template_summaries
         .iter()
         .map(|s| s.spent_cu)
         .fold(0.0_f64, f64::max)
@@ -105,23 +105,23 @@ pub async fn page(cx: &Cx) -> Result<impl View> {
 
             <div class="sec"><h2>"Where it went"</h2></div>
             <div class="card share">
-                if hist.profile_summaries.is_empty() {
-                    <div class="empty">"No profiles configured yet."</div>
+                if hist.template_summaries.is_empty() {
+                    <div class="empty">"No templates configured yet."</div>
                 } else {
-                    #[key(row.profile_id)]
-                    for row in &hist.profile_summaries {
-                        let pv_icon = snap
-                            .profiles
+                    #[key(row.template_id)]
+                    for row in &hist.template_summaries {
+                        let tv_icon = snap
+                            .templates
                             .iter()
-                            .find(|pv| pv.profile.id == row.profile_id)
-                            .map(|pv| pv.profile.icon.clone())
+                            .find(|tv| tv.template.id == row.template_id)
+                            .map(|tv| tv.template.icon.clone())
                             .unwrap_or_else(|| "term".to_owned());
                         let fill_color = tint_css_var(&row.tint);
-                        let pct = ((row.spent_cu / max_profile_spend) * 100.0).clamp(0.0, 100.0);
+                        let pct = ((row.spent_cu / max_template_spend) * 100.0).clamp(0.0, 100.0);
                         <div class="share-row">
-                            profile_icon(icon: pv_icon, tint: row.tint.clone())
+                            template_icon(icon: tv_icon, tint: row.tint.clone())
                             <div>
-                                <b>(row.profile_name.clone())</b>
+                                <b>(row.template_name.clone())</b>
                                 <small>
                                     (row.sessions_count)
                                     " sessions, "
@@ -253,7 +253,7 @@ async fn history_chart(
 ) -> Result<impl View> {
     let mgr = context::<Arc<ManagerState>>(cx);
     let hist = mgr.history_snapshot()?;
-    let profiles = mgr.list_profiles()?;
+    let templates = mgr.list_templates()?;
     let now = Utc::now();
 
     let mut day_totals: BTreeMap<String, Vec<(String, f64)>> = BTreeMap::new();
@@ -263,9 +263,9 @@ async fn history_chart(
             .to_string();
         day_totals.insert(day, Vec::new());
     }
-    for row in &hist.daily_by_profile {
+    for row in &hist.daily_by_template {
         if let Some(vec) = day_totals.get_mut(&row.day) {
-            vec.push((row.profile_id.clone(), row.spent_cu));
+            vec.push((row.template_id.clone(), row.spent_cu));
         }
     }
 
@@ -296,14 +296,14 @@ async fn history_chart(
         let total: f64 = parts.iter().map(|(_, v)| *v).sum();
         if total > 0.0 {
             let mut acc = 0.0;
-            for (pid, val) in parts {
+            for (tid, val) in parts {
                 if *val > 0.0 {
                     let seg_h = (*val / max_day_spend) * h;
                     let y = h - ((acc + *val) / max_day_spend) * h;
-                    let tint = profiles
+                    let tint = templates
                         .iter()
-                        .find(|p| p.id == *pid)
-                        .map(|p| p.tint.as_str())
+                        .find(|t| t.id == *tid)
+                        .map(|t| t.tint.as_str())
                         .unwrap_or("sage");
                     rects.push(BarRect {
                         x: format!("{x:.1}"),
@@ -366,10 +366,10 @@ async fn history_chart(
                     <text x="800" y="210" text-anchor="end">"Today"</text>
                 </svg>
                 <div class="legend">
-                    for p in &profiles {
+                    for t in &templates {
                         <span>
-                            <i style=(format!("background:{}", tint_css_var(&p.tint)))></i>
-                            (p.name.clone())
+                            <i style=(format!("background:{}", tint_css_var(&t.tint)))></i>
+                            (t.name.clone())
                         </span>
                     }
                 </div>
