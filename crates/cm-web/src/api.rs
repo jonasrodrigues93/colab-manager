@@ -1,5 +1,6 @@
 use std::sync::Arc;
 
+use cm_core::secrets::SecretInfo;
 use cm_core::templates::ScriptKind;
 use cm_core::{
     CmError, EventKind, HistorySnapshot, Lease, SessionRecord, SpendingLimits, StatusSnapshot,
@@ -21,6 +22,7 @@ use crate::manager::ManagerState;
 
 path_param!(id);
 path_param!(kind);
+path_param!(name);
 
 #[derive(Debug, Serialize)]
 pub struct ApiErrorBody {
@@ -37,6 +39,7 @@ fn api_err(err: CmError) -> topcoat::Error {
         | CmError::Validation(msg)
         | CmError::TemplateAlreadyExists(msg)
         | CmError::SessionAlreadyActive(msg) => bad_request(msg).into(),
+        CmError::SecretNotFound(name) => bad_request(format!("missing secret '{name}'")).into(),
         CmError::BudgetBlocked(msg) => bad_request(format!("BUDGET_BLOCKED: {msg}")).into(),
         other => other.into(),
     }
@@ -223,6 +226,54 @@ pub async fn put_template_script(
         kind: sk.as_str().to_owned(),
         content: Some(req.content),
     }))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct SetSecretRequest {
+    pub value: String,
+}
+
+#[route(GET "/api/v1/secrets")]
+pub async fn list_secrets(cx: &Cx) -> Result<Json<Vec<SecretInfo>>> {
+    let mgr = context::<Arc<ManagerState>>(cx);
+    let list = mgr.list_secrets().map_err(api_err)?;
+    Ok(Json(list))
+}
+
+#[route(PUT "/api/v1/secrets/{name}")]
+pub async fn put_secret(cx: &Cx, Json(req): Json<SetSecretRequest>) -> Result<Response> {
+    let mgr = context::<Arc<ManagerState>>(cx);
+    let sec_name = name(cx);
+    match mgr.set_secret(sec_name, &req.value) {
+        Ok(()) => Ok(Response::builder()
+            .status(StatusCode::NO_CONTENT)
+            .body(Body::empty())?),
+        Err(CmError::Validation(msg)) => {
+            json_error_response(StatusCode::BAD_REQUEST, "VALIDATION", msg)
+        }
+        Err(CmError::Keyring(msg)) => {
+            json_error_response(StatusCode::INTERNAL_SERVER_ERROR, "KEYRING_ERROR", msg)
+        }
+        Err(e) => Err(api_err(e)),
+    }
+}
+
+#[route(DELETE "/api/v1/secrets/{name}")]
+pub async fn delete_secret(cx: &Cx) -> Result<Response> {
+    let mgr = context::<Arc<ManagerState>>(cx);
+    let sec_name = name(cx);
+    match mgr.delete_secret(sec_name) {
+        Ok(()) => Ok(Response::builder()
+            .status(StatusCode::NO_CONTENT)
+            .body(Body::empty())?),
+        Err(CmError::Validation(msg)) => {
+            json_error_response(StatusCode::BAD_REQUEST, "VALIDATION", msg)
+        }
+        Err(CmError::Keyring(msg)) => {
+            json_error_response(StatusCode::INTERNAL_SERVER_ERROR, "KEYRING_ERROR", msg)
+        }
+        Err(e) => Err(api_err(e)),
+    }
 }
 
 #[route(POST "/api/v1/sessions/{id}/up")]

@@ -29,6 +29,7 @@ pub struct TemplateDraft {
     pub cap_str: String,
     pub install_timeout_str: String,
     pub user_folders_text: String,
+    pub secrets_csv: String,
     pub install_sh: String,
     pub start_sh: String,
     pub service: String,
@@ -54,6 +55,7 @@ impl TemplateDraft {
             cap_str: format!("{:.0}", t.budget_per_session),
             install_timeout_str: t.install_timeout_secs.to_string(),
             user_folders_text: t.user_folders.join("\n"),
+            secrets_csv: t.secrets.join(","),
             install_sh,
             start_sh,
             service: t.contract.service.as_str().to_owned(),
@@ -113,6 +115,14 @@ impl TemplateDraft {
             .collect();
         validate_user_folders(&user_folders).map_err(|e| e.to_string())?;
 
+        let secrets: Vec<String> = self
+            .secrets_csv
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .collect();
+
         let service = ServiceKind::parse(&self.service).unwrap_or(ServiceKind::Shell);
         let local_port = if self.local_port.trim().is_empty() {
             None
@@ -149,6 +159,7 @@ impl TemplateDraft {
             hardware,
             high_mem: base.high_mem,
             user_folders,
+            secrets,
             contract: ServiceContract {
                 service,
                 local_port,
@@ -167,6 +178,12 @@ impl TemplateDraft {
 pub async fn page(cx: &Cx) -> Result<impl View> {
     let mgr = context::<Arc<ManagerState>>(cx);
     let snap = mgr.snapshot()?;
+    let available_secrets: Vec<String> = mgr
+        .list_secrets()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|s| s.name)
+        .collect();
     let selected = {
         let query = query_params::<TemplatesQuery>(cx)?;
         query
@@ -281,6 +298,7 @@ pub async fn page(cx: &Cx) -> Result<impl View> {
                                         cap_str: d.cap_str,
                                         install_timeout_str: d.install_timeout_str,
                                         user_folders_text: d.user_folders_text,
+                                        secrets_csv: d.secrets_csv,
                                         install_sh: d.install_sh,
                                         start_sh: d.start_sh,
                                         service: d.service,
@@ -308,6 +326,7 @@ pub async fn page(cx: &Cx) -> Result<impl View> {
                                         cap_str: d.cap_str,
                                         install_timeout_str: d.install_timeout_str,
                                         user_folders_text: d.user_folders_text,
+                                        secrets_csv: d.secrets_csv,
                                         install_sh: d.install_sh,
                                         start_sh: d.start_sh,
                                         service: d.service,
@@ -357,6 +376,7 @@ pub async fn page(cx: &Cx) -> Result<impl View> {
                                     cap_str: d.cap_str,
                                     install_timeout_str: d.install_timeout_str,
                                     user_folders_text: d.user_folders_text,
+                                    secrets_csv: d.secrets_csv,
                                     install_sh: d.install_sh,
                                     start_sh: d.start_sh,
                                     service: d.service,
@@ -388,6 +408,7 @@ pub async fn page(cx: &Cx) -> Result<impl View> {
                                         cap_str: e.target.value,
                                         install_timeout_str: d.install_timeout_str,
                                         user_folders_text: d.user_folders_text,
+                                        secrets_csv: d.secrets_csv,
                                         install_sh: d.install_sh,
                                         start_sh: d.start_sh,
                                         service: d.service,
@@ -431,6 +452,7 @@ pub async fn page(cx: &Cx) -> Result<impl View> {
                                     cap_str: d.cap_str,
                                     install_timeout_str: d.install_timeout_str,
                                     user_folders_text: e.target.value,
+                                    secrets_csv: d.secrets_csv,
                                     install_sh: d.install_sh,
                                     start_sh: d.start_sh,
                                     service: d.service,
@@ -441,6 +463,16 @@ pub async fn page(cx: &Cx) -> Result<impl View> {
                             })
                         ></textarea>
                     </div>
+                </div>
+
+                <div class="group">
+                    <h3>"Secrets"</h3>
+                    <p>"Keyring secrets injected as environment variables into install.sh and start.sh. Manage secret values in History."</p>
+                    secrets_picker(
+                        available: available_secrets,
+                        secrets_csv: $(draft.read().secrets_csv.to_owned()),
+                        draft: draft.clone(),
+                    )
                 </div>
 
                 <div class="group">
@@ -465,6 +497,7 @@ pub async fn page(cx: &Cx) -> Result<impl View> {
                                     cap_str: d.cap_str,
                                     install_timeout_str: d.install_timeout_str,
                                     user_folders_text: d.user_folders_text,
+                                    secrets_csv: d.secrets_csv,
                                     install_sh: e.target.value,
                                     start_sh: d.start_sh,
                                     service: d.service,
@@ -494,6 +527,7 @@ pub async fn page(cx: &Cx) -> Result<impl View> {
                                     cap_str: d.cap_str,
                                     install_timeout_str: d.install_timeout_str,
                                     user_folders_text: d.user_folders_text,
+                                    secrets_csv: d.secrets_csv,
                                     install_sh: d.install_sh,
                                     start_sh: e.target.value,
                                     service: d.service,
@@ -536,6 +570,7 @@ pub async fn page(cx: &Cx) -> Result<impl View> {
                                         cap_str: d.cap_str,
                                         install_timeout_str: d.install_timeout_str,
                                         user_folders_text: d.user_folders_text,
+                                        secrets_csv: d.secrets_csv,
                                         install_sh: d.install_sh,
                                         start_sh: d.start_sh,
                                         service: e.target.value,
@@ -570,6 +605,7 @@ pub async fn page(cx: &Cx) -> Result<impl View> {
                                         cap_str: d.cap_str,
                                         install_timeout_str: e.target.value,
                                         user_folders_text: d.user_folders_text,
+                                        secrets_csv: d.secrets_csv,
                                         install_sh: d.install_sh,
                                         start_sh: d.start_sh,
                                         service: d.service,
@@ -600,6 +636,7 @@ pub async fn page(cx: &Cx) -> Result<impl View> {
                                         cap_str: d.cap_str,
                                         install_timeout_str: d.install_timeout_str,
                                         user_folders_text: d.user_folders_text,
+                                        secrets_csv: d.secrets_csv,
                                         install_sh: d.install_sh,
                                         start_sh: d.start_sh,
                                         service: d.service,
@@ -628,6 +665,7 @@ pub async fn page(cx: &Cx) -> Result<impl View> {
                                         cap_str: d.cap_str,
                                         install_timeout_str: d.install_timeout_str,
                                         user_folders_text: d.user_folders_text,
+                                        secrets_csv: d.secrets_csv,
                                         install_sh: d.install_sh,
                                         start_sh: d.start_sh,
                                         service: d.service,
@@ -656,6 +694,7 @@ pub async fn page(cx: &Cx) -> Result<impl View> {
                                         cap_str: d.cap_str,
                                         install_timeout_str: d.install_timeout_str,
                                         user_folders_text: d.user_folders_text,
+                                        secrets_csv: d.secrets_csv,
                                         install_sh: d.install_sh,
                                         start_sh: d.start_sh,
                                         service: d.service,
@@ -856,6 +895,7 @@ async fn hardware_picker(
                                     cap_str: d.cap_str,
                                     install_timeout_str: d.install_timeout_str,
                                     user_folders_text: d.user_folders_text,
+                                    secrets_csv: d.secrets_csv,
                                     install_sh: d.install_sh,
                                     start_sh: d.start_sh,
                                     service: d.service,
@@ -879,6 +919,73 @@ async fn hardware_picker(
         <p class="f hint" style="margin-top:10px">
             "With " (first.friendly_label().to_lowercase()) ", 200 credits last about " (hours_200) " hours."
         </p>
+    })
+}
+
+#[shard]
+async fn secrets_picker(
+    cx: &Cx,
+    available: Vec<String>,
+    secrets_csv: String,
+    draft: Signal<TemplateDraft>,
+) -> Result<impl View> {
+    let picked: Vec<String> = secrets_csv
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .collect();
+
+    Ok(view! {
+        if available.is_empty() {
+            <p class="hint">"No secrets configured yet. Add secrets in History -> Secrets or via `cm secret set NAME`."</p>
+        } else {
+            <div class="checks">
+                #[key(sec)]
+                for sec in &available {
+                    let is_on = picked.contains(sec);
+                    let next_csv = if is_on {
+                        picked
+                            .iter()
+                            .filter(|x| *x != sec)
+                            .cloned()
+                            .collect::<Vec<_>>()
+                            .join(",")
+                    } else {
+                        let mut next = picked.clone();
+                        next.push(sec.clone());
+                        next.join(",")
+                    };
+                    <label>
+                        <input
+                            type="checkbox"
+                            checked=(is_on)
+                            @change=$(|_e| {
+                                let d = draft.get();
+                                draft.set(TemplateDraft {
+                                    id: d.id,
+                                    name: d.name,
+                                    description: d.description,
+                                    hardware_csv: d.hardware_csv,
+                                    idle_str: d.idle_str,
+                                    cap_str: d.cap_str,
+                                    install_timeout_str: d.install_timeout_str,
+                                    user_folders_text: d.user_folders_text,
+                                    secrets_csv: next_csv.clone(),
+                                    install_sh: d.install_sh,
+                                    start_sh: d.start_sh,
+                                    service: d.service,
+                                    local_port: d.local_port,
+                                    vm_port: d.vm_port,
+                                    health: d.health,
+                                });
+                            })
+                        >
+                        (sec.clone())
+                    </label>
+                }
+            </div>
+        }
     })
 }
 

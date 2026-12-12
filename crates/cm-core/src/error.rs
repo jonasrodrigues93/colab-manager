@@ -23,6 +23,12 @@ pub enum CmError {
     #[error("not found: {0}")]
     NotFound(String),
 
+    #[error("secret '{0}' not found")]
+    SecretNotFound(String),
+
+    #[error("keyring error: {0}")]
+    Keyring(String),
+
     #[error("budget guard blocked start: {0}")]
     BudgetBlocked(String),
 

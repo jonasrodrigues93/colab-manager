@@ -1,8 +1,10 @@
+use std::io::{IsTerminal, Read};
 use std::process::{ExitCode, Stdio};
 use std::time::{Duration, Instant};
 
 use clap::{Parser, Subcommand};
 use cm_core::budget::{format_duration_secs, format_rate};
+use cm_core::secrets::SecretInfo;
 use cm_core::{
     AppPaths, GpuTier, Lease, ServiceContract, ServiceKind, SessionRecord, SessionState,
     SpendingLimits, StatusSnapshot, Template, TemplateView,
@@ -105,6 +107,11 @@ enum Commands {
         #[command(subcommand)]
         action: Box<TemplateAction>,
     },
+    /// Manage secrets stored in the OS keyring
+    Secret {
+        #[command(subcommand)]
+        action: SecretAction,
+    },
     /// Manage leases held by agents
     Lease {
         #[command(subcommand)]
@@ -174,6 +181,9 @@ enum TemplateAction {
         /// User folder under /content/ to back up between sessions (repeatable)
         #[arg(long = "user-folder")]
         user_folder: Vec<String>,
+        /// Secret name to inject into install.sh and start.sh (repeatable)
+        #[arg(long = "secret")]
+        secret: Vec<String>,
         #[arg(long, default_value = "shell")]
         service: String,
         #[arg(long)]
@@ -210,6 +220,9 @@ enum TemplateAction {
         /// Replace the user_folders list (repeatable)
         #[arg(long = "user-folder")]
         user_folder: Vec<String>,
+        /// Replace the secrets list (repeatable)
+        #[arg(long = "secret")]
+        secret: Vec<String>,
         #[arg(long)]
         service: Option<String>,
         #[arg(long)]
@@ -234,6 +247,16 @@ enum TemplateAction {
     Delete {
         id: String,
     },
+}
+
+#[derive(Debug, Subcommand)]
+enum SecretAction {
+    /// Store or update a secret in the OS keyring (reads value from stdin)
+    Set { name: String },
+    /// List secret names and templates using them
+    List,
+    /// Remove a secret from the OS keyring
+    Delete { name: String },
 }
 
 #[derive(Debug, Subcommand)]
@@ -722,6 +745,7 @@ async fn run(cli: Cli) -> Result<u8, CliFailure> {
                 hardware,
                 high_mem,
                 user_folder,
+                secret,
                 service,
                 local_port,
                 vm_port,
@@ -767,6 +791,7 @@ async fn run(cli: Cli) -> Result<u8, CliFailure> {
                         hardware: hw,
                         high_mem,
                         user_folders: user_folder,
+                        secrets: secret,
                         contract: ServiceContract {
                             service: svc,
                             local_port,
@@ -829,6 +854,7 @@ async fn run(cli: Cli) -> Result<u8, CliFailure> {
                 hardware,
                 high_mem,
                 user_folder,
+                secret,
                 service,
                 local_port,
                 vm_port,
@@ -876,6 +902,9 @@ async fn run(cli: Cli) -> Result<u8, CliFailure> {
                 }
                 if !user_folder.is_empty() {
                     tpl.user_folders = user_folder;
+                }
+                if !secret.is_empty() {
+                    tpl.secrets = secret;
                 }
                 if let Some(v) = service {
                     tpl.contract.service = ServiceKind::parse(&v)
@@ -941,6 +970,77 @@ async fn run(cli: Cli) -> Result<u8, CliFailure> {
                     print_json(&val);
                 } else {
                     println!("deleted template '{id}'");
+                }
+                Ok(EXIT_OK)
+            }
+        },
+
+        Commands::Secret { action } => match action {
+            SecretAction::Set { name } => {
+                ensure_daemon_running(&http, &base_url, &paths).await?;
+                let value = if std::io::stdin().is_terminal() {
+                    rpassword::prompt_password("Secret value: ")
+                        .map_err(|e| CliFailure::runtime(format!("failed reading secret: {e}")))?
+                } else {
+                    let mut buf = String::new();
+                    std::io::stdin()
+                        .read_to_string(&mut buf)
+                        .map_err(|e| CliFailure::runtime(format!("failed reading stdin: {e}")))?;
+                    buf.trim_end_matches(&['\r', '\n'][..]).to_owned()
+                };
+                if value.is_empty() {
+                    return Err(CliFailure::usage("secret value must not be empty"));
+                }
+                let resp = http
+                    .put(format!("{base_url}/api/v1/secrets/{name}"))
+                    .json(&json!({ "value": value }))
+                    .send()
+                    .await
+                    .map_err(|e| CliFailure::runtime(e.to_string()))?;
+                decode_empty_response(resp).await?;
+                if cli.json {
+                    print_json(&json!({ "ok": true, "name": name }));
+                } else {
+                    println!("saved secret '{name}'");
+                }
+                Ok(EXIT_OK)
+            }
+            SecretAction::List => {
+                ensure_daemon_running(&http, &base_url, &paths).await?;
+                let resp = http
+                    .get(format!("{base_url}/api/v1/secrets"))
+                    .send()
+                    .await
+                    .map_err(|e| CliFailure::runtime(e.to_string()))?;
+                let list: Vec<SecretInfo> = decode_response(resp).await?;
+                if cli.json {
+                    print_json(&list);
+                } else if list.is_empty() {
+                    println!("no secrets stored");
+                } else {
+                    for s in list {
+                        let used = if s.used_by.is_empty() {
+                            "unused".to_owned()
+                        } else {
+                            s.used_by.join(",")
+                        };
+                        println!("{:<24} used_by={used}", s.name);
+                    }
+                }
+                Ok(EXIT_OK)
+            }
+            SecretAction::Delete { name } => {
+                ensure_daemon_running(&http, &base_url, &paths).await?;
+                let resp = http
+                    .delete(format!("{base_url}/api/v1/secrets/{name}"))
+                    .send()
+                    .await
+                    .map_err(|e| CliFailure::runtime(e.to_string()))?;
+                decode_empty_response(resp).await?;
+                if cli.json {
+                    print_json(&json!({ "ok": true, "deleted": name }));
+                } else {
+                    println!("deleted secret '{name}'");
                 }
                 Ok(EXIT_OK)
             }
@@ -1302,6 +1402,24 @@ async fn wait_until_ready(
         }
         tokio::time::sleep(Duration::from_secs(1)).await;
     }
+}
+
+async fn decode_empty_response(resp: reqwest::Response) -> Result<(), CliFailure> {
+    let status = resp.status();
+    let text = resp
+        .text()
+        .await
+        .map_err(|e| CliFailure::runtime(e.to_string()))?;
+    if status.is_success() {
+        return Ok(());
+    }
+    if status == StatusCode::PAYMENT_REQUIRED || text.contains("BUDGET_BLOCKED") {
+        return Err(CliFailure::budget(text));
+    }
+    if status == StatusCode::BAD_REQUEST || status == StatusCode::NOT_FOUND {
+        return Err(CliFailure::usage(text));
+    }
+    Err(CliFailure::runtime(format!("HTTP {status}: {text}")))
 }
 
 async fn decode_response<T: serde::de::DeserializeOwned>(

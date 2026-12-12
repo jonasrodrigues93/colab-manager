@@ -778,3 +778,132 @@ async fn pull_file_and_dir_and_updates_activity() {
     handle.abort();
     let _ = std::fs::remove_dir_all(root);
 }
+
+#[tokio::test]
+async fn secrets_validation_injection_and_redaction() {
+    cm_core::secrets::install_in_memory_keyring();
+
+    let mock = MockColabClient::default();
+    let mock_state = mock.state.clone();
+    let (root, base_url, state, handle) = spawn_test_server(mock).await;
+    let client = reqwest::Client::new();
+
+    // Create template requiring HF_TOKEN
+    let tpl = serde_json::json!({
+        "id": "sec-tpl",
+        "name": "Secret Template",
+        "description": "Uses HF_TOKEN",
+        "hardware": ["cpu"],
+        "secrets": ["HF_TOKEN"],
+        "contract": { "service": "shell", "local_port": null, "vm_port": null, "health": null },
+        "idle_minutes": 10,
+        "budget_per_session": 5.0
+    });
+    assert_eq!(
+        client
+            .post(format!("{base_url}/api/v1/templates"))
+            .json(&tpl)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    assert_eq!(
+        client
+            .put(format!("{base_url}/api/v1/templates/sec-tpl/scripts/install"))
+            .json(&serde_json::json!({ "content": "#!/usr/bin/env bash\necho token=$HF_TOKEN\n" }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+
+    // 1. Start with missing secret fails immediately before creating VM
+    let missing_resp = client
+        .post(format!("{base_url}/api/v1/sessions/sec-tpl/up"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(missing_resp.status(), 400);
+    assert!(state.db.active_sessions().unwrap().is_empty());
+    assert!(mock_state.lock().unwrap().active.is_empty());
+
+    // 2. Store secret via API (204) and list via GET (200)
+    let put_resp = client
+        .put(format!("{base_url}/api/v1/secrets/HF_TOKEN"))
+        .json(&serde_json::json!({ "value": "secret_abc123" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(put_resp.status(), 204);
+
+    let list_resp: serde_json::Value = client
+        .get(format!("{base_url}/api/v1/secrets"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(list_resp[0]["name"], "HF_TOKEN");
+    assert_eq!(list_resp[0]["used_by"][0], "sec-tpl");
+    assert!(!list_resp.to_string().contains("secret_abc123"));
+
+    // 3. Start succeeds, uploads secrets.env, and redacts secret value in logs
+    mock_state
+        .lock()
+        .unwrap()
+        .bash_outputs
+        .push_back(Ok("ok\n".to_owned())); // chmod 600
+    mock_state
+        .lock()
+        .unwrap()
+        .bash_outputs
+        .push_back(Ok("__CM_EXIT=0\ntoken=secret_abc123\n".to_owned()));
+    assert_eq!(
+        client
+            .post(format!("{base_url}/api/v1/sessions/sec-tpl/up"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    for _ in 0..40 {
+        if state
+            .db
+            .active_sessions()
+            .unwrap()
+            .iter()
+            .any(|s| s.template_id == "sec-tpl" && s.state == SessionState::Ready)
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    assert!(
+        mock_state
+            .lock()
+            .unwrap()
+            .recorded_uploads
+            .iter()
+            .any(|(_, rel)| rel == "content/cm/secrets.env")
+    );
+    let logs = state.recent_logs("sec-tpl", 50);
+    assert!(logs.iter().any(|l| l.contains("token=***")));
+    assert!(!logs.iter().any(|l| l.contains("secret_abc123")));
+
+    // 4. Delete secret -> 204
+    let del_resp = client
+        .delete(format!("{base_url}/api/v1/secrets/HF_TOKEN"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(del_resp.status(), 204);
+
+    handle.abort();
+    let _ = std::fs::remove_dir_all(root);
+}

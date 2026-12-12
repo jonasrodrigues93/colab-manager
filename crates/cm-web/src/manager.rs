@@ -10,6 +10,9 @@ use cm_colab::{AuthMode, AuthStatus, ColabClient, PendingOAuthLogin};
 use cm_core::budget::{
     accrue_cost, check_start_allowed, forecast_hours, format_duration_secs, session_budget_exceeded,
 };
+use cm_core::secrets::{
+    SecretInfo, delete_secret, format_secrets_env, get_secret, list_secrets, redact, set_secret,
+};
 use cm_core::templates::{
     ScriptKind, delete_template, load_all_templates, load_template, read_script, save_template,
     validate_template_id, write_script,
@@ -212,6 +215,23 @@ impl ManagerState {
         Ok(limits)
     }
 
+    pub fn list_secrets(&self) -> Result<Vec<SecretInfo>> {
+        let templates = self.list_templates()?;
+        list_secrets(&self.paths.config_dir, &templates)
+    }
+
+    pub fn set_secret(&self, name: &str, value: &str) -> Result<()> {
+        set_secret(&self.paths.config_dir, name, value)?;
+        self.notify_ui();
+        Ok(())
+    }
+
+    pub fn delete_secret(&self, name: &str) -> Result<()> {
+        delete_secret(&self.paths.config_dir, name)?;
+        self.notify_ui();
+        Ok(())
+    }
+
     pub fn snapshot(&self) -> Result<StatusSnapshot> {
         let now = Utc::now();
         let templates = self.list_templates()?;
@@ -347,6 +367,13 @@ impl ManagerState {
         let balance = self.db.latest_usage_sample()?.map(|u| u.balance_cu);
         check_start_allowed(balance, today_spent, limits)?;
 
+        let mut resolved_secrets: Vec<(String, String)> =
+            Vec::with_capacity(template.secrets.len());
+        for sec_name in &template.secrets {
+            let val = get_secret(sec_name)?;
+            resolved_secrets.push((sec_name.clone(), val));
+        }
+
         let now = Utc::now();
         let session_id = uuid::Uuid::new_v4().to_string();
         let colab_session_name = format!("cm-{template_id}");
@@ -418,7 +445,7 @@ impl ManagerState {
         let sess_clone = session.clone();
         tokio::spawn(async move {
             state
-                .run_setup_pipeline(tpl_clone, sess_clone, no_restore)
+                .run_setup_pipeline(tpl_clone, sess_clone, no_restore, resolved_secrets)
                 .await;
         });
 
@@ -430,7 +457,10 @@ impl ManagerState {
         template: Template,
         mut session: SessionRecord,
         no_restore: bool,
+        resolved_secrets: Vec<(String, String)>,
     ) {
+        let secret_values: Vec<String> = resolved_secrets.iter().map(|(_, v)| v.clone()).collect();
+        let has_secrets = !resolved_secrets.is_empty();
         // Phase 0: Allocation with GPU fallback list
         let p0_start = Utc::now();
         let mut allocated: Option<(GpuTier, String)> = None;
@@ -528,6 +558,18 @@ impl ManagerState {
             return;
         }
 
+        if has_secrets {
+            self.append_log(&template.id, "injecting template secrets");
+            if let Err(e) = self
+                .upload_secrets(&session.colab_session_name, &resolved_secrets)
+                .await
+            {
+                let msg = redact(&format!("secret injection failed: {e}"), &secret_values);
+                self.fail_session(&mut session, &template, msg).await;
+                return;
+            }
+        }
+
         // Phase 1: Install
         let p1_start = Utc::now();
         match self.read_script(&template.id, ScriptKind::Install) {
@@ -540,11 +582,13 @@ impl ManagerState {
                         "install",
                         &script,
                         Duration::from_secs(template.install_timeout_secs),
+                        has_secrets,
+                        &secret_values,
                     )
                     .await
                 {
-                    self.fail_session(&mut session, &template, e.to_string())
-                        .await;
+                    let msg = redact(&e.to_string(), &secret_values);
+                    self.fail_session(&mut session, &template, msg).await;
                     return;
                 }
             }
@@ -606,11 +650,13 @@ impl ManagerState {
                         "start",
                         &script,
                         Duration::from_secs(120),
+                        has_secrets,
+                        &secret_values,
                     )
                     .await
                 {
-                    self.fail_session(&mut session, &template, e.to_string())
-                        .await;
+                    let msg = redact(&e.to_string(), &secret_values);
+                    self.fail_session(&mut session, &template, msg).await;
                     return;
                 }
             }
@@ -732,6 +778,37 @@ impl ManagerState {
         self.notify_ui();
     }
 
+    async fn upload_secrets(&self, session: &str, pairs: &[(String, String)]) -> Result<()> {
+        let env_body = format_secrets_env(pairs);
+        let tmp_path =
+            std::env::temp_dir().join(format!("cm-secrets-{}.env", uuid::Uuid::new_v4()));
+        {
+            use std::io::Write;
+            let mut opts = std::fs::OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            let mut f = opts.open(&tmp_path)?;
+            f.write_all(env_body.as_bytes())?;
+        }
+
+        let upload_res = self
+            .colab
+            .upload_file(session, &tmp_path, "content/cm/secrets.env")
+            .await;
+        let _ = std::fs::remove_file(&tmp_path);
+        upload_res?;
+
+        self.colab
+            .exec_bash(session, "chmod 600 /content/cm/secrets.env")
+            .await?;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
     async fn run_script(
         &self,
         template_id: &str,
@@ -739,6 +816,8 @@ impl ManagerState {
         name: &str,
         body: &str,
         timeout: Duration,
+        has_secrets: bool,
+        secret_values: &[String],
     ) -> Result<()> {
         if body
             .lines()
@@ -749,18 +828,27 @@ impl ManagerState {
             )));
         }
 
+        let exec_line = if has_secrets {
+            format!(
+                "( set -a; . /content/cm/secrets.env; set +a; /content/cm/{name}.sh ) > /content/cm/{name}.log 2>&1"
+            )
+        } else {
+            format!("/content/cm/{name}.sh > /content/cm/{name}.log 2>&1")
+        };
         let wrapper = format!(
-            "cat > /content/cm/{name}.sh <<'__CM_EOF__'\n{body}\n__CM_EOF__\nchmod +x /content/cm/{name}.sh\nset +e\n/content/cm/{name}.sh > /content/cm/{name}.log 2>&1\necho \"__CM_EXIT=$?\"\ntail -n 50 /content/cm/{name}.log"
+            "cat > /content/cm/{name}.sh <<'__CM_EOF__'\n{body}\n__CM_EOF__\nchmod +x /content/cm/{name}.sh\nset +e\n{exec_line}\necho \"__CM_EXIT=$?\"\ntail -n 50 /content/cm/{name}.log"
         );
         let raw = self
             .colab
             .exec_bash_timeout(session, &wrapper, timeout)
-            .await?;
+            .await
+            .map_err(|e| CmError::Colab(redact(&e.to_string(), secret_values)))?;
         let (res, tail_lines) = parse_script_output(name, &raw);
         for line in tail_lines {
-            self.append_log(template_id, format!("{name}: {line}"));
+            let safe_line = redact(&line, secret_values);
+            self.append_log(template_id, format!("{name}: {safe_line}"));
         }
-        res
+        res.map_err(|e| CmError::Colab(redact(&e.to_string(), secret_values)))
     }
 
     pub fn template_lock(&self, template_id: &str) -> Arc<tokio::sync::Mutex<()>> {
@@ -1875,6 +1963,8 @@ mod tests {
                 "install",
                 "echo hi\n__CM_EOF__\necho bye\n",
                 Duration::from_secs(60),
+                false,
+                &[],
             )
             .await
             .unwrap_err();

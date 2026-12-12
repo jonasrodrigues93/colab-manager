@@ -5,6 +5,7 @@ use tracing::warn;
 
 use crate::error::{CmError, Result};
 use crate::models::{GpuTier, ServiceContract, ServiceKind, Template};
+use crate::secrets::validate_secret_name;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -141,6 +142,9 @@ pub fn validate_template(template: &Template) -> Result<()> {
         )));
     }
     validate_user_folders(&template.user_folders)?;
+    for secret in &template.secrets {
+        validate_secret_name(secret)?;
+    }
     Ok(())
 }
 
@@ -290,6 +294,7 @@ pub fn render_template_yaml_lines(template: &Template) -> Vec<(String, Option<St
         .collect::<Vec<_>>()
         .join(", ");
     let folders = template.user_folders.join(", ");
+    let secrets = template.secrets.join(", ");
 
     vec![
         ("id".into(), Some(template.id.clone())),
@@ -297,6 +302,7 @@ pub fn render_template_yaml_lines(template: &Template) -> Vec<(String, Option<St
         ("description".into(), Some(template.description.clone())),
         ("hardware".into(), Some(format!("[{hardware}]"))),
         ("user_folders".into(), Some(format!("[{folders}]"))),
+        ("secrets".into(), Some(format!("[{secrets}]"))),
         ("contract:".into(), None),
         (
             "  service".into(),
@@ -365,6 +371,7 @@ pub fn ensure_default_templates(templates_dir: &Path) -> Result<()> {
                 hardware: vec![GpuTier::L4, GpuTier::T4],
                 high_mem: false,
                 user_folders: Vec::new(),
+                secrets: Vec::new(),
                 contract: ServiceContract {
                     service: ServiceKind::Comfyui,
                     local_port: Some(18188),
@@ -389,6 +396,7 @@ pub fn ensure_default_templates(templates_dir: &Path) -> Result<()> {
                 hardware: vec![GpuTier::A100, GpuTier::L4],
                 high_mem: false,
                 user_folders: Vec::new(),
+                secrets: Vec::new(),
                 contract: ServiceContract {
                     service: ServiceKind::Openai,
                     local_port: Some(18080),
@@ -413,6 +421,7 @@ pub fn ensure_default_templates(templates_dir: &Path) -> Result<()> {
                 hardware: vec![GpuTier::Cpu],
                 high_mem: false,
                 user_folders: Vec::new(),
+                secrets: Vec::new(),
                 contract: ServiceContract {
                     service: ServiceKind::Shell,
                     local_port: None,
@@ -472,6 +481,7 @@ mod tests {
             hardware: vec![GpuTier::Cpu],
             high_mem: false,
             user_folders: vec!["/content/work".to_owned()],
+            secrets: Vec::new(),
             contract: ServiceContract {
                 service: ServiceKind::Shell,
                 local_port: None,

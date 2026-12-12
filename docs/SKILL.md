@@ -118,6 +118,14 @@ cm template delete image-studio --json
 - **Shell templates:** use `cm pull <template> <remote_path> [local_path] --json` to download generated files or directories before `cm down`.
 - Only `user_folders` declared in the template are preserved across sessions, and they are for configs/workflows, not large generated outputs.
 
+## Secrets
+
+- Templates can declare required credentials by name (`secrets: [HF_TOKEN]` or `--secret HF_TOKEN`).
+- Secrets are stored in the user's OS keyring (`cm secret set HF_TOKEN`, reading from stdin), never in template YAML, SQLite, or logs.
+- **Agents must never ask for, receive, or write secret values.** Ask the user to run `cm secret set <NAME>` directly.
+- On start, referenced secrets are injected into `install.sh` and `start.sh` as environment variables (e.g. `$HF_TOKEN`) via `/content/cm/secrets.env` (mode `0600`), and secret values are redacted (`***`) from logs.
+- Note: the Colab VM is a shared Google-hosted machine; anything running on the VM can read injected secrets for the lifetime of that session.
+
 ## Exit codes
 
 | Code | Meaning |

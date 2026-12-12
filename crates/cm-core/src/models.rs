@@ -144,6 +144,8 @@ pub struct Template {
     pub high_mem: bool,
     #[serde(default)]
     pub user_folders: Vec<String>,
+    #[serde(default)]
+    pub secrets: Vec<String>,
     pub contract: ServiceContract,
     pub idle_minutes: u32,
     pub budget_per_session: f64,

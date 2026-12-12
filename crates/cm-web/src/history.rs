@@ -32,6 +32,9 @@ pub async fn page(cx: &Cx) -> Result<impl View> {
     let show_all_events = signal(cx, || false);
     let min_bal_str = signal(cx, || format!("{:.0}", hist.limits.min_balance_cu));
     let day_lim_str = signal(cx, || format!("{:.0}", hist.limits.daily_limit_cu));
+    let sec_name_str = signal(cx, String::new);
+    let sec_val_str = signal(cx, String::new);
+    let secrets_list = mgr.list_secrets().unwrap_or_default();
     let toast = signal(cx, || None::<String>);
 
     let month_name = Utc::now().format("%B").to_string();
@@ -222,6 +225,84 @@ pub async fn page(cx: &Cx) -> Result<impl View> {
                         })
                     >
                         "Save limits"
+                    </button>
+                </div>
+            </div>
+
+            <div class="sec"><h2>"Secrets"</h2></div>
+            <div class="card limits">
+                if secrets_list.is_empty() {
+                    <p class="muted" style="margin-bottom:12px">"No secrets stored in the OS keyring yet."</p>
+                } else {
+                    <div style="display:grid;gap:8px;margin-bottom:14px">
+                        #[key(sec.name)]
+                        for sec in &secrets_list {
+                            let used_label = if sec.used_by.is_empty() {
+                                "unused".to_owned()
+                            } else {
+                                format!("used by: {}", sec.used_by.join(", "))
+                            };
+                            let sname = sec.name.clone();
+                            <div style="display:flex;align-items:center;justify-content:space-between;gap:12px">
+                                <span>
+                                    <code>(sec.name.clone())</code>
+                                    " "
+                                    <small class="muted">(used_label)</small>
+                                </span>
+                                <button
+                                    type="button"
+                                    class="btn quiet-danger small"
+                                    @click=$(async |_e| {
+                                        let res = delete_secret_proc(sname.clone()).await;
+                                        if res.is_ok() {
+                                            toast.set(Some(res.unwrap()));
+                                        } else {
+                                            toast.set(Some(res.unwrap_err()));
+                                        }
+                                    })
+                                >
+                                    "Delete"
+                                </button>
+                            </div>
+                        }
+                    </div>
+                }
+                <div class="row" style="align-items:flex-end;gap:10px">
+                    <div class="f">
+                        <label for="sec-name">"Secret name"</label>
+                        <input
+                            class="input"
+                            id="sec-name"
+                            placeholder="HF_TOKEN"
+                            :value=$(sec_name_str.get())
+                            @input=$(|e: Event| sec_name_str.set(e.target.value))
+                        >
+                    </div>
+                    <div class="f">
+                        <label for="sec-val">"Value"</label>
+                        <input
+                            class="input"
+                            id="sec-val"
+                            type="password"
+                            :value=$(sec_val_str.get())
+                            @input=$(|e: Event| sec_val_str.set(e.target.value))
+                        >
+                    </div>
+                    <button
+                        type="button"
+                        class="btn soft small"
+                        @click=$(async |_e| {
+                            let res = save_secret_proc(sec_name_str.get(), sec_val_str.get()).await;
+                            if res.is_ok() {
+                                sec_name_str.set("".to_owned());
+                                sec_val_str.set("".to_owned());
+                                toast.set(Some(res.unwrap()));
+                            } else {
+                                toast.set(Some(res.unwrap_err()));
+                            }
+                        })
+                    >
+                        "Save secret"
                     </button>
                 </div>
             </div>
@@ -455,6 +536,28 @@ pub async fn save_limits_proc(
         Ok(_) => Ok(Ok(
             "Limits saved. They apply to you and to every agent.".to_owned()
         )),
+        Err(e) => Ok(Err(e.to_string())),
+    }
+}
+
+#[procedure]
+pub async fn save_secret_proc(
+    cx: &Cx,
+    name: String,
+    value: String,
+) -> Result<Result<String, String>> {
+    let mgr = context::<Arc<ManagerState>>(cx);
+    match mgr.set_secret(name.trim(), &value) {
+        Ok(()) => Ok(Ok(format!("Secret {} saved. Reload to refresh list.", name.trim()))),
+        Err(e) => Ok(Err(e.to_string())),
+    }
+}
+
+#[procedure]
+pub async fn delete_secret_proc(cx: &Cx, name: String) -> Result<Result<String, String>> {
+    let mgr = context::<Arc<ManagerState>>(cx);
+    match mgr.delete_secret(&name) {
+        Ok(()) => Ok(Ok(format!("Secret {name} deleted. Reload to refresh list."))),
         Err(e) => Ok(Err(e.to_string())),
     }
 }
