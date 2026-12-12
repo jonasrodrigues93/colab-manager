@@ -1,0 +1,1396 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>colab-manager</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Figtree:wght@400..700&display=swap" rel="stylesheet">
+<style>
+/* colab-manager UI prototype (sample data).
+   Direction: "Calm" — warm paper, soft white rounded cards, Figtree, plain sentences.
+   Desktop uses a balanced multi-column dashboard grid so status, burn rate, active VMs,
+   chart/forecast, and recent activity are visible at a glance without clutter.
+   Deep technical details (logs, bridge ports, YAML, CLI commands) open on demand. */
+:root {
+  --bg: #F5F1EA;
+  --surface: #FFFFFF;
+  --soft: #EFE8DE;
+  --line: #F0EAE1;
+  --line-2: #E4DDD0;
+  --ink: #2A2622;
+  --ink-2: #5F574F;
+  --muted: #8A8077;
+  --faint: #B8AFA5;
+  --warm: #E07A4F;        /* running / spending */
+  --warm-text: #B5552A;
+  --warm-bg: #FCE8DD;
+  --blue: #6F95C4;        /* getting ready */
+  --blue-text: #3E6390;
+  --blue-bg: #E6EEF7;
+  --sage: #7E9A78;        /* safe / cpu */
+  --sage-text: #4A6545;
+  --sage-bg: #E9EFE6;
+  --red: #B3402E;
+  --red-bg: #F6DEDA;
+  --shadow: 0 1px 2px rgba(60, 40, 20, .05), 0 6px 20px rgba(60, 40, 20, .035);
+  --r: 20px;
+  --max: 1260px;
+  --px: clamp(16px, 3vw, 36px);
+}
+* { box-sizing: border-box; }
+html { background: var(--bg); }
+body {
+  margin: 0; color: var(--ink); background: var(--bg);
+  font: 400 15px/1.5 "Figtree", system-ui, sans-serif;
+  -webkit-font-smoothing: antialiased; font-variant-numeric: tabular-nums;
+}
+button, input, select { font: inherit; color: inherit; }
+button { cursor: pointer; }
+:focus-visible { outline: 2px solid var(--ink); outline-offset: 2px; border-radius: 10px; }
+[hidden] { display: none !important; }
+h1, h2, h3 { margin: 0; letter-spacing: -0.015em; }
+p { margin: 0; }
+.muted { color: var(--muted); }
+
+/* ---------- Top bar ---------- */
+.top {
+  max-width: var(--max); margin: 0 auto; padding: 20px var(--px);
+  display: flex; align-items: center; gap: 20px;
+}
+.logo { font-weight: 700; font-size: 17px; display: flex; gap: 10px; align-items: center; white-space: nowrap; }
+.logo i { width: 22px; height: 22px; border-radius: 7px; background: var(--warm); display: inline-block; position: relative; }
+.logo i::after { content: ""; position: absolute; inset: 6px 6px auto auto; width: 6px; height: 6px; border-radius: 50%; background: #fff; }
+nav.tabs { display: flex; gap: 4px; }
+nav.tabs button { border: 0; background: none; padding: 7px 15px; border-radius: 999px; color: var(--muted); font-weight: 500; font-size: 15px; white-space: nowrap; }
+nav.tabs button:hover { color: var(--ink); }
+nav.tabs button[aria-current="page"] { background: var(--surface); color: var(--ink); box-shadow: 0 1px 2px rgba(60,40,20,.08); }
+.top-right { margin-left: auto; display: flex; align-items: center; gap: 12px; }
+.hb-pill {
+  display: inline-flex; align-items: center; gap: 8px;
+  background: rgba(255,255,255,.65); border: 1px solid var(--line-2); border-radius: 999px;
+  padding: 6px 13px; font-size: 13px; color: var(--ink-2); white-space: nowrap;
+}
+.hb-pill .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--sage); flex: none; box-shadow: 0 0 0 0 rgba(126,154,120,.55); }
+.hb-pill .dot.beat { animation: beat 1s ease-out; }
+@keyframes beat { to { box-shadow: 0 0 0 8px rgba(126,154,120,0); } }
+
+main { max-width: var(--max); margin: 0 auto; padding: 4px var(--px) 72px; }
+
+/* ---------- Common ---------- */
+.btn { border: 0; border-radius: 999px; padding: 10px 18px; font-weight: 600; font-size: 14px; background: var(--ink); color: #fff; white-space: nowrap; display: inline-flex; align-items: center; gap: 6px; }
+.btn:hover { background: #000; }
+.btn.soft { background: var(--soft); color: var(--ink); }
+.btn.soft:hover { background: var(--line-2); }
+.btn.small { padding: 7px 13px; font-size: 13.5px; }
+.btn.quiet-danger { background: none; color: var(--red); padding: 7px 10px; font-size: 13.5px; }
+.btn.quiet-danger:hover { background: var(--red-bg); }
+.btn:disabled { opacity: .4; cursor: not-allowed; }
+.link { border: 0; background: none; padding: 0; color: var(--ink-2); text-decoration: underline; text-decoration-color: var(--line-2); text-underline-offset: 4px; font-size: 14px; }
+.link:hover { color: var(--ink); text-decoration-color: var(--ink); }
+.card { background: var(--surface); border-radius: var(--r); box-shadow: var(--shadow); }
+.eyebrow { font-size: 12.5px; font-weight: 600; color: var(--muted); letter-spacing: 0.01em; }
+.ic { width: 42px; height: 42px; border-radius: 13px; display: grid; place-items: center; flex: none; }
+.ic svg { width: 20px; height: 20px; }
+.ic.sm { width: 34px; height: 34px; border-radius: 10px; }
+.ic.sm svg { width: 17px; height: 17px; }
+.pill { display: inline-flex; align-items: center; gap: 6px; font-size: 12.5px; font-weight: 600; padding: 3px 10px; border-radius: 99px; white-space: nowrap; }
+.pill i { width: 6px; height: 6px; border-radius: 50%; background: currentColor; }
+.pill.on { background: var(--warm-bg); color: var(--warm-text); }
+.pill.prep { background: var(--blue-bg); color: var(--blue-text); }
+.pill.prep i { animation: blink 1.2s ease-in-out infinite; }
+.pill.off { background: var(--soft); color: var(--muted); }
+.pill.stopping { background: var(--soft); color: var(--ink-2); }
+.pill.gpu { background: var(--bg); color: var(--ink-2); font-weight: 600; }
+@keyframes blink { 50% { opacity: .3; } }
+.code { font-weight: 600; font-size: 13.5px; color: var(--ink); background: var(--bg); padding: 4px 10px; border-radius: 9px; border: 0; cursor: copy; }
+.code:hover { background: var(--soft); }
+.sec { display: flex; justify-content: space-between; align-items: center; gap: 1rem; margin: 0 0 12px; }
+.sec h2 { font-size: 18px; font-weight: 600; }
+.sec .sub { font-size: 13.5px; color: var(--muted); font-weight: 400; margin-left: 6px; }
+.more { display: grid; grid-template-rows: 0fr; transition: grid-template-rows .28s ease; }
+.more > div { overflow: hidden; min-height: 0; }
+.open > .more { grid-template-rows: 1fr; }
+
+/* ---------- Overview / Home ---------- */
+.kpi-grid { display: grid; grid-template-columns: 1.45fr 1fr 1fr; gap: 16px; margin-bottom: 24px; }
+.kpi { padding: 22px 24px; display: flex; flex-direction: column; justify-content: space-between; gap: 14px; }
+.kpi-top { display: flex; justify-content: space-between; align-items: baseline; gap: 10px; }
+.kpi-big { font-size: clamp(28px, 3vw, 36px); font-weight: 700; letter-spacing: -0.025em; line-height: 1.1; margin-top: 6px; }
+.kpi-big em { font-style: normal; color: #C9602F; }
+.kpi-big small { font-size: 15px; font-weight: 500; color: var(--muted); margin-left: 4px; letter-spacing: 0; }
+.kpi-sub { font-size: 14px; color: var(--ink-2); margin-top: 4px; }
+.kpi-bars { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; padding-top: 12px; border-top: 1px solid var(--line); }
+.mini-bar-head { display: flex; justify-content: space-between; font-size: 12.5px; color: var(--muted); margin-bottom: 5px; }
+.mini-bar-head b { color: var(--ink); font-weight: 600; }
+.track { height: 7px; border-radius: 99px; background: var(--bg); overflow: hidden; }
+.track span { display: block; height: 100%; border-radius: 99px; transition: width .6s ease; }
+
+.burn-list { display: grid; gap: 7px; padding-top: 10px; border-top: 1px solid var(--line); }
+.burn-item { display: flex; justify-content: space-between; align-items: center; font-size: 13.5px; color: var(--ink-2); }
+.burn-item .name { display: flex; align-items: center; gap: 8px; }
+.burn-item .dot { width: 8px; height: 8px; border-radius: 50%; flex: none; }
+.burn-item b { color: var(--ink); font-weight: 600; }
+
+.guard-list { display: grid; gap: 8px; padding-top: 10px; border-top: 1px solid var(--line); font-size: 13.5px; color: var(--ink-2); }
+.guard-row { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+.guard-row b { color: var(--ink); font-weight: 600; }
+
+/* Main 2-column dashboard body */
+.dash-grid { display: grid; grid-template-columns: minmax(0, 1.55fr) minmax(330px, 1fr); gap: 22px; align-items: start; }
+.col { display: grid; gap: 22px; }
+
+/* Active machine cards */
+.list { display: grid; gap: 12px; }
+.m-card { padding: 18px 20px; transition: box-shadow .2s ease; }
+.m-head { display: flex; align-items: center; gap: 14px; }
+.m-title { flex: 1; min-width: 0; }
+.m-title-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.m-title-row b { font-size: 17px; font-weight: 600; }
+.m-desc { font-size: 13.5px; color: var(--muted); margin-top: 2px; }
+.m-cost { text-align: right; flex: none; }
+.m-cost b { display: block; font-size: 17px; font-weight: 700; }
+.m-cost small { font-size: 12.5px; color: var(--muted); }
+
+/* At-a-glance meta strip inside running card */
+.m-strip {
+  display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px 14px;
+  margin-top: 14px; padding: 12px 14px; background: var(--bg); border-radius: 14px;
+}
+.m-kv span { display: block; font-size: 12px; color: var(--muted); }
+.m-kv strong, .m-kv .val { display: block; font-size: 13.5px; font-weight: 600; color: var(--ink); margin-top: 2px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.m-kv .inline-act { display: inline-flex; align-items: center; gap: 6px; margin-top: 2px; }
+.mini-copy { border: 0; background: var(--surface); padding: 2px 8px; border-radius: 7px; font-weight: 600; font-size: 13px; color: var(--ink); cursor: copy; box-shadow: 0 1px 2px rgba(60,40,20,.06); }
+.mini-copy:hover { background: var(--soft); }
+
+/* 4-step preparation bar */
+.prep-strip { margin-top: 14px; padding: 12px 14px; background: var(--blue-bg); border-radius: 14px; }
+.prep-top { display: flex; justify-content: space-between; align-items: baseline; font-size: 13px; color: var(--blue-text); font-weight: 600; margin-bottom: 10px; }
+.prep-steps { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; }
+.prep-step { display: grid; gap: 5px; }
+.prep-bar { height: 5px; border-radius: 99px; background: rgba(255,255,255,.7); overflow: hidden; }
+.prep-bar i { display: block; height: 100%; background: var(--blue); border-radius: 99px; transition: width .5s ease; }
+.prep-step span { font-size: 11.5px; color: var(--blue-text); opacity: .65; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.prep-step.done span { opacity: .9; }
+.prep-step.now span { opacity: 1; font-weight: 600; }
+
+.m-foot { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-top: 14px; }
+.m-foot .toggle-det {
+  margin-left: auto; border: 0; background: none; padding: 6px 10px; border-radius: 99px;
+  font-size: 13.5px; font-weight: 500; color: var(--ink-2); display: inline-flex; align-items: center; gap: 6px;
+}
+.m-foot .toggle-det:hover { background: var(--bg); color: var(--ink); }
+.chev { color: var(--muted); transition: transform .25s; flex: none; }
+.open .chev { transform: rotate(180deg); }
+
+.det { padding-top: 14px; margin-top: 14px; border-top: 1px solid var(--line); display: grid; gap: 10px; font-size: 14px; color: var(--ink-2); }
+.det-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 10px 18px; }
+.det-box { background: var(--bg); border-radius: 12px; padding: 11px 13px; }
+.det-box span { display: block; font-size: 12px; color: var(--muted); margin-bottom: 3px; }
+.det-box b { color: var(--ink); font-weight: 600; }
+.tech { margin-top: 4px; background: var(--bg); border-radius: 14px; padding: 13px 15px; font-size: 13px; color: var(--ink-2); display: grid; gap: 10px; }
+.tech pre { margin: 0; font: 12px/1.6 ui-monospace, "SFMono-Regular", Menlo, monospace; white-space: pre-wrap; color: var(--ink-2); }
+.tech .cmds { display: flex; gap: 6px; flex-wrap: wrap; }
+.tech .cmd { font: 12px ui-monospace, Menlo, monospace; background: var(--surface); border: 0; border-radius: 8px; padding: 5px 9px; cursor: copy; color: var(--ink-2); }
+.tech .cmd:hover { color: var(--ink); }
+
+/* Off / Ready-to-start profile cards */
+.off-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); gap: 12px; }
+.off-card { padding: 16px 18px; display: flex; flex-direction: column; gap: 12px; }
+.off-card-top { display: flex; align-items: center; gap: 12px; }
+.off-card-top b { display: block; font-size: 15.5px; font-weight: 600; }
+.off-card-top small { color: var(--muted); font-size: 13px; }
+.off-meta { display: flex; justify-content: space-between; align-items: center; gap: 8px; font-size: 13px; color: var(--muted); padding-top: 10px; border-top: 1px solid var(--line); }
+.empty { padding: 28px 22px; color: var(--muted); text-align: center; }
+
+/* Right column widgets */
+.side-card { padding: 20px 22px; }
+.side-head { display: flex; justify-content: space-between; align-items: center; gap: 10px; margin-bottom: 14px; }
+.side-head h3 { font-size: 16px; font-weight: 600; }
+.seg { display: inline-flex; background: var(--soft); border-radius: 999px; padding: 3px; }
+.seg button { border: 0; background: none; padding: 5px 12px; border-radius: 999px; font-size: 12.5px; font-weight: 500; color: var(--muted); }
+.seg button[aria-pressed="true"] { background: var(--surface); color: var(--ink); box-shadow: 0 1px 2px rgba(60,40,20,.08); }
+.mini-chart { width: 100%; height: 155px; display: block; overflow: visible; }
+.mini-chart text { font-size: 11px; fill: var(--muted); font-family: "Figtree", sans-serif; }
+.chart-read { font-size: 13px; color: var(--ink-2); min-height: 1.4em; margin-top: 8px; }
+.legend { display: flex; gap: 12px; flex-wrap: wrap; font-size: 12.5px; color: var(--muted); margin-top: 6px; }
+.legend i { display: inline-block; width: 9px; height: 9px; border-radius: 3px; margin-right: 5px; vertical-align: -1px; }
+.side-foot { display: flex; justify-content: space-between; align-items: center; gap: 10px; margin-top: 14px; padding-top: 12px; border-top: 1px solid var(--line); font-size: 13px; color: var(--muted); }
+
+.share-compact { display: grid; gap: 12px; }
+.sc-row { display: grid; gap: 5px; }
+.sc-top { display: flex; justify-content: space-between; align-items: baseline; font-size: 13.5px; }
+.sc-top span { color: var(--muted); font-size: 12.5px; margin-left: 6px; }
+.sc-top b { font-weight: 600; }
+
+.ev-mini { display: grid; gap: 0; }
+.ev-mini-row { display: grid; grid-template-columns: 44px 1fr; gap: 10px; padding: 9px 0; font-size: 13.5px; }
+.ev-mini-row + .ev-mini-row { border-top: 1px solid var(--line); }
+.ev-mini-row time { color: var(--muted); font-size: 12.5px; padding-top: 1px; }
+.ev-mini-row small { display: block; color: var(--muted); font-size: 12.5px; }
+.tag-mini { display: inline-block; font-size: 11px; font-weight: 600; padding: 1px 7px; border-radius: 99px; background: var(--soft); color: var(--ink-2); margin-left: 5px; }
+.tag-mini.auto { background: var(--warm-bg); color: var(--warm-text); }
+.tag-mini.err { background: var(--red-bg); color: var(--red); }
+
+/* ---------- Profiles ---------- */
+.prof-head { display: flex; justify-content: space-between; align-items: flex-end; gap: 1rem; flex-wrap: wrap; margin-bottom: 18px; }
+.prof-head h1 { font-size: 24px; font-weight: 600; }
+.prof-head p { color: var(--muted); font-size: 14px; margin-top: 2px; }
+.prof-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(340px, 1fr)); gap: 16px; }
+.prof-card { padding: 20px 22px; display: flex; flex-direction: column; gap: 14px; }
+.prof-top { display: flex; align-items: flex-start; gap: 13px; }
+.prof-top-main { flex: 1; min-width: 0; }
+.prof-top-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.prof-top-row b { font-size: 17px; font-weight: 600; }
+.prof-top-main p { font-size: 13.5px; color: var(--muted); margin-top: 2px; }
+.prof-stats { display: grid; grid-template-columns: 1fr 1fr; gap: 10px 14px; background: var(--bg); border-radius: 14px; padding: 12px 14px; }
+.prof-stat span { display: block; font-size: 11.5px; color: var(--muted); }
+.prof-stat b { display: block; font-size: 13.5px; font-weight: 600; color: var(--ink); margin-top: 1px; }
+.prof-lines { display: grid; gap: 6px; font-size: 13px; color: var(--ink-2); }
+.prof-line { display: flex; justify-content: space-between; gap: 12px; }
+.prof-line span:first-child { color: var(--muted); }
+.prof-line b { font-weight: 500; color: var(--ink); text-align: right; }
+.prof-foot { display: flex; align-items: center; gap: 8px; padding-top: 12px; border-top: 1px solid var(--line); margin-top: auto; }
+.edit-bar { display: flex; align-items: center; gap: 12px; margin-bottom: 16px; }
+.edit-bar span { color: var(--muted); font-size: 14px; }
+.p-layout { display: grid; grid-template-columns: minmax(0, 1fr) 320px; gap: 20px; align-items: start; }
+.editor { padding: 26px 28px 24px; }
+.e-head { display: flex; gap: 14px; align-items: center; margin-bottom: 4px; }
+.e-head h2 { font-size: 24px; font-weight: 600; }
+.e-summary { color: var(--muted); margin: 0 0 4px 56px; font-size: 14.5px; }
+.group { border-top: 1px solid var(--line); padding: 20px 0 4px; margin-top: 18px; }
+.group h3 { font-size: 15.5px; font-weight: 600; margin-bottom: 3px; }
+.group > p { color: var(--muted); font-size: 13.5px; margin-bottom: 14px; }
+.f { margin-bottom: 15px; }
+.f label, .f .f-name { display: block; font-size: 13.5px; color: var(--ink-2); margin-bottom: 6px; font-weight: 500; }
+.f .hint { font-size: 12.5px; color: var(--muted); margin-top: 6px; }
+.input { width: 100%; max-width: 440px; padding: 9px 13px; border: 1.5px solid var(--line-2); border-radius: 12px; background: var(--surface); }
+.input:focus { outline: none; border-color: var(--ink-2); }
+.input.short { width: 104px; }
+.row { display: flex; flex-wrap: wrap; gap: 12px 16px; }
+.row .f { flex: 1 1 180px; }
+.power { display: grid; grid-template-columns: repeat(auto-fill, minmax(145px, 1fr)); gap: 8px; }
+.power label { position: relative; display: block; border: 1.5px solid var(--line-2); border-radius: 14px; padding: 11px 13px; cursor: pointer; margin: 0; color: var(--ink); }
+.power input { position: absolute; opacity: 0; pointer-events: none; }
+.power b { display: block; font-weight: 600; font-size: 14.5px; }
+.power span { font-size: 12.5px; color: var(--muted); }
+.power label:has(input:checked) { border-color: var(--ink); background: #FDFBF8; }
+.power label:has(input:focus-visible) { outline: 2px solid var(--ink); outline-offset: 2px; }
+.power .order { position: absolute; top: 9px; right: 9px; width: 20px; height: 20px; border-radius: 50%; background: var(--ink); color: #fff; font-size: 11.5px; font-weight: 700; display: grid; place-items: center; font-style: normal; }
+.out { font-weight: 600; color: var(--ink); }
+input[type="range"] { width: min(380px, 100%); accent-color: var(--warm); }
+.checks { display: grid; gap: 8px; }
+.checks label { display: flex; align-items: center; gap: 10px; font-size: 14.5px; color: var(--ink); margin: 0; font-weight: 400; }
+input[type="checkbox"], input[type="radio"] { accent-color: var(--ink); width: 16px; height: 16px; }
+.adv-toggle { display: flex; align-items: center; gap: 8px; border: 0; background: none; padding: 16px 0 4px; font-weight: 600; color: var(--ink-2); border-top: 1px solid var(--line); width: 100%; text-align: left; margin-top: 16px; }
+.adv-toggle .chev { margin-left: 2px; }
+.adv-toggle small { font-weight: 400; color: var(--muted); }
+.yaml { margin: 6px 0 0; background: #2A2622; color: #EDE7DE; border-radius: 14px; padding: 13px 15px; font: 12px/1.65 ui-monospace, Menlo, monospace; overflow-x: auto; }
+.yaml .k { color: #A99F94; }
+.yaml .chg { background: rgba(224, 122, 79, .35); border-radius: 3px; }
+.save { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; border-top: 1px solid var(--line); padding-top: 16px; margin-top: 16px; }
+.save .state { color: var(--muted); font-size: 13.5px; }
+
+.p-side { display: grid; gap: 16px; position: sticky; top: 20px; }
+.p-side .card { padding: 18px 20px; }
+.facts2 { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin-top: 10px; }
+.fact { background: var(--bg); border-radius: 13px; padding: 10px 12px; }
+.fact span { display: block; font-size: 12px; color: var(--muted); }
+.fact b { font-size: 16px; font-weight: 600; }
+.typ-bar { display: flex; height: 8px; border-radius: 99px; overflow: hidden; gap: 2px; margin: 12px 0 10px; }
+.typ-bar span:nth-child(1) { background: var(--ink); }
+.typ-bar span:nth-child(2) { background: var(--warm); }
+.typ-bar span:nth-child(3) { background: var(--blue); }
+.typ-bar span:nth-child(4) { background: var(--sage); }
+.typ-list { display: grid; gap: 5px; font-size: 13px; color: var(--ink-2); }
+.typ-list div { display: flex; justify-content: space-between; }
+.typ-list b { color: var(--ink); font-weight: 600; }
+.runs-mini { display: grid; gap: 8px; margin-top: 10px; font-size: 13px; }
+.run-row { display: flex; justify-content: space-between; align-items: baseline; padding-bottom: 7px; border-bottom: 1px solid var(--line); }
+.run-row:last-child { border-bottom: 0; padding-bottom: 0; }
+.run-row small { display: block; color: var(--muted); font-size: 12px; }
+
+/* ---------- History ---------- */
+.h-top { display: grid; grid-template-columns: 1.4fr 1fr 1fr 1fr; gap: 14px; margin-bottom: 20px; }
+.h-stat { padding: 18px 20px; }
+.h-stat b { display: block; font-size: 26px; font-weight: 700; letter-spacing: -0.02em; margin-top: 4px; }
+.h-stat b em { font-style: normal; color: #C9602F; }
+.h-stat small { color: var(--muted); font-size: 13px; }
+
+.h-grid { display: grid; grid-template-columns: minmax(0, 1.45fr) minmax(320px, 1fr); gap: 20px; align-items: start; }
+.chart-card { padding: 22px 22px 16px; }
+.chart { width: 100%; height: 230px; display: block; overflow: visible; }
+.chart text { font-size: 12px; fill: var(--muted); font-family: "Figtree", sans-serif; }
+.share { display: grid; }
+.share-row { display: grid; grid-template-columns: 42px minmax(0, 1fr) auto; gap: 14px; align-items: center; padding: 14px 20px; }
+.share-row + .share-row { border-top: 1px solid var(--line); }
+.share-row b { font-weight: 600; }
+.share-row small { display: block; color: var(--muted); font-size: 12.5px; }
+.share-bar { height: 6px; border-radius: 9px; background: var(--bg); margin-top: 7px; overflow: hidden; }
+.share-bar span { display: block; height: 100%; border-radius: 9px; }
+.share-row .val { text-align: right; font-weight: 600; }
+.share-row .val small { font-weight: 400; }
+.tipbox { display: flex; gap: 12px; align-items: flex-start; background: var(--warm-bg); color: #7A3D1E; border-radius: 16px; padding: 14px 16px; font-size: 13.5px; margin-top: 14px; }
+.tipbox b { font-weight: 600; }
+
+.filters { display: flex; gap: 6px; flex-wrap: wrap; }
+.filters button { border: 0; background: var(--soft); border-radius: 999px; padding: 5px 12px; font-size: 13px; font-weight: 500; color: var(--ink-2); }
+.filters button[aria-pressed="true"] { background: var(--ink); color: #fff; }
+.events { padding: 6px 20px 12px; }
+.ev { display: grid; grid-template-columns: 50px 1fr; gap: 12px; padding: 12px 0; }
+.ev + .ev { border-top: 1px solid var(--line); }
+.ev time { color: var(--muted); font-size: 13px; padding-top: 2px; }
+.ev p { font-size: 14px; }
+.ev small { display: block; color: var(--muted); font-size: 12.5px; margin-top: 2px; }
+.ev-day { color: var(--muted); font-size: 12.5px; font-weight: 600; padding: 14px 0 2px; }
+.limits { padding: 20px 22px; }
+.limits .lim { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; padding: 10px 0; color: var(--ink-2); font-size: 14px; }
+.limits .input.short { width: 78px; text-align: center; }
+.limits .lim + .lim { border-top: 1px solid var(--line); }
+
+/* ---------- Dialog & toast ---------- */
+dialog { border: 0; border-radius: 26px; padding: 0; width: min(560px, calc(100% - 2rem)); background: var(--surface); color: var(--ink); box-shadow: 0 30px 80px rgba(40, 25, 10, .25); }
+dialog::backdrop { background: rgba(42, 38, 34, .3); backdrop-filter: blur(2px); }
+.dlg { padding: 24px 26px 22px; }
+.dlg h2 { font-size: 21px; font-weight: 600; margin-bottom: 14px; }
+.choose { display: grid; gap: 8px; }
+.choose label { position: relative; display: flex; align-items: center; gap: 14px; padding: 12px 14px; border: 1.5px solid var(--line); border-radius: 16px; cursor: pointer; }
+.choose label:has(input:checked) { border-color: var(--ink); background: #FDFBF8; }
+.choose label:has(input:disabled) { opacity: .5; cursor: not-allowed; }
+.choose input { position: absolute; opacity: 0; }
+.choose label:has(input:focus-visible) { outline: 2px solid var(--ink); outline-offset: 2px; }
+.choose .t { flex: 1; }
+.choose b { display: block; font-weight: 600; }
+.choose small { color: var(--muted); font-size: 13.5px; }
+.estimate { margin-top: 14px; background: var(--bg); border-radius: 16px; padding: 14px 16px; font-size: 14.5px; color: var(--ink-2); line-height: 1.55; }
+.estimate b { color: var(--ink); font-weight: 600; }
+.estimate.warn { background: var(--red-bg); color: var(--red); }
+.dlg-foot { display: flex; justify-content: flex-end; gap: 8px; margin-top: 16px; }
+.toast { position: fixed; left: 50%; bottom: 24px; transform: translate(-50%, 160%); opacity: 0; pointer-events: none; z-index: 50; background: var(--ink); color: #fff; padding: 12px 18px; border-radius: 999px; font-size: 14px; transition: transform .3s ease, opacity .3s ease; max-width: calc(100% - 2rem); box-shadow: 0 10px 30px rgba(40,25,10,.25); }
+.toast.show { transform: translate(-50%, 0); opacity: 1; }
+
+@media (max-width: 1080px) {
+  .kpi-grid { grid-template-columns: 1fr 1fr; }
+  .kpi-grid > :first-child { grid-column: 1 / -1; }
+  .p-layout { grid-template-columns: 1fr; }
+  .p-side { position: static; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); }
+  .h-top { grid-template-columns: 1fr 1fr; }
+}
+@media (max-width: 880px) {
+  .dash-grid, .h-grid { grid-template-columns: 1fr; }
+  .m-strip { grid-template-columns: 1fr; }
+  .prep-steps { grid-template-columns: 1fr 1fr; }
+  .det-grid { grid-template-columns: 1fr; }
+}
+@media (max-width: 700px) {
+  .top { flex-wrap: wrap; gap: 12px; }
+  .hb-pill { display: none; }
+  .kpi-grid, .h-top { grid-template-columns: 1fr; }
+  .kpi-bars { grid-template-columns: 1fr; }
+  .prof-grid { grid-template-columns: 1fr; }
+  .editor { padding: 20px 18px; }
+  .e-summary { margin-left: 0; }
+}
+@media (prefers-reduced-motion: reduce) { *, *::before, *::after { animation: none !important; transition: none !important; } }
+</style>
+</head>
+<body>
+
+<header class="top">
+  <div class="logo"><i aria-hidden="true"></i>colab-manager</div>
+  <nav class="tabs" aria-label="Main">
+    <button data-view="home" aria-current="page">Dashboard</button>
+    <button data-view="profiles">Profiles</button>
+    <button data-view="history">History</button>
+  </nav>
+  <div class="top-right">
+    <span class="hb-pill" title="If this computer goes quiet for 5 minutes, open machines turn themselves off.">
+      <span class="dot" id="hb" aria-hidden="true"></span>
+      <span id="hb-txt">Connected · 12s</span>
+    </span>
+    <button class="btn" id="start-btn">Start a machine</button>
+  </div>
+</header>
+
+<main>
+<!-- ======================= DASHBOARD ======================= -->
+<section id="view-home" aria-label="Dashboard">
+  <div class="kpi-grid">
+    <div class="card kpi">
+      <div>
+        <div class="kpi-top">
+          <span class="eyebrow">Available credits</span>
+          <span class="muted" style="font-size:13px">+200 on Jan 1</span>
+        </div>
+        <div class="kpi-big" id="k-bal"></div>
+        <div class="kpi-sub" id="k-runway"></div>
+      </div>
+      <div class="kpi-bars">
+        <div>
+          <div class="mini-bar-head"><span>Today's limit</span><b id="k-day-txt"></b></div>
+          <div class="track"><span id="k-day-bar" style="background:var(--warm)"></span></div>
+        </div>
+        <div>
+          <div class="mini-bar-head"><span>December allowance</span><b id="k-mo-txt">28 / 200</b></div>
+          <div class="track"><span style="width:14%;background:var(--ink)"></span></div>
+        </div>
+      </div>
+    </div>
+
+    <div class="card kpi">
+      <div>
+        <span class="eyebrow">Spending right now</span>
+        <div class="kpi-big" id="k-rate"></div>
+        <div class="kpi-sub" id="k-rate-sub"></div>
+      </div>
+      <div class="burn-list" id="k-burn"></div>
+    </div>
+
+    <div class="card kpi">
+      <div>
+        <div class="kpi-top">
+          <span class="eyebrow">Safety & limits</span>
+          <button class="link" data-go="history" style="font-size:13px">Edit limits →</button>
+        </div>
+        <div class="kpi-big" style="font-size:24px;margin-top:8px">Protected</div>
+        <div class="kpi-sub">Auto-shutoff after 5 min if disconnected</div>
+      </div>
+      <div class="guard-list">
+        <div class="guard-row"><span>Minimum balance</span><b id="g-min">20 credits</b></div>
+        <div class="guard-row"><span>Daily cap</span><b id="g-day">15 credits / day</b></div>
+        <div class="guard-row"><span>Monthly cap</span><b id="g-mo">120 credits / mo</b></div>
+      </div>
+    </div>
+  </div>
+
+  <div class="dash-grid">
+    <!-- Left column: active + stopped machines -->
+    <div class="col">
+      <div>
+        <div class="sec">
+          <h2>Active machines<span class="sub" id="on-count"></span></h2>
+        </div>
+        <div class="list" id="running"></div>
+      </div>
+
+      <div>
+        <div class="sec">
+          <h2>Ready to start<span class="sub">cost nothing while off</span></h2>
+        </div>
+        <div class="off-grid" id="offlist"></div>
+      </div>
+    </div>
+
+    <!-- Right column: chart + breakdown + recent activity -->
+    <div class="col">
+      <div class="card side-card">
+        <div class="side-head">
+          <h3>Credits overview</h3>
+          <div class="seg" role="group" aria-label="Dashboard chart">
+            <button aria-pressed="true" data-mchart="daily">14 days</button>
+            <button aria-pressed="false" data-mchart="balance">Forecast</button>
+          </div>
+        </div>
+        <svg class="mini-chart" id="mini-chart" viewBox="0 0 460 155" preserveAspectRatio="none" role="img"></svg>
+        <div class="legend" id="mini-legend"></div>
+        <p class="chart-read" id="mini-read" aria-live="polite"></p>
+        <div class="side-foot">
+          <span>30-day avg: <b style="color:var(--ink)">2.4 / day</b> · Idle waste: <b style="color:var(--warm-text)">3.2</b></span>
+          <button class="link" data-go="history">Full history →</button>
+        </div>
+      </div>
+
+      <div class="card side-card">
+        <div class="side-head">
+          <h3>This month by profile</h3>
+          <span class="muted" style="font-size:13px">28.0 total</span>
+        </div>
+        <div class="share-compact" id="mini-share"></div>
+      </div>
+
+      <div class="card side-card">
+        <div class="side-head">
+          <h3>Recent activity</h3>
+          <button class="link" data-go="history">View all →</button>
+        </div>
+        <div class="ev-mini" id="mini-events"></div>
+      </div>
+    </div>
+  </div>
+</section>
+
+<!-- ======================= PROFILES ======================= -->
+<section id="view-profiles" aria-label="Profiles" hidden>
+  <div id="p-browse">
+    <div class="prof-head">
+      <div>
+        <h1>Profiles</h1>
+        <p>Reusable setups for your machines. Agents use these same profiles via <code style="font-size:13px;background:var(--soft);padding:1px 6px;border-radius:6px">cm</code>.</p>
+      </div>
+      <button type="button" class="btn" id="new-prof">+ New profile</button>
+    </div>
+    <div class="prof-grid" id="prof-grid"></div>
+  </div>
+
+  <div id="p-edit" hidden>
+    <div class="edit-bar">
+      <button type="button" class="btn soft small" id="back-profiles">← All profiles</button>
+      <span id="edit-crumb"></span>
+    </div>
+    <div class="p-layout">
+      <form class="card editor" id="editor" onsubmit="return false">
+        <div class="e-head"><span class="ic" id="e-ic"></span><h2 id="e-title"></h2></div>
+        <p class="e-summary" id="e-summary"></p>
+
+        <div class="group">
+          <h3>About</h3>
+          <p>How this setup appears for you and your agents.</p>
+          <div class="row">
+            <div class="f"><label for="e-name">Name</label><input class="input" id="e-name"></div>
+            <div class="f"><label for="e-desc">What it does</label><input class="input" id="e-desc"></div>
+          </div>
+        </div>
+
+        <div class="group">
+          <h3>Machine power</h3>
+          <p>Pick one or more, in order of preference. If the first is busy, the next one is used.</p>
+          <div class="power" id="e-power"></div>
+          <p class="f hint" id="e-power-hint" style="margin-top:10px"></p>
+        </div>
+
+        <div class="group">
+          <h3>Saving credits</h3>
+          <p>A machine that is on keeps spending, even when nobody uses it.</p>
+          <div class="f">
+            <label for="e-idle">Turn off when nobody has used it for <span class="out" id="e-idle-out"></span></label>
+            <input type="range" id="e-idle" min="5" max="60" step="5">
+          </div>
+          <div class="f">
+            <label for="e-cap">Never spend more than</label>
+            <div class="row" style="align-items:center;gap:10px"><input class="input short" id="e-cap" type="number" min="1"><span class="muted">credits in one session</span></div>
+            <p class="hint" id="e-cap-hint"></p>
+          </div>
+          <div class="f">
+            <span class="f-name">Before turning off, save to Google Drive</span>
+            <div class="checks" id="e-sync"></div>
+          </div>
+        </div>
+
+        <button type="button" class="adv-toggle" id="adv-toggle" aria-expanded="false">
+          Advanced <small>connection, setup script, file for agents</small>
+          <svg class="chev" width="12" height="8" viewBox="0 0 14 9"><path d="M1 1l6 6 6-6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
+        </button>
+        <div id="adv" hidden>
+          <div class="row" style="margin-top:14px">
+            <div class="f"><label for="e-service">Service</label>
+              <select class="input" id="e-service"><option value="comfyui">ComfyUI</option><option value="openai">OpenAI-compatible (llama.cpp)</option><option value="shell">Terminal only</option></select></div>
+            <div class="f"><label for="e-setup">Setup script</label><input class="input" id="e-setup"></div>
+          </div>
+          <div class="row">
+            <div class="f"><label for="e-port">Local address port</label><input class="input short" id="e-port" type="number"></div>
+            <div class="f"><label for="e-vmport">Port on the machine</label><input class="input short" id="e-vmport" type="number"></div>
+            <div class="f"><label for="e-health">Health check path</label><input class="input" id="e-health" style="max-width:200px"></div>
+          </div>
+          <div class="f">
+            <span class="f-name" style="display:flex;justify-content:space-between;max-width:none">profile.yaml <button type="button" class="link" id="yaml-copy" style="font-size:13.5px">Copy</button></span>
+            <pre class="yaml" id="e-yaml"></pre>
+            <p class="hint">Agents read the same thing with <code>cm profile show <span id="e-id"></span> --json</code>.</p>
+          </div>
+        </div>
+
+        <div class="save">
+          <button class="btn" type="button" id="e-save">Save changes</button>
+          <button class="btn soft" type="button" id="e-cancel">Cancel</button>
+          <button class="btn soft" type="button" id="e-start" style="margin-left:auto">Start it</button>
+          <span class="state" id="e-dirty"></span>
+        </div>
+      </form>
+
+      <aside class="p-side">
+        <div class="card">
+          <span class="eyebrow">Cost & duration estimate</span>
+          <div class="facts2" id="e-facts"></div>
+        </div>
+
+        <div class="card">
+          <span class="eyebrow">Typical startup time</span>
+          <div class="typ-bar" id="e-typ-bar"></div>
+          <div class="typ-list" id="e-typ-list"></div>
+        </div>
+
+        <div class="card">
+          <span class="eyebrow">Recent sessions</span>
+          <div class="runs-mini" id="e-runs"></div>
+        </div>
+      </aside>
+    </div>
+  </div>
+</section>
+
+<!-- ======================= HISTORY ======================= -->
+<section id="view-history" aria-label="History" hidden>
+  <div class="h-top">
+    <div class="card h-stat">
+      <span class="eyebrow">December so far</span>
+      <b><em>28.0</em> credits</b>
+      <small>of 200 monthly + 188 carried over</small>
+    </div>
+    <div class="card h-stat">
+      <span class="eyebrow">Spent while idle</span>
+      <b style="color:var(--warm-text)">3.2 credits</b>
+      <small>On with no requests (11% of total)</small>
+    </div>
+    <div class="card h-stat">
+      <span class="eyebrow">Average startup</span>
+      <b>4 min 10 s</b>
+      <small>From start to ready, all profiles</small>
+    </div>
+    <div class="card h-stat">
+      <span class="eyebrow">Next monthly top-up</span>
+      <b>Jan 1</b>
+      <small>+200 credits added automatically</small>
+    </div>
+  </div>
+
+  <div class="h-grid">
+    <div class="col">
+      <div class="card chart-card">
+        <div class="side-head">
+          <h3>Last 30 days & forecast</h3>
+          <div class="seg" role="group" aria-label="History chart">
+            <button aria-pressed="true" data-chart="daily">Per day</button>
+            <button aria-pressed="false" data-chart="balance">Balance ahead</button>
+          </div>
+        </div>
+        <svg class="chart" id="chart" viewBox="0 0 800 230" preserveAspectRatio="none" role="img"></svg>
+        <div class="legend" id="legend"></div>
+        <p class="chart-read" id="chart-read" aria-live="polite"></p>
+      </div>
+
+      <div>
+        <div class="sec"><h2>Where it went</h2></div>
+        <div class="card share" id="share"></div>
+        <div class="tipbox"><span>
+          <b>3.2 credits</b> went to machines that were on but unused. Image studio is most of it — try lowering its idle timer from 10 minutes to 5.
+        </span></div>
+      </div>
+    </div>
+
+    <div class="col">
+      <div>
+        <div class="sec">
+          <h2>What happened</h2>
+          <div class="filters" id="filters">
+            <button aria-pressed="true" data-f="all">All</button>
+            <button aria-pressed="false" data-f="auto">Automatic</button>
+            <button aria-pressed="false" data-f="err">Problems</button>
+          </div>
+        </div>
+        <div class="card events" id="events"></div>
+      </div>
+
+      <div>
+        <div class="sec"><h2>Spending limits</h2></div>
+        <div class="card limits">
+          <label class="lim">Don't start anything when fewer than <input class="input short" type="number" value="20" min="0" id="lim-min"> credits are left</label>
+          <label class="lim">Turn everything off after <input class="input short" type="number" value="15" min="1" id="lim-day"> credits in one day</label>
+          <label class="lim">Turn everything off after <input class="input short" type="number" value="120" min="1" id="lim-mo"> credits in one month</label>
+          <div style="padding-top:12px"><button class="btn soft small" id="save-limits">Save limits</button></div>
+        </div>
+      </div>
+    </div>
+  </div>
+</section>
+</main>
+
+<dialog id="dlg" aria-labelledby="dlg-h">
+  <form method="dialog" class="dlg">
+    <h2 id="dlg-h">Start a machine</h2>
+    <div class="choose" id="choose"></div>
+    <div class="estimate" id="estimate"></div>
+    <div class="dlg-foot">
+      <button class="btn soft" value="cancel">Cancel</button>
+      <button class="btn" value="ok" id="dlg-ok">Start</button>
+    </div>
+  </form>
+</dialog>
+<div class="toast" id="toast" role="status" aria-live="polite"></div>
+
+<script>
+/* ================= Sample data ================= */
+const ICONS = {
+  image: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3.5" y="4.5" width="17" height="15" rx="3.5"/><circle cx="9" cy="10" r="1.6"/><path d="M20 16l-4.5-4.5L7 19.5"/></svg>',
+  chat:  '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M5 18.5V7.5a3 3 0 0 1 3-3h8a3 3 0 0 1 3 3v6a3 3 0 0 1-3 3H9z"/><path d="M9 10h6M9 13h3.5"/></svg>',
+  term:  '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3.5" y="4.5" width="17" height="15" rx="3.5"/><path d="M8 10l2.5 2L8 14M13 14.5h3"/></svg>'
+};
+const TINT = {
+  warm: { bg: "var(--warm-bg)", fg: "var(--warm-text)", solid: "var(--warm)" },
+  blue: { bg: "var(--blue-bg)", fg: "var(--blue-text)", solid: "var(--blue)" },
+  sage: { bg: "var(--sage-bg)", fg: "var(--sage-text)", solid: "var(--sage)" }
+};
+const POWER = {
+  t4:   { name: "T4",   mem: "16 GB", label: "Basic GPU",     rate: 1.8 },
+  l4:   { name: "L4",   mem: "24 GB", label: "Good GPU",      rate: 4.8 },
+  a100: { name: "A100", mem: "40 GB", label: "Strong GPU",    rate: 11.8 },
+  h100: { name: "H100", mem: "80 GB", label: "Strongest GPU", rate: 18 },
+  cpu:  { name: "CPU",  mem: "no GPU", label: "No GPU",       rate: 0.08 }
+};
+const STEPS = ["Finding machine", "Installing tools", "Loading model", "Final check"];
+const SIM = 20; /* 1 real second = 20 simulated seconds */
+
+const profiles = [
+  { id: "image-studio", name: "Image studio", desc: "Makes images with ComfyUI", icon: "image", tint: "warm",
+    power: ["l4", "t4"], idle: 10, cap: 20, service: "comfyui", port: 18188, vmPort: 8188, health: "/system_stats", setup: "setup/image-studio.sh",
+    sync: { "New images": true, "Workflows": true, "Downloaded models": false }, typical: [6, 125, 95, 15],
+    s: { state: "on", gpu: "l4", up: 73 * 60, spent: 6.2, lastUse: 40, users: "You + opencode agent", lease: true },
+    last: "Yesterday, 48 min",
+    runs: [["Today 20:12", "L4", "1 h 12 m", "6.2 cr"], ["Yesterday 15:02", "T4", "48 m", "1.4 cr"], ["Dec 10 01:10", "L4", "1 h 04 m", "5.1 cr"]] },
+  { id: "chat-brain", name: "Chat brain", desc: "Answers your agents (Qwen 72B)", icon: "chat", tint: "blue",
+    power: ["a100", "l4"], idle: 15, cap: 40, service: "openai", port: 18080, vmPort: 8080, health: "/health", setup: "setup/chat-brain.sh",
+    sync: { "Logs": true, "Downloaded models": false }, typical: [22, 125, 230, 15],
+    s: { state: "prep", gpu: "a100", step: 2, stepT: 170, up: 317, spent: 1.0, users: "opencode agent waiting" },
+    last: "Yesterday, 1 h 16 m",
+    runs: [["Yesterday 16:40", "A100", "1 h 16 m", "14.9 cr"], ["Dec 3 22:05", "L4", "12 m", "1.0 cr"]] },
+  { id: "workbench", name: "Workbench", desc: "Quick terminal & setup jobs", icon: "term", tint: "sage",
+    power: ["cpu"], idle: 10, cap: 2, service: "shell", port: null, vmPort: null, health: null, setup: "setup/workbench.sh",
+    sync: { "Work folder": true }, typical: [8, 40, 0, 5],
+    s: { state: "off" }, last: "Yesterday, 3 h",
+    runs: [["Yesterday 20:49", "CPU", "3 h 02 m", "0.2 cr"], ["Dec 9 10:00", "CPU", "40 m", "0.1 cr"]] }
+];
+let balance = 359.4, today = 7.6;
+const LIMITS = { min: 20, day: 15, month: 120 };
+let openCard = null;
+
+/* ================= Helpers ================= */
+const $ = s => document.querySelector(s);
+const $$ = s => [...document.querySelectorAll(s)];
+const P = id => profiles.find(p => p.id === id);
+const isOn = p => ["on", "prep", "stopping"].includes(p.s.state);
+const rate = p => POWER[p.s.gpu || p.power[0]].rate;
+const live = () => profiles.filter(p => p.s.state === "on" || p.s.state === "prep").reduce((a, p) => a + rate(p), 0);
+const sum = a => a.reduce((x, y) => x + y, 0);
+const r1 = n => n < 0.1 ? "< 0.1" : (Math.round(n * 10) / 10).toString();
+const aboutRate = n => n < 0.1 ? "under 0.1" : `${r1(n)}`;
+const hm = s => { s = Math.max(0, Math.round(s)); const h = Math.floor(s / 3600), m = Math.floor(s % 3600 / 60); return h ? `${h}h ${m}m` : m ? `${m}m` : `${s}s`; };
+const ready = p => Math.max(1, Math.round(sum(p.typical) / 60));
+const iconHtml = (p, cls = "") => `<span class="ic ${cls}" style="background:${TINT[p.tint].bg};color:${TINT[p.tint].fg}" aria-hidden="true">${ICONS[p.icon]}</span>`;
+const chev = `<svg class="chev" width="13" height="8" viewBox="0 0 14 9" aria-hidden="true"><path d="M1 1l6 6 6-6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>`;
+
+let tt; function toast(m) { const t = $("#toast"); t.textContent = m; t.classList.add("show"); clearTimeout(tt); tt = setTimeout(() => t.classList.remove("show"), 3400); }
+
+/* ================= Navigation ================= */
+const VIEWS = ["home", "profiles", "history"];
+function show(v) {
+  VIEWS.forEach(x => $("#view-" + x).hidden = x !== v);
+  $$("nav.tabs button").forEach(b => b.setAttribute("aria-current", b.dataset.view === v ? "page" : "false"));
+  if (v === "profiles") closeEditor();
+  if (location.hash.slice(1) !== v) history.replaceState(null, "", "#" + v);
+  window.scrollTo(0, 0);
+}
+$$("nav.tabs button").forEach(b => b.addEventListener("click", () => show(b.dataset.view)));
+
+/* ================= Top KPIs ================= */
+function renderTop() {
+  const r = live(), cr = Math.floor(balance);
+  $("#k-bal").innerHTML = `<em>${balance.toFixed(1)}</em><small>credits</small>`;
+  if (r) {
+    const h = balance / r;
+    const when = h >= 48 ? `about ${Math.round(h / 24)} days` : `about ${Math.round(h)} hours`;
+    $("#k-runway").textContent = `Lasts ${when} at today's pace`;
+  } else {
+    $("#k-runway").textContent = "Nothing is running, balance untouched";
+  }
+  $("#k-day-txt").textContent = `${r1(today)} / ${LIMITS.day}`;
+  $("#k-day-bar").style.width = Math.min(100, today / LIMITS.day * 100) + "%";
+
+  $("#k-rate").innerHTML = r ? `${r1(r)}<small>credits / h</small>` : `0<small>credits / h</small>`;
+  const active = profiles.filter(p => p.s.state === "on" || p.s.state === "prep");
+  $("#k-rate-sub").textContent = active.length ? `Across ${active.length} active machine${active.length > 1 ? "s" : ""}` : "All machines off";
+  $("#k-burn").innerHTML = active.length
+    ? active.map(p => `<div class="burn-item"><span class="name"><i class="dot" style="background:${TINT[p.tint].solid}"></i>${p.name} <span class="muted">(${POWER[p.s.gpu].name})</span></span><b>${r1(rate(p))}/h</b></div>`).join("")
+    : `<div class="burn-item"><span class="muted">Start a profile below when you need a GPU.</span></div>`;
+  $("#g-min").textContent = `${LIMITS.min} credits`;
+  $("#g-day").textContent = `${LIMITS.day} credits / day`;
+  $("#g-mo").textContent = `${LIMITS.month} credits / mo`;
+  $("#on-count").textContent = `(${active.length})`;
+}
+
+/* ================= Machine cards ================= */
+function ruleText(p) {
+  if (p.s.lease) return `Paused (agent lease)`;
+  const left = p.idle * 60 - p.s.lastUse;
+  return `In ${hm(left)} if idle`;
+}
+function prepLeft(p) { const s = p.s; return sum(p.typical.slice(s.step)) - Math.min(s.stepT, p.typical[s.step]); }
+function prepLeftText(p) { const m = Math.round(prepLeft(p) / 60); return m < 1 ? "almost ready" : `~${m} min left`; }
+
+function cardHtml(p) {
+  const s = p.s, open = openCard === p.id;
+  let pill, strip, acts, detBody = "";
+
+  if (s.state === "on") {
+    pill = `<span class="pill on"><i></i><span data-f="pill">Running · ${hm(s.up)}</span></span>`;
+    const addr = p.port
+      ? `<span class="inline-act"><button class="mini-copy" data-copy="localhost:${p.port}">localhost:${p.port}</button></span>`
+      : `<strong>cm ssh ${p.id}</strong>`;
+    strip = `<div class="m-strip">
+      <div class="m-kv"><span>Open at</span>${addr}</div>
+      <div class="m-kv"><span>Who's using it</span><strong>${s.users}</strong></div>
+      <div class="m-kv"><span>Auto turn-off</span><strong data-f="rule">${ruleText(p)}</strong></div>
+    </div>`;
+    acts = `
+      ${p.service === "comfyui" ? `<button class="btn small" data-toast="Would open http://localhost:${p.port} in a new tab.">Open ComfyUI</button>` : ""}
+      <button class="btn soft small" data-act="extend" data-id="${p.id}">Keep +1h</button>
+      <button class="btn quiet-danger" data-act="stop" data-id="${p.id}">Turn off</button>
+      <button class="toggle-det" data-toggle="${p.id}" aria-expanded="${open}">Details ${chev}</button>`;
+    const savedList = Object.entries(p.sync).filter(([, v]) => v).map(([k]) => k).join(", ") || "Nothing configured";
+    const pct = Math.min(100, s.spent / p.cap * 100);
+    detBody = `
+      <div class="det-grid">
+        <div class="det-box">
+          <span>Session budget (${s.spent.toFixed(1)} of ${p.cap} credits)</span>
+          <div class="track" style="margin:6px 0 4px;background:#fff"><span data-f="capbar" style="width:${pct}%;background:var(--warm)"></span></div>
+          <b>~${hm((p.cap - s.spent) / rate(p) * 3600)} remaining before cap</b>
+        </div>
+        <div class="det-box">
+          <span>Saved to Google Drive on stop</span>
+          <b>${savedList}</b>
+        </div>
+      </div>
+      <div style="display:flex;justify-content:space-between;align-items:center">
+        <span>Machine: <b>${POWER[s.gpu].label} (${POWER[s.gpu].name} · ${POWER[s.gpu].mem})</b></span>
+        <button class="link" data-act="tech" data-id="${p.id}">Technical details</button>
+      </div>
+      <div data-tech="${p.id}" hidden>${techHtml(p)}</div>`;
+  } else if (s.state === "prep") {
+    pill = `<span class="pill prep"><i></i><span data-f="pill">Getting ready · ${prepLeftText(p)}</span></span>`;
+    strip = `<div class="prep-strip">
+      <div class="prep-top"><span>Step ${s.step + 1} of 4: ${STEPS[s.step]}</span><span data-f="eta">${prepLeftText(p)}</span></div>
+      <div class="prep-steps" data-f="psteps">${prepStepsHtml(p)}</div>
+    </div>`;
+    acts = `
+      ${p.port ? `<span class="muted" style="font-size:13px">Will be at <button class="mini-copy" data-copy="localhost:${p.port}">localhost:${p.port}</button></span>` : ""}
+      <button class="btn soft small" data-act="stop" data-id="${p.id}">Cancel</button>
+      <button class="toggle-det" data-toggle="${p.id}" aria-expanded="${open}">Details ${chev}</button>`;
+    detBody = `<div class="det-grid">
+      <div class="det-box"><span>Who's waiting</span><b>${s.users}</b></div>
+      <div class="det-box"><span>Allocated machine</span><b>${POWER[s.gpu].name} (${POWER[s.gpu].mem})</b></div>
+    </div>`;
+  } else {
+    pill = `<span class="pill stopping"><i></i>Turning off, saving files…</span>`;
+    strip = "";
+    acts = "";
+  }
+
+  return `<div class="card m-card ${open ? "open" : ""}" data-id="${p.id}">
+    <div class="m-head">
+      ${iconHtml(p)}
+      <div class="m-title">
+        <div class="m-title-row">
+          <b>${p.name}</b>
+          <span class="pill gpu">${POWER[s.gpu].name}</span>
+          ${pill}
+        </div>
+        <div class="m-desc">${p.desc}</div>
+      </div>
+      <div class="m-cost">
+        <b data-f="spent">${(s.spent || 0).toFixed(1)} cr</b>
+        <small>${r1(rate(p))} cr/h</small>
+      </div>
+    </div>
+    ${strip}
+    ${acts ? `<div class="m-foot">${acts}</div>` : ""}
+    <div class="more"><div><div class="det">${detBody}</div></div></div>
+  </div>`;
+}
+
+function prepStepsHtml(p) {
+  return STEPS.map((st, i) => {
+    const pct = i < p.s.step ? 100 : i === p.s.step ? Math.min(100, p.s.stepT / Math.max(1, p.typical[i]) * 100) : 0;
+    const cls = i < p.s.step ? "done" : i === p.s.step ? "now" : "";
+    return `<div class="prep-step ${cls}"><div class="prep-bar"><i style="width:${pct}%"></i></div><span>${i + 1}. ${st}</span></div>`;
+  }).join("");
+}
+
+function techHtml(p) {
+  return `<div class="tech">
+    <div>Bridged <b>localhost:${p.port} → vm:${p.vmPort}</b> · Health check <b>${p.health} 200 OK</b> · Ready in 4m 01s.</div>
+    <pre>20:16  ready, health check passed
+20:31  POST /prompt (browser)
+21:02  opencode took lease (render-batch-12)
+21:22  POST /prompt (opencode)</pre>
+    <div class="cmds">
+      <button class="cmd" data-copy="cm status ${p.id} --json">cm status ${p.id} --json</button>
+      <button class="cmd" data-copy="cm logs ${p.id} -f">cm logs ${p.id} -f</button>
+      <button class="cmd" data-copy="cm down ${p.id}">cm down ${p.id}</button>
+    </div>
+  </div>`;
+}
+
+let homeKey = "";
+function renderHome(force) {
+  renderTop();
+  const on = profiles.filter(isOn), off = profiles.filter(p => !isOn(p));
+  const key = profiles.map(p => p.id + p.s.state + (p.s.step ?? "") + p.name + p.idle + p.cap).join("|") + openCard;
+  if (!force && key === homeKey) { lightUpdate(on); return; }
+  homeKey = key;
+  $("#running").innerHTML = on.length ? on.map(cardHtml).join("")
+    : `<div class="card empty">No machines are running right now. Pick one below to start.</div>`;
+  $("#offlist").innerHTML = off.length ? off.map(p => `
+    <div class="card off-card">
+      <div class="off-card-top">
+        ${iconHtml(p)}
+        <div style="flex:1;min-width:0"><b>${p.name}</b><small>${p.desc}</small></div>
+        <button class="btn soft small" data-act="start" data-id="${p.id}">Start</button>
+      </div>
+      <div class="off-meta">
+        <span>${POWER[p.power[0]].name} · ${aboutRate(POWER[p.power[0]].rate)} cr/h · ~${ready(p)}m</span>
+        <span>${p.last || "Never used"}</span>
+      </div>
+    </div>`).join("") : `<div class="card empty" style="grid-column:1/-1;padding:18px">Every profile is currently active.</div>`;
+}
+
+function lightUpdate(on) {
+  on.forEach(p => {
+    const c = $(`.m-card[data-id="${p.id}"]`); if (!c) return;
+    const set = (f, v) => { const el = c.querySelector(`[data-f="${f}"]`); if (el && el.innerHTML !== v) el.innerHTML = v; };
+    set("spent", `${p.s.spent.toFixed(1)} cr`);
+    if (p.s.state === "on") {
+      set("pill", `Running · ${hm(p.s.up)}`);
+      set("rule", ruleText(p));
+      const cb = c.querySelector('[data-f="capbar"]'); if (cb) cb.style.width = Math.min(100, p.s.spent / p.cap * 100) + "%";
+    }
+    if (p.s.state === "prep") {
+      set("pill", `Getting ready · ${prepLeftText(p)}`);
+      set("eta", prepLeftText(p));
+      set("psteps", prepStepsHtml(p));
+    }
+  });
+}
+
+document.addEventListener("click", e => {
+  const tg = e.target.closest("[data-toggle]");
+  if (tg) { openCard = openCard === tg.dataset.toggle ? null : tg.dataset.toggle; renderHome(true); return; }
+
+  const go = e.target.closest("[data-go]");
+  if (go) { show(go.dataset.go); return; }
+
+  const a = e.target.closest("[data-act]");
+  if (a) {
+    const p = P(a.dataset.id), act = a.dataset.act;
+    if (act === "stop") stop(p);
+    if (act === "start") openStart(p.id);
+    if (act === "extend") { toast(`${p.name} stays on for at least 1 more hour.`); log("you", `Kept ${p.name} on for 1 more hour.`, ""); }
+    if (act === "tech") { const el = $(`[data-tech="${p.id}"]`); el.hidden = !el.hidden; a.textContent = el.hidden ? "Technical details" : "Hide technical details"; }
+    return;
+  }
+  const c = e.target.closest("[data-copy]");
+  if (c) { navigator.clipboard?.writeText(c.dataset.copy); toast(`Copied ${c.dataset.copy}`); return; }
+  const t = e.target.closest("[data-toast]");
+  if (t) toast(t.dataset.toast);
+});
+
+function stop(p) {
+  const wasPrep = p.s.state === "prep", spent = p.s.spent, up = p.s.up;
+  p.s.state = "stopping"; renderHome(true);
+  setTimeout(() => {
+    p.s = { state: "off" };
+    p.last = wasPrep ? "Cancelled" : `Today, ${hm(up)}`;
+    if (openCard === p.id) openCard = null;
+    renderHome(true); renderPlist();
+    const saved = Object.entries(p.sync).filter(([, v]) => v).map(([k]) => k.toLowerCase()).join(" and ");
+    toast(wasPrep ? `${p.name} cancelled. No longer spending.` : `${p.name} turned off. ${saved ? saved[0].toUpperCase() + saved.slice(1) + " saved to Drive." : ""}`);
+    log("you", wasPrep ? `Cancelled ${p.name} before it was ready.` : `Turned off ${p.name}.`, wasPrep ? "" : `${spent.toFixed(1)} credits in ${hm(up)}.`);
+  }, 1000);
+}
+function start(p) {
+  p.s = { state: "prep", gpu: p.power[0], step: 0, stepT: 0, up: 0, spent: 0, users: "You", lastUse: 0 };
+  openCard = p.id;
+  renderHome(true); renderPlist();
+  toast(`Starting ${p.name}. Ready in about ${ready(p)} min.`);
+  log("you", `Started ${p.name}.`, `${POWER[p.power[0]].label}, ${aboutRate(POWER[p.power[0]].rate)} cr/h.`);
+}
+
+/* ================= Simulation ================= */
+setInterval(() => {
+  let changed = false;
+  profiles.forEach(p => {
+    const s = p.s;
+    if (s.state !== "on" && s.state !== "prep") return;
+    s.up += SIM;
+    const c = rate(p) * SIM / 3600; s.spent += c; balance = Math.max(0, balance - c); today += c;
+    if (s.state === "prep") {
+      s.stepT += SIM;
+      while (s.state === "prep" && s.stepT >= p.typical[s.step]) {
+        s.stepT -= p.typical[s.step]; s.step++; changed = true;
+        if (s.step >= STEPS.length) {
+          s.state = "on"; s.lastUse = 0;
+          s.lease = s.users.includes("agent");
+          s.users = s.users.includes("agent") ? "opencode agent" : "You";
+          toast(p.port ? `${p.name} is ready at localhost:${p.port}` : `${p.name} is ready.`);
+          log("system", `${p.name} is ready.`, p.port ? `Open at localhost:${p.port}.` : "");
+        }
+      }
+    } else {
+      s.lastUse += SIM;
+      if (Math.random() < 0.1) s.lastUse = 0;
+    }
+  });
+  renderHome(changed);
+}, 1000);
+let hb = 12; setInterval(() => {
+  hb = (hb + 1) % 30;
+  $("#hb-txt").textContent = `Connected · ${hb}s`;
+  if (hb === 0) { const d = $("#hb"); d.classList.remove("beat"); void d.offsetWidth; d.classList.add("beat"); }
+}, 1000);
+
+/* ================= Start dialog ================= */
+const dlg = $("#dlg");
+function openStart(pre) {
+  const off = profiles.filter(p => !isOn(p));
+  const sel = pre && !isOn(P(pre)) ? pre : off[0]?.id;
+  $("#choose").innerHTML = profiles.map(p => {
+    const busy = isOn(p);
+    return `<label><input type="radio" name="pick" value="${p.id}" ${busy ? "disabled" : ""} ${p.id === sel ? "checked" : ""}>${iconHtml(p, "sm")}
+      <span class="t"><b>${p.name}</b><small>${busy ? "Already active" : p.desc}</small></span>
+      <small>${aboutRate(POWER[p.power[0]].rate)} cr/h</small></label>`;
+  }).join("");
+  estimate(); dlg.showModal();
+}
+function estimate() {
+  const v = dlg.querySelector('input[name="pick"]:checked')?.value, p = v && P(v), box = $("#estimate");
+  box.className = "estimate";
+  if (!p) { box.textContent = "All profiles are already running."; $("#dlg-ok").disabled = true; return; }
+  if (balance < LIMITS.min) { box.className = "estimate warn"; box.textContent = `Balance is below your ${LIMITS.min}-credit minimum. Adjust this in History → Spending limits.`; $("#dlg-ok").disabled = true; return; }
+  const r = POWER[p.power[0]].rate, h = balance / (live() + r);
+  box.innerHTML = `Costs <b>${aboutRate(r)} credits/hour</b> and is usually ready in <b>${ready(p)} min</b>. With it on, your credits last <b>${h >= 48 ? "about " + Math.round(h / 24) + " days" : "about " + Math.round(h) + " hours"}</b>. Auto-closes after ${p.idle} min unused.`;
+  $("#dlg-ok").disabled = false;
+}
+$("#choose").addEventListener("change", estimate);
+$("#start-btn").addEventListener("click", () => openStart());
+dlg.addEventListener("close", () => { if (dlg.returnValue === "ok") { const v = dlg.querySelector('input[name="pick"]:checked')?.value; if (v) start(P(v)); } });
+
+/* ================= Profiles (cards + edit view) ================= */
+let editing = "image-studio", draft, isNewDraft = false;
+const KEYS = ["name", "desc", "power", "idle", "cap", "sync", "service", "setup", "port", "vmPort", "health"];
+const pick = o => JSON.parse(JSON.stringify(Object.fromEntries(KEYS.map(k => [k, o[k]]))));
+const stateMeta = p => ({
+  on: ["Running", "on"],
+  prep: ["Getting ready", "prep"],
+  stopping: ["Turning off", "stopping"],
+  off: ["Off", "off"]
+})[p.s.state];
+const serviceLabel = p => p.service === "comfyui" ? `ComfyUI · localhost:${p.port}` : p.service === "openai" ? `OpenAI API · localhost:${p.port}` : "Terminal only (cm ssh)";
+
+function renderPlist() {
+  $("#prof-grid").innerHTML = profiles.map(p => {
+    const first = POWER[p.power[0]];
+    const [stLabel, stCls] = stateMeta(p);
+    const saved = Object.entries(p.sync).filter(([, v]) => v).map(([k]) => k).join(", ") || "Nothing";
+    const lastRun = p.runs[0] ? `${p.runs[0][3]} · ${p.runs[0][0].replace("Yesterday", "Yest.")}` : (p.last || "Never used");
+    const actionBtn = isOn(p)
+      ? `<button type="button" class="btn soft small" data-pgo="${p.id}">View on Dashboard</button>`
+      : `<button type="button" class="btn soft small" data-act="start" data-id="${p.id}">Start</button>`;
+    return `<article class="card prof-card">
+      <div class="prof-top">
+        ${iconHtml(p)}
+        <div class="prof-top-main">
+          <div class="prof-top-row">
+            <b>${p.name}</b>
+            <span class="pill ${stCls}"><i></i>${stLabel}</span>
+          </div>
+          <p>${p.desc}</p>
+        </div>
+      </div>
+      <div class="prof-stats">
+        <div class="prof-stat"><span>Power & cost</span><b>${p.power.map(g => POWER[g].name).join(" → ")} · ${aboutRate(first.rate)} cr/h</b></div>
+        <div class="prof-stat"><span>Typical startup</span><b>~${ready(p)} min</b></div>
+        <div class="prof-stat"><span>Auto-stop rules</span><b>${p.idle}m idle · ${p.cap} cr cap</b></div>
+        <div class="prof-stat"><span>Last session</span><b>${lastRun}</b></div>
+      </div>
+      <div class="prof-lines">
+        <div class="prof-line"><span>Endpoint</span><b>${serviceLabel(p)}</b></div>
+        <div class="prof-line"><span>Saves to Drive</span><b>${saved}</b></div>
+      </div>
+      <div class="prof-foot">
+        <button type="button" class="btn small" data-edit="${p.id}">Edit</button>
+        ${actionBtn}
+      </div>
+    </article>`;
+  }).join("");
+}
+
+function openEditor(id, isNew = false) {
+  editing = id;
+  isNewDraft = isNew;
+  loadEditor();
+  $("#p-browse").hidden = true;
+  $("#p-edit").hidden = false;
+  window.scrollTo(0, 0);
+}
+function closeEditor() {
+  if (isNewDraft) {
+    const idx = profiles.findIndex(p => p.id === editing);
+    if (idx >= 0) profiles.splice(idx, 1);
+    isNewDraft = false;
+  }
+  $("#p-edit").hidden = true;
+  $("#p-browse").hidden = false;
+  renderPlist();
+}
+
+function loadEditor() {
+  const p = P(editing); draft = pick(p);
+  $("#e-name").value = draft.name; $("#e-desc").value = draft.desc;
+  $("#e-idle").value = draft.idle; $("#e-cap").value = draft.cap;
+  $("#e-service").value = draft.service; $("#e-setup").value = draft.setup;
+  $("#e-port").value = draft.port ?? ""; $("#e-vmport").value = draft.vmPort ?? ""; $("#e-health").value = draft.health ?? "";
+  $("#e-sync").innerHTML = Object.entries(draft.sync).map(([k, v]) => `<label><input type="checkbox" data-sync="${k}" ${v ? "checked" : ""}>${k}</label>`).join("");
+  $("#e-ic").outerHTML = iconHtml(p).replace('class="ic "', 'class="ic" id="e-ic"');
+  $("#e-id").textContent = p.id;
+  renderDraft();
+}
+function renderDraft() {
+  const p = P(editing), first = POWER[draft.power[0]];
+  $("#e-title").textContent = draft.name || "Untitled";
+  $("#edit-crumb").textContent = isNewDraft ? "Creating new profile" : `Editing ${draft.name || "profile"}`;
+  $("#e-summary").textContent = draft.desc;
+  $("#e-power").innerHTML = Object.entries(POWER).map(([k, g]) => {
+    const i = draft.power.indexOf(k);
+    return `<label><input type="checkbox" data-power="${k}" ${i >= 0 ? "checked" : ""}><b>${g.label}</b><span>${g.name} · ${r1(g.rate)} cr/h</span>${i >= 0 && draft.power.length > 1 ? `<i class="order">${i + 1}</i>` : ""}</label>`;
+  }).join("");
+  $("#e-power-hint").textContent = `With ${first.name} (${first.label.toLowerCase()}), 200 monthly credits cover about ${Math.round(200 / first.rate)} hours.`;
+  $("#e-idle-out").textContent = `${draft.idle} minutes`;
+  $("#e-cap-hint").textContent = `That's about ${hm(draft.cap / first.rate * 3600)} on ${first.name}.`;
+
+  /* Sidebar */
+  $("#e-facts").innerHTML = `
+    <div class="fact"><span>Cost</span><b>${r1(first.rate)} cr/h</b></div>
+    <div class="fact"><span>Ready in</span><b>~${ready(p)} min</b></div>
+    <div class="fact"><span>Max session</span><b>${hm(draft.cap / first.rate * 3600)}</b></div>
+    <div class="fact"><span>Worst idle</span><b>${(first.rate * draft.idle / 60).toFixed(2)} cr</b></div>`;
+  const t = p.typical;
+  $("#e-typ-bar").innerHTML = t.map(v => `<span style="flex:${Math.max(v, 1)}"></span>`).join("");
+  $("#e-typ-list").innerHTML = STEPS.map((st, i) => `<div><span>${st}</span><b>${t[i] ? hm(t[i]) : "—"}</b></div>`).join("");
+  $("#e-runs").innerHTML = p.runs.length
+    ? p.runs.map(r => `<div class="run-row"><div><b>${r[0]}</b><small>${r[1]} · ${r[2]}</small></div><b>${r[3]}</b></div>`).join("")
+    : `<span class="muted">No sessions recorded yet.</span>`;
+
+  const dirty = isNewDraft || JSON.stringify(draft) !== JSON.stringify(pick(p));
+  $("#e-dirty").textContent = dirty ? (isOn(p) ? "Active machines keep old settings until restarted." : "") : "";
+  $("#e-start").textContent = isOn(p) ? "View on Dashboard" : "Start it";
+  renderYaml(p);
+}
+function yaml(d, id) {
+  const sync = Object.entries(d.sync).filter(([, v]) => v).map(([k]) => k.toLowerCase().replace(/ /g, "_"));
+  return [["name", id], ["description", d.desc], ["gpu", `[${d.power.map(g => POWER[g].name).join(", ")}]`], ["setup", d.setup],
+    ["contract:", null], ["  service", d.service], ["  local_port", d.port ?? "none"], ["  vm_port", d.vmPort ?? "none"], ["  health", d.health ?? "none"],
+    ["idle_minutes", d.idle], ["budget_per_session", d.cap], ["pre_stop_sync", `[${sync.join(", ")}]`]];
+}
+function renderYaml(p) {
+  const now = yaml(draft, p.id), saved = yaml(pick(p), p.id);
+  $("#e-yaml").innerHTML = now.map(([k, v], i) => {
+    const l = v === null ? `<span class="k">${k}</span>` : `<span class="k">${k}:</span> ${v}`;
+    return String(saved[i][1]) !== String(v) ? `<span class="chg">${l}</span>` : l;
+  }).join("\n");
+}
+$("#prof-grid").addEventListener("click", e => {
+  const ed = e.target.closest("[data-edit]");
+  if (ed) { openEditor(ed.dataset.edit); return; }
+  const go = e.target.closest("[data-pgo]");
+  if (go) { openCard = go.dataset.pgo; renderHome(true); show("home"); }
+});
+$("#new-prof").addEventListener("click", () => {
+  const n = profiles.length + 1, id = `custom-${n}`;
+  profiles.push({
+    id, name: `Custom room ${n}`, desc: "New environment", icon: "term", tint: "sage",
+    power: ["cpu"], idle: 10, cap: 5, service: "shell", port: null, vmPort: null, health: null, setup: `setup/${id}.sh`,
+    sync: { "Work folder": true }, typical: [8, 45, 0, 5], s: { state: "off" }, last: "Never used", runs: []
+  });
+  openEditor(id, true);
+});
+$("#back-profiles").addEventListener("click", closeEditor);
+$("#e-cancel").addEventListener("click", closeEditor);
+$("#editor").addEventListener("input", e => {
+  const t = e.target, map = { "e-name": "name", "e-desc": "desc", "e-setup": "setup", "e-service": "service", "e-health": "health" };
+  if (map[t.id]) draft[map[t.id]] = t.value;
+  if (t.id === "e-idle") draft.idle = +t.value;
+  if (t.id === "e-cap") draft.cap = Math.max(1, +t.value || 1);
+  if (t.id === "e-port") draft.port = t.value ? +t.value : null;
+  if (t.id === "e-vmport") draft.vmPort = t.value ? +t.value : null;
+  if (t.dataset.sync) draft.sync[t.dataset.sync] = t.checked;
+  if (t.dataset.power) {
+    const k = t.dataset.power;
+    draft.power = t.checked ? [...draft.power, k] : draft.power.filter(x => x !== k);
+    if (!draft.power.length) { draft.power = [k]; toast("Pick at least one."); }
+  }
+  renderDraft();
+});
+$("#adv-toggle").addEventListener("click", e => {
+  const b = e.currentTarget, a = $("#adv"); a.hidden = !a.hidden;
+  b.setAttribute("aria-expanded", !a.hidden); b.classList.toggle("open", !a.hidden);
+});
+$("#e-save").addEventListener("click", () => {
+  Object.assign(P(editing), JSON.parse(JSON.stringify(draft)));
+  isNewDraft = false;
+  closeEditor();
+  renderHome(true); renderShare();
+  toast(`${draft.name} saved.`);
+});
+$("#e-start").addEventListener("click", () => {
+  if (isOn(P(editing))) { openCard = editing; renderHome(true); show("home"); }
+  else {
+    if (isNewDraft) { Object.assign(P(editing), JSON.parse(JSON.stringify(draft))); isNewDraft = false; }
+    show("home"); openStart(editing);
+  }
+});
+$("#yaml-copy").addEventListener("click", () => { navigator.clipboard?.writeText($("#e-yaml").textContent); toast("profile.yaml copied"); });
+
+/* ================= Charts (Dashboard mini + History full) ================= */
+const DAYS = [0.1,0,2.4,5.2,0.3,0,0,1.1,7.8,3.0,0.2,0,4.6,6.1,0.4,0,0,0.9,2.2,0,0,8.4,3.3,0.1,0,1.6,4.9,0.2,0.3,7.3];
+const START = new Date(2026, 10, 13);
+const dayDate = i => { const d = new Date(START); d.setDate(START.getDate() + i); return d; };
+const short = d => d.toLocaleDateString("en-GB", { day: "numeric", month: "short" });
+const SPLIT = DAYS.map((v, i) => !v ? [0, 0, 0] : (v < 0.5 ? [0, 0, v] : [[.25, .7, .05], [.8, .15, .05], [.55, .4, .05]][i % 3].map(x => x * v)));
+const ORDER = ["image-studio", "chat-brain", "workbench"];
+let chartMode = "daily", miniMode = "daily";
+
+function drawChart(svg, legendEl, readEl, mode, opts) {
+  const { W, H, sliceFrom, barGap } = opts;
+  if (mode === "daily") {
+    const days = DAYS.slice(sliceFrom), split = SPLIT.slice(sliceFrom), n = days.length;
+    const slot = W / n, bw = slot - barGap, max = 10, y = v => v / max * H;
+    let g = `<line x1="0" x2="${W}" y1="${H}" y2="${H}" stroke="var(--line-2)"/>`;
+    split.forEach((parts, idx) => {
+      const i = idx + sliceFrom;
+      let acc = 0; const x = idx * slot + barGap / 2, total = sum(parts);
+      if (total) {
+        const cid = `${svg.id}-c${i}`;
+        g += `<clipPath id="${cid}"><rect x="${x}" y="${H - y(total)}" width="${bw}" height="${y(total) + 6}" rx="5"/></clipPath><g clip-path="url(#${cid})">`;
+        parts.forEach((v, k) => { if (!v) return; g += `<rect x="${x}" y="${H - y(acc + v)}" width="${bw}" height="${y(v)}" fill="${TINT[P(ORDER[k]).tint].solid}"/>`; acc += v; });
+        g += `</g>`;
+      } else g += `<rect x="${x}" y="${H - 3}" width="${bw}" height="3" rx="1.5" fill="var(--line-2)"/>`;
+      g += `<rect data-i="${i}" x="${idx * slot}" y="0" width="${slot}" height="${H}" fill="transparent"/>`;
+    });
+    const labelIdx = sliceFrom === 0 ? [0, 7, 14, 21] : [0, 6];
+    labelIdx.forEach(idx => g += `<text x="${idx * slot + barGap / 2}" y="${H + 18}">${short(dayDate(idx + sliceFrom))}</text>`);
+    g += `<text x="${W}" y="${H + 18}" text-anchor="end">Today</text>`;
+    svg.innerHTML = g;
+    legendEl.innerHTML = ORDER.map(id => `<span><i style="background:${TINT[P(id).tint].solid}"></i>${P(id).name}</span>`).join("");
+    readEl.textContent = "Point at a day to see what it used.";
+  } else {
+    const total = 60, x = i => i / (total - 1) * W, max = 600, y = v => H - Math.max(0, v) / max * H, t = 29;
+    const hist = []; hist[t] = balance; for (let i = t; i > 0; i--) hist[i - 1] = hist[i] + DAYS[i] - (i === 18 ? 200 : 0);
+    const avg = sum(DAYS) / DAYS.length;
+    const line = hist.map((v, i) => `${i ? "L" : "M"}${x(i)},${y(v)}`).join("");
+    let ahead = `M${x(t)},${y(balance)}`; for (let i = t + 1; i < total; i++) ahead += `L${x(i)},${y(balance - avg * (i - t) + (i >= 49 ? 200 : 0))}`;
+    const r = live(), dz = r ? balance / (r * 24) : 0;
+    svg.innerHTML = `
+      <path d="${line}L${x(t)},${H}L0,${H}Z" fill="var(--warm-bg)" opacity=".7"/>
+      <path d="${line}" fill="none" stroke="var(--warm)" stroke-width="2.5" stroke-linejoin="round"/>
+      <path d="${ahead}" fill="none" stroke="var(--faint)" stroke-width="2" stroke-dasharray="2 6" stroke-linecap="round"/>
+      ${r ? `<path d="M${x(t)},${y(balance)}L${x(t + dz)},${H}" stroke="var(--red)" stroke-width="2" stroke-dasharray="5 4" opacity=".7"/>` : ""}
+      <circle cx="${x(t)}" cy="${y(balance)}" r="4.5" fill="#fff" stroke="var(--warm)" stroke-width="2.5"/>
+      <line x1="${x(49)}" x2="${x(49)}" y1="8" y2="${H}" stroke="var(--line-2)" stroke-dasharray="3 4"/>
+      <text x="${x(49) + 5}" y="18">+200 Jan 1</text>
+      <line x1="0" x2="${W}" y1="${H}" y2="${H}" stroke="var(--line-2)"/>
+      <text x="0" y="${H + 18}">${short(dayDate(0))}</text><text x="${x(t)}" y="${H + 18}" text-anchor="middle">Today</text><text x="${W}" y="${H + 18}" text-anchor="end">${short(dayDate(59))}</text>`;
+    legendEl.innerHTML = `<span><i style="background:var(--warm)"></i>Balance</span><span><i style="background:var(--faint)"></i>Usual pace</span>${r ? `<span><i style="background:var(--red);opacity:.7"></i>Current burn</span>` : ""}`;
+    readEl.textContent = r ? `Usual pace (${r1(avg)}/day) lasts well past Jan 1. Current burn runs out in ~${Math.round(balance / r)}h.` : `Usual pace (${r1(avg)}/day) lasts well past Jan 1.`;
+  }
+}
+
+function attachHover(svg, readEl, getMode) {
+  svg.addEventListener("mousemove", e => {
+    if (getMode() !== "daily") return;
+    const r = e.target.closest("[data-i]"); if (!r) return;
+    const i = +r.dataset.i, [a, b, c] = SPLIT[i], d = i === 29 ? "Today" : short(dayDate(i));
+    readEl.textContent = DAYS[i] ? `${d}: ${r1(DAYS[i])} credits (` + [["Image studio", a], ["Chat brain", b], ["Workbench", c]].filter(x => x[1] >= 0.05).map(x => `${x[0]} ${r1(x[1])}`).join(", ") + ")" : `${d}: nothing was on.`;
+  });
+}
+attachHover($("#chart"), $("#chart-read"), () => chartMode);
+attachHover($("#mini-chart"), $("#mini-read"), () => miniMode);
+
+$$("[data-chart]").forEach(b => b.addEventListener("click", () => {
+  chartMode = b.dataset.chart; $$("[data-chart]").forEach(x => x.setAttribute("aria-pressed", x === b));
+  drawChart($("#chart"), $("#legend"), $("#chart-read"), chartMode, { W: 800, H: 195, sliceFrom: 0, barGap: 8 });
+}));
+$$("[data-mchart]").forEach(b => b.addEventListener("click", () => {
+  miniMode = b.dataset.mchart; $$("[data-mchart]").forEach(x => x.setAttribute("aria-pressed", x === b));
+  drawChart($("#mini-chart"), $("#mini-legend"), $("#mini-read"), miniMode, { W: 460, H: 128, sliceFrom: 16, barGap: 7 });
+}));
+
+function renderShare() {
+  const rows = [["image-studio", 16.4, "9 sessions"], ["chat-brain", 10.6, "2 sessions"], ["workbench", 1.0, "14 sessions"]];
+  $("#share").innerHTML = rows.map(([id, v, n]) => {
+    const p = P(id);
+    return `<div class="share-row">${iconHtml(p)}
+      <div><b>${p.name}</b><small>${n}, ${aboutRate(POWER[p.power[0]].rate)} credits/h</small><div class="share-bar"><span style="width:${v / 28 * 100}%;background:${TINT[p.tint].solid}"></span></div></div>
+      <div class="val">${v.toFixed(1)}<small> credits</small></div></div>`;
+  }).join("");
+  $("#mini-share").innerHTML = rows.map(([id, v, n]) => {
+    const p = P(id);
+    return `<div class="sc-row">
+      <div class="sc-top"><div><b>${p.name}</b><span>${n}</span></div><b>${v.toFixed(1)} cr</b></div>
+      <div class="track"><span style="width:${v / 28 * 100}%;background:${TINT[p.tint].solid}"></span></div>
+    </div>`;
+  }).join("");
+}
+
+const EVENTS = [
+  ["Today", "21:28", "agent", "opencode started Chat brain.", "Requested Qwen 72B via llama-swap."],
+  ["Today", "20:16", "system", "Image studio is ready.", "Setup took 4m 01s."],
+  ["Today", "20:12", "you", "You started Image studio.", ""],
+  ["Yesterday", "23:51", "auto", "Workbench turned itself off.", "Nobody used it for 10 minutes."],
+  ["Yesterday", "17:56", "auto", "Chat brain turned itself off.", "Reached its 40-credit budget. Logs saved to Drive."],
+  ["Yesterday", "14:58", "err", "Fallback GPU used for Image studio.", "No L4 was free, started on T4 instead."],
+  ["Dec 10", "02:19", "auto", "Image studio turned itself off.", "This computer went quiet at 02:14 (probably asleep)."]
+];
+let evFilter = "all";
+function log(kind, text, sub) {
+  EVENTS.unshift(["Today", new Date().toTimeString().slice(0, 5), kind, text, sub]);
+  renderEvents();
+}
+function renderEvents() {
+  const filtered = EVENTS.filter(e => evFilter === "all" || e[2] === evFilter);
+  const tag = { auto: ["Automatic", "auto"], err: ["Problem", "err"], agent: ["Agent", ""], you: ["", ""], system: ["", ""] };
+  let last = "", html = "";
+  filtered.forEach(([day, t, k, text, sub]) => {
+    if (day !== last) { html += `<div class="ev-day">${day}</div>`; last = day; }
+    const tg = tag[k][0] ? `<span class="tag-mini ${tag[k][1]}">${tag[k][0]}</span>` : "";
+    html += `<div class="ev"><time>${t}</time><p>${text}${tg}${sub ? `<small>${sub}</small>` : ""}</p></div>`;
+  });
+  $("#events").innerHTML = html || `<p class="muted" style="padding:16px 0">No matching events.</p>`;
+
+  $("#mini-events").innerHTML = EVENTS.slice(0, 4).map(([, t, k, text, sub]) => {
+    const tg = tag[k][0] ? `<span class="tag-mini ${tag[k][1]}">${tag[k][0]}</span>` : "";
+    return `<div class="ev-mini-row"><time>${t}</time><div>${text}${tg}${sub ? `<small>${sub}</small>` : ""}</div></div>`;
+  }).join("");
+}
+$("#filters").addEventListener("click", e => {
+  const b = e.target.closest("[data-f]"); if (!b) return;
+  evFilter = b.dataset.f;
+  $$("#filters button").forEach(x => x.setAttribute("aria-pressed", x === b));
+  renderEvents();
+});
+$("#save-limits").addEventListener("click", () => {
+  LIMITS.min = +$("#lim-min").value || 0;
+  LIMITS.day = +$("#lim-day").value || 1;
+  LIMITS.month = +$("#lim-mo").value || 1;
+  renderTop();
+  toast("Limits saved. They apply to you and to every agent.");
+});
+
+/* ================= Init ================= */
+renderHome(true);
+renderPlist();
+loadEditor();
+drawChart($("#mini-chart"), $("#mini-legend"), $("#mini-read"), miniMode, { W: 460, H: 128, sliceFrom: 16, barGap: 7 });
+drawChart($("#chart"), $("#legend"), $("#chart-read"), chartMode, { W: 800, H: 195, sliceFrom: 0, barGap: 8 });
+renderShare();
+renderEvents();
+if (VIEWS.includes(location.hash.slice(1))) show(location.hash.slice(1));
+</script>
+</body>
+</html>

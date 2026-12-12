@@ -1,0 +1,326 @@
+use std::sync::Arc;
+use std::time::Duration;
+
+use chrono::Utc;
+use cm_colab::MockColabClient;
+use cm_core::{AppPaths, Database, GpuTier, SessionState, SpendingLimits};
+use cm_web::build_router;
+use cm_web::manager::ManagerState;
+use tokio::net::TcpListener;
+
+fn temp_paths() -> (std::path::PathBuf, AppPaths) {
+    let root = std::env::temp_dir().join(format!("cm-int-{}", uuid::Uuid::new_v4()));
+    let paths = AppPaths {
+        config_dir: root.join("config"),
+        profiles_dir: root.join("config/profiles"),
+        scripts_dir: root.join("config/setup"),
+        data_dir: root.join("data"),
+        db_path: root.join("data/state.db"),
+        logs_dir: root.join("data/logs"),
+        colab_adc_file: root.join("config/colab-adc.json"),
+        colab_sessions_file: root.join("colab-sessions.json"),
+        daemon_host: "127.0.0.1".to_owned(),
+        daemon_port: 0,
+    };
+    (root, paths)
+}
+
+async fn spawn_test_server(
+    mock: MockColabClient,
+) -> (
+    std::path::PathBuf,
+    String,
+    Arc<ManagerState>,
+    tokio::task::JoinHandle<()>,
+) {
+    let (root, paths) = temp_paths();
+    cm_core::profiles::ensure_default_profiles(&paths.profiles_dir, &paths.scripts_dir).unwrap();
+    let db = Database::open(&paths.db_path).unwrap();
+    let state = ManagerState::new(paths, db, Arc::new(mock), false).unwrap();
+    let assets = cm_web::ensure_asset_bundle().ok();
+    let router = build_router(Arc::clone(&state), assets);
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let base_url = format!("http://127.0.0.1:{port}");
+
+    let handle = tokio::spawn(async move {
+        let _ = topcoat::serve(listener, router).await;
+    });
+
+    (root, base_url, state, handle)
+}
+
+#[tokio::test]
+async fn web_pages_and_api_lifecycle() {
+    let mock = MockColabClient::default();
+    let (root, base_url, state, handle) = spawn_test_server(mock).await;
+    let client = reqwest::Client::new();
+
+    // 1. Topcoat SSR pages & CSS
+    for path in ["/", "/profiles", "/history", "/app.css"] {
+        let resp = client
+            .get(format!("{base_url}{path}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200, "path {path} should return 200");
+    }
+    let home_html = client
+        .get(format!("{base_url}/"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(home_html.contains("colab-manager"));
+    assert!(home_html.contains("Running now"));
+
+    // 2. JSON API status + sample usage
+    state.sample_usage().await;
+    let status: cm_core::StatusSnapshot = client
+        .get(format!("{base_url}/api/v1/status"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(status.profiles.len(), 3);
+    assert!((status.balance_cu.unwrap() - 185.4).abs() < 1e-6);
+
+    // 3. Start workbench session and wait until Ready
+    let up_resp = client
+        .post(format!("{base_url}/api/v1/sessions/workbench/up"))
+        .json(&serde_json::json!({ "initiator": "opencode" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(up_resp.status(), 200);
+
+    let mut ready = false;
+    for _ in 0..40 {
+        let snap: cm_core::StatusSnapshot = client
+            .get(format!("{base_url}/api/v1/status"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if let Some(sess) = snap
+            .profiles
+            .iter()
+            .find(|p| p.profile.id == "workbench")
+            .and_then(|p| p.active_session.as_ref())
+            && sess.state == SessionState::Ready
+        {
+            ready = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(ready, "workbench should transition to Ready");
+
+    // 4. Extend + stop session
+    let ext_resp = client
+        .post(format!("{base_url}/api/v1/sessions/workbench/extend"))
+        .json(&serde_json::json!({ "minutes": 60 }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ext_resp.status(), 200);
+
+    let down_resp = client
+        .post(format!("{base_url}/api/v1/sessions/workbench/down"))
+        .json(&serde_json::json!({ "reason": "done" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(down_resp.status(), 200);
+
+    // 5. Budget guard blocks start when min_balance_cu > balance_cu
+    let lim_resp = client
+        .put(format!("{base_url}/api/v1/limits"))
+        .json(&SpendingLimits {
+            min_balance_cu: 500.0,
+            daily_limit_cu: 15.0,
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(lim_resp.status(), 200);
+
+    let blocked_resp = client
+        .post(format!("{base_url}/api/v1/sessions/workbench/up"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(blocked_resp.status(), 402);
+
+    handle.abort();
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[tokio::test]
+async fn empty_state_has_no_fake_profiles_or_balance() {
+    let (root, paths) = temp_paths();
+    let db = Database::open(&paths.db_path).unwrap();
+    let mock = MockColabClient::default();
+    let state = ManagerState::new(paths, db, Arc::new(mock), false).unwrap();
+    let assets = cm_web::ensure_asset_bundle().ok();
+    let router = build_router(Arc::clone(&state), assets);
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let base_url = format!("http://127.0.0.1:{port}");
+    let handle = tokio::spawn(async move {
+        let _ = topcoat::serve(listener, router).await;
+    });
+
+    let client = reqwest::Client::new();
+    let snap: cm_core::StatusSnapshot = client
+        .get(format!("{base_url}/api/v1/status"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(snap.profiles.is_empty());
+    assert_eq!(snap.balance_cu, None);
+
+    for path in ["/", "/profiles", "/history"] {
+        let resp = client
+            .get(format!("{base_url}{path}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+    }
+
+    // Auth flow endpoints against MockColabClient
+    let start_resp: serde_json::Value = client
+        .post(format!("{base_url}/api/v1/auth/start"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        start_resp["auth_url"]
+            .as_str()
+            .unwrap()
+            .contains("https://")
+    );
+
+    let complete_resp: serde_json::Value = client
+        .post(format!("{base_url}/api/v1/auth/complete"))
+        .json(&serde_json::json!({ "code": "test-code" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(complete_resp["ok"], true);
+    assert_eq!(complete_resp["snapshot"]["auth_authenticated"], true);
+    assert!((complete_resp["snapshot"]["balance_cu"].as_f64().unwrap() - 185.4).abs() < 1e-6);
+
+    // Browser loopback OAuth redirect (/auth/login -> 303, /auth/callback -> 303 -> /)
+    let no_redirect = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+    let login_redir = no_redirect
+        .get(format!("{base_url}/auth/login"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(login_redir.status(), 303);
+    assert!(
+        login_redir.headers()["location"]
+            .to_str()
+            .unwrap()
+            .contains("accounts.google.com")
+    );
+
+    let cb_redir = no_redirect
+        .get(format!(
+            "{base_url}/auth/callback?code=cb-code&state=mock-state"
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cb_redir.status(), 303);
+    assert_eq!(cb_redir.headers()["location"].to_str().unwrap(), "/");
+
+    handle.abort();
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[tokio::test]
+async fn gpu_fallback_and_lease_idle_shutdown() {
+    let mock = MockColabClient::default();
+    mock.state.lock().unwrap().fail_gpu.push(GpuTier::L4);
+    let (root, base_url, state, handle) = spawn_test_server(mock).await;
+    let client = reqwest::Client::new();
+
+    // Start image-studio: L4 fails, should fall back to T4
+    let resp = client
+        .post(format!("{base_url}/api/v1/sessions/image-studio/up"))
+        .json(&serde_json::json!({
+            "initiator": "agent",
+            "lease_owner": "batch-1",
+            "lease_ttl_secs": 3600
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+
+    let mut chosen_gpu = None;
+    let mut lease_id = None;
+    for _ in 0..40 {
+        let snap = state.snapshot().unwrap();
+        let pv = snap
+            .profiles
+            .iter()
+            .find(|p| p.profile.id == "image-studio")
+            .unwrap();
+        if let Some(ref s) = pv.active_session
+            && s.state == SessionState::Ready
+        {
+            chosen_gpu = Some(s.gpu);
+            lease_id = pv.leases.first().map(|l| l.id.clone());
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(chosen_gpu, Some(GpuTier::T4));
+    let lid = lease_id.expect("lease should be acquired");
+
+    // Simulate idle elapsed beyond profile idle_minutes while lease is held -> must stay alive
+    let mut sess = state
+        .db
+        .active_sessions()
+        .unwrap()
+        .into_iter()
+        .find(|s| s.profile_id == "image-studio")
+        .unwrap();
+    sess.last_use_at = Utc::now() - chrono::Duration::minutes(30);
+    state.db.update_session(&sess).unwrap();
+
+    state.supervisor_tick().await;
+    assert_eq!(state.db.active_sessions().unwrap().len(), 1);
+
+    // Release lease and tick -> idle shutdown triggers automatically
+    assert!(state.release_lease(&lid).unwrap());
+    state.supervisor_tick().await;
+    assert!(state.db.active_sessions().unwrap().is_empty());
+
+    handle.abort();
+    let _ = std::fs::remove_dir_all(root);
+}

@@ -1,0 +1,469 @@
+use std::sync::Arc;
+
+use cm_core::{
+    CmError, EventKind, HistorySnapshot, Lease, Profile, SessionRecord, SpendingLimits,
+    StatusSnapshot,
+};
+use futures_core::Stream;
+use futures_util::stream;
+use serde::{Deserialize, Serialize};
+use topcoat::Result;
+use topcoat::context::{Cx, context};
+use topcoat::router::content::Json;
+use topcoat::router::content::sse::{Event, Sse};
+use topcoat::router::error::{bad_request, not_found, see_other};
+use topcoat::router::request::headers;
+use topcoat::router::response::{IntoResponse, Response};
+use topcoat::router::{Body, StatusCode, path_param, query_params, route};
+
+use crate::manager::ManagerState;
+
+path_param!(id);
+
+#[derive(Debug, Serialize)]
+pub struct ApiErrorBody {
+    pub code: String,
+    pub error: String,
+}
+
+fn api_err(err: CmError) -> topcoat::Error {
+    match err {
+        CmError::ProfileNotFound(_) | CmError::SessionNotActive(_) => not_found().into(),
+        CmError::InvalidProfileId(msg)
+        | CmError::Validation(msg)
+        | CmError::ProfileAlreadyExists(msg)
+        | CmError::SessionAlreadyActive(msg) => bad_request(msg).into(),
+        CmError::BudgetBlocked(msg) => bad_request(format!("BUDGET_BLOCKED: {msg}")).into(),
+        other => other.into(),
+    }
+}
+
+fn json_error_response(http_status: StatusCode, code: &str, error: String) -> Result<Response> {
+    let payload = serde_json::to_vec(&ApiErrorBody {
+        code: code.to_owned(),
+        error,
+    })?;
+    Ok(Response::builder()
+        .status(http_status)
+        .header("Content-Type", "application/json")
+        .body(Body::from(payload))?)
+}
+
+#[derive(Debug, Deserialize)]
+pub struct StartRequest {
+    #[serde(default = "default_initiator")]
+    pub initiator: String,
+    #[serde(default)]
+    pub lease_owner: Option<String>,
+    #[serde(default = "default_lease_ttl")]
+    pub lease_ttl_secs: u64,
+}
+
+fn default_initiator() -> String {
+    "cli".to_owned()
+}
+fn default_lease_ttl() -> u64 {
+    3600
+}
+
+#[derive(Debug, Deserialize)]
+pub struct StopRequest {
+    #[serde(default = "default_stop_reason")]
+    pub reason: String,
+}
+
+fn default_stop_reason() -> String {
+    "Stopped via API".to_owned()
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ExtendRequest {
+    #[serde(default = "default_extend_mins")]
+    pub minutes: i64,
+}
+
+fn default_extend_mins() -> i64 {
+    60
+}
+
+#[derive(Debug, Deserialize)]
+pub struct AcquireLeaseRequest {
+    pub profile_id: String,
+    pub owner: String,
+    #[serde(default = "default_lease_ttl")]
+    pub ttl_secs: u64,
+}
+
+#[derive(Debug, Serialize)]
+pub struct LogsResponse {
+    pub profile_id: String,
+    pub lines: Vec<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct OkResponse {
+    pub ok: bool,
+}
+
+#[topcoat::router::query_params(error = bad_request)]
+pub struct LogsQuery {
+    pub tail: Option<usize>,
+}
+
+#[route(GET "/api/v1/health")]
+pub async fn health(cx: &Cx) -> Result<Json<OkResponse>> {
+    let _ = cx;
+    Ok(Json(OkResponse { ok: true }))
+}
+
+#[route(GET "/api/v1/status")]
+pub async fn status(cx: &Cx) -> Result<Json<StatusSnapshot>> {
+    let mgr = context::<Arc<ManagerState>>(cx);
+    let snap = mgr.snapshot().map_err(api_err)?;
+    Ok(Json(snap))
+}
+
+#[route(GET "/api/v1/history")]
+pub async fn history(cx: &Cx) -> Result<Json<HistorySnapshot>> {
+    let mgr = context::<Arc<ManagerState>>(cx);
+    let hist = mgr.history_snapshot().map_err(api_err)?;
+    Ok(Json(hist))
+}
+
+#[route(GET "/api/v1/profiles")]
+pub async fn list_profiles(cx: &Cx) -> Result<Json<Vec<Profile>>> {
+    let mgr = context::<Arc<ManagerState>>(cx);
+    let list = mgr.list_profiles().map_err(api_err)?;
+    Ok(Json(list))
+}
+
+#[route(GET "/api/v1/profiles/{id}")]
+pub async fn get_profile(cx: &Cx) -> Result<Json<Profile>> {
+    let mgr = context::<Arc<ManagerState>>(cx);
+    let pid = id(cx);
+    let p = mgr.get_profile(pid).map_err(api_err)?;
+    Ok(Json(p))
+}
+
+#[route(POST "/api/v1/profiles")]
+pub async fn create_profile(cx: &Cx, Json(profile): Json<Profile>) -> Result<Response> {
+    let mgr = context::<Arc<ManagerState>>(cx);
+    if mgr.get_profile(&profile.id).is_ok() {
+        return json_error_response(
+            StatusCode::CONFLICT,
+            "ALREADY_EXISTS",
+            format!("profile '{}' already exists", profile.id),
+        );
+    }
+    let saved = mgr.upsert_profile(profile).map_err(api_err)?;
+    Json(saved).into_response(cx)
+}
+
+#[route(PUT "/api/v1/profiles/{id}")]
+pub async fn update_profile(cx: &Cx, Json(mut profile): Json<Profile>) -> Result<Json<Profile>> {
+    let mgr = context::<Arc<ManagerState>>(cx);
+    let pid = id(cx).to_owned();
+    profile.id = pid;
+    let saved = mgr.upsert_profile(profile).map_err(api_err)?;
+    Ok(Json(saved))
+}
+
+#[route(DELETE "/api/v1/profiles/{id}")]
+pub async fn delete_profile(cx: &Cx) -> Result<Json<OkResponse>> {
+    let mgr = context::<Arc<ManagerState>>(cx);
+    let pid = id(cx);
+    mgr.remove_profile(pid).map_err(api_err)?;
+    Ok(Json(OkResponse { ok: true }))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct SetupScriptRequest {
+    pub content: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct SetupScriptResponse {
+    pub profile_id: String,
+    pub path: String,
+    pub content: Option<String>,
+}
+
+#[route(GET "/api/v1/profiles/{id}/setup")]
+pub async fn get_profile_setup(cx: &Cx) -> Result<Json<SetupScriptResponse>> {
+    let mgr = context::<Arc<ManagerState>>(cx);
+    let pid = id(cx);
+    let profile = mgr.get_profile(pid).map_err(api_err)?;
+    let content = mgr.read_setup_script(pid).map_err(api_err)?;
+    Ok(Json(SetupScriptResponse {
+        profile_id: profile.id,
+        path: profile.setup,
+        content,
+    }))
+}
+
+#[route(PUT "/api/v1/profiles/{id}/setup")]
+pub async fn put_profile_setup(
+    cx: &Cx,
+    Json(req): Json<SetupScriptRequest>,
+) -> Result<Json<SetupScriptResponse>> {
+    let mgr = context::<Arc<ManagerState>>(cx);
+    let pid = id(cx);
+    let saved_path = mgr.save_setup_script(pid, &req.content).map_err(api_err)?;
+    Ok(Json(SetupScriptResponse {
+        profile_id: pid.to_owned(),
+        path: saved_path.to_string_lossy().to_string(),
+        content: Some(req.content),
+    }))
+}
+
+#[route(POST "/api/v1/sessions/{id}/up")]
+pub async fn session_up(cx: &Cx, body: Option<Json<StartRequest>>) -> Result<Response> {
+    let mgr = context::<Arc<ManagerState>>(cx);
+    let pid = id(cx);
+    let req = body.map(|b| b.0).unwrap_or(StartRequest {
+        initiator: "cli".to_owned(),
+        lease_owner: None,
+        lease_ttl_secs: 3600,
+    });
+    match mgr
+        .start_profile(pid, &req.initiator, req.lease_owner, req.lease_ttl_secs)
+        .await
+    {
+        Ok(sess) => Json(sess).into_response(cx),
+        Err(CmError::BudgetBlocked(msg)) => {
+            json_error_response(StatusCode::PAYMENT_REQUIRED, "BUDGET_BLOCKED", msg)
+        }
+        Err(CmError::SessionAlreadyActive(msg)) => {
+            json_error_response(StatusCode::CONFLICT, "ALREADY_ACTIVE", msg)
+        }
+        Err(e) => Err(api_err(e)),
+    }
+}
+
+#[route(POST "/api/v1/sessions/{id}/down")]
+pub async fn session_down(cx: &Cx, body: Option<Json<StopRequest>>) -> Result<Json<SessionRecord>> {
+    let mgr = context::<Arc<ManagerState>>(cx);
+    let pid = id(cx);
+    let req = body.map(|b| b.0).unwrap_or(StopRequest {
+        reason: "Stopped via API".to_owned(),
+    });
+    let sess = mgr
+        .stop_profile(pid, &req.reason, EventKind::You)
+        .await
+        .map_err(api_err)?;
+    Ok(Json(sess))
+}
+
+#[route(POST "/api/v1/sessions/{id}/extend")]
+pub async fn session_extend(
+    cx: &Cx,
+    body: Option<Json<ExtendRequest>>,
+) -> Result<Json<SessionRecord>> {
+    let mgr = context::<Arc<ManagerState>>(cx);
+    let pid = id(cx);
+    let mins = body.map(|b| b.0.minutes).unwrap_or(60);
+    let sess = mgr.extend_session(pid, mins).map_err(api_err)?;
+    Ok(Json(sess))
+}
+
+#[route(GET "/api/v1/sessions/{id}/logs")]
+pub async fn session_logs(cx: &Cx) -> Result<Json<LogsResponse>> {
+    let mgr = context::<Arc<ManagerState>>(cx);
+    let pid = id(cx).to_owned();
+    let tail = query_params::<LogsQuery>(cx)?.tail.unwrap_or(100);
+    let lines = mgr.recent_logs(&pid, tail);
+    Ok(Json(LogsResponse {
+        profile_id: pid,
+        lines,
+    }))
+}
+
+#[route(GET "/api/v1/sessions/{id}/logs/stream")]
+pub async fn session_logs_stream(
+    cx: &Cx,
+) -> Result<Sse<impl Stream<Item = Result<Event>> + use<>>> {
+    let mgr = context::<Arc<ManagerState>>(cx).clone();
+    let pid = id(cx).to_owned();
+    let (initial, rx) = mgr.subscribe_logs(&pid);
+
+    let initial_stream = stream::iter(
+        initial
+            .into_iter()
+            .map(|line| Ok(Event::new().event("log").data(line))),
+    );
+    let live_stream = stream::unfold(rx, |mut rx| async move {
+        loop {
+            match rx.recv().await {
+                Ok(line) => {
+                    return Some((Ok(Event::new().event("log").data(line)), rx));
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => return None,
+            }
+        }
+    });
+
+    Ok(Sse::new(futures_util::StreamExt::chain(
+        initial_stream,
+        live_stream,
+    )))
+}
+
+#[route(POST "/api/v1/leases")]
+pub async fn acquire_lease(cx: &Cx, Json(req): Json<AcquireLeaseRequest>) -> Result<Json<Lease>> {
+    let mgr = context::<Arc<ManagerState>>(cx);
+    let lease = mgr
+        .acquire_lease(&req.profile_id, req.owner, req.ttl_secs)
+        .map_err(api_err)?;
+    Ok(Json(lease))
+}
+
+#[route(DELETE "/api/v1/leases/{id}")]
+pub async fn release_lease(cx: &Cx) -> Result<Json<OkResponse>> {
+    let mgr = context::<Arc<ManagerState>>(cx);
+    let lid = id(cx);
+    let removed = mgr.release_lease(lid).map_err(api_err)?;
+    if !removed {
+        return Err(not_found().into());
+    }
+    Ok(Json(OkResponse { ok: true }))
+}
+
+#[route(GET "/api/v1/limits")]
+pub async fn get_limits(cx: &Cx) -> Result<Json<SpendingLimits>> {
+    let mgr = context::<Arc<ManagerState>>(cx);
+    let limits = mgr.db.spending_limits().map_err(api_err)?;
+    Ok(Json(limits))
+}
+
+#[route(PUT "/api/v1/limits")]
+pub async fn put_limits(
+    cx: &Cx,
+    Json(limits): Json<SpendingLimits>,
+) -> Result<Json<SpendingLimits>> {
+    let mgr = context::<Arc<ManagerState>>(cx);
+    let saved = mgr.set_limits(limits).map_err(api_err)?;
+    Ok(Json(saved))
+}
+
+#[route(POST "/api/v1/usage/refresh")]
+pub async fn refresh_usage(cx: &Cx) -> Result<Json<StatusSnapshot>> {
+    let mgr = context::<Arc<ManagerState>>(cx);
+    mgr.sample_usage().await;
+    let snap = mgr.snapshot().map_err(api_err)?;
+    Ok(Json(snap))
+}
+
+#[derive(Debug, Serialize)]
+pub struct AuthStartResponse {
+    pub auth_url: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct AuthCompleteRequest {
+    pub code: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct AuthCompleteResponse {
+    pub ok: bool,
+    pub email: Option<String>,
+    pub snapshot: StatusSnapshot,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct AuthImportRequest {
+    pub json: String,
+}
+
+#[topcoat::router::query_params(error = bad_request)]
+pub struct OAuthCallbackQuery {
+    pub code: Option<String>,
+    pub state: Option<String>,
+    pub error: Option<String>,
+}
+
+#[route(GET "/auth/login")]
+pub async fn browser_auth_login(cx: &Cx) -> Result<Response> {
+    let mgr = context::<Arc<ManagerState>>(cx).clone();
+    let host = {
+        headers(cx)
+            .get("host")
+            .and_then(|v| v.to_str().ok())
+            .map(ToOwned::to_owned)
+    }
+    .unwrap_or_else(|| format!("{}:{}", mgr.paths.daemon_host, mgr.paths.daemon_port));
+    let redirect_uri = format!("http://{host}/auth/callback");
+    match mgr.begin_login(Some(&redirect_uri)).await {
+        Ok(auth_url) => see_other(auth_url).into_response(cx),
+        Err(e) => {
+            tracing::error!("GET /auth/login failed: {e}");
+            Err(api_err(e))
+        }
+    }
+}
+
+#[route(GET "/auth/callback")]
+pub async fn browser_auth_callback(cx: &Cx) -> Result<Response> {
+    let mgr = context::<Arc<ManagerState>>(cx).clone();
+    let (code, state, err) = {
+        let q = query_params::<OAuthCallbackQuery>(cx)?;
+        (q.code.clone(), q.state.clone(), q.error.clone())
+    };
+    if let Some(err_msg) = err {
+        tracing::error!("GET /auth/callback Google error: {err_msg}");
+        return Err(bad_request(format!("Google Sign-In failed: {err_msg}")).into());
+    }
+    let Some(code_val) = code else {
+        return Err(bad_request("missing authorization code in OAuth callback").into());
+    };
+    if let Err(e) = mgr.complete_login(&code_val, state.as_deref()).await {
+        tracing::error!("GET /auth/callback exchange failed: {e}");
+        return Err(api_err(e));
+    }
+    see_other("/").into_response(cx)
+}
+
+#[route(POST "/api/v1/auth/start")]
+pub async fn auth_start(cx: &Cx) -> Result<Json<AuthStartResponse>> {
+    let mgr = context::<Arc<ManagerState>>(cx);
+    let auth_url = mgr.begin_login(None).await.map_err(api_err)?;
+    Ok(Json(AuthStartResponse { auth_url }))
+}
+
+#[route(POST "/api/v1/auth/complete")]
+pub async fn auth_complete(
+    cx: &Cx,
+    Json(req): Json<AuthCompleteRequest>,
+) -> Result<Json<AuthCompleteResponse>> {
+    let mgr = context::<Arc<ManagerState>>(cx);
+    let email = mgr.complete_login(&req.code, None).await.map_err(api_err)?;
+    let snapshot = mgr.snapshot().map_err(api_err)?;
+    Ok(Json(AuthCompleteResponse {
+        ok: true,
+        email,
+        snapshot,
+    }))
+}
+
+#[route(POST "/api/v1/auth/import")]
+pub async fn auth_import(
+    cx: &Cx,
+    Json(req): Json<AuthImportRequest>,
+) -> Result<Json<AuthCompleteResponse>> {
+    let mgr = context::<Arc<ManagerState>>(cx);
+    let email = mgr.import_credentials(&req.json).await.map_err(api_err)?;
+    let snapshot = mgr.snapshot().map_err(api_err)?;
+    Ok(Json(AuthCompleteResponse {
+        ok: true,
+        email,
+        snapshot,
+    }))
+}
+
+#[route(POST "/api/v1/auth/logout")]
+pub async fn auth_logout(cx: &Cx) -> Result<Json<OkResponse>> {
+    let mgr = context::<Arc<ManagerState>>(cx);
+    mgr.logout().await.map_err(api_err)?;
+    Ok(Json(OkResponse { ok: true }))
+}

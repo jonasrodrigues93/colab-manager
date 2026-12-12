@@ -1,0 +1,1230 @@
+use std::collections::BTreeMap;
+use std::process::{ExitCode, Stdio};
+use std::time::{Duration, Instant};
+
+use clap::{Parser, Subcommand};
+use cm_core::budget::{format_duration_secs, format_rate};
+use cm_core::{
+    AppPaths, GpuTier, Lease, Profile, ServiceContract, ServiceKind, SessionRecord, SessionState,
+    SpendingLimits, StatusSnapshot,
+};
+use futures_util::StreamExt;
+use reqwest::{Client, StatusCode};
+use serde_json::json;
+
+const EXIT_OK: u8 = 0;
+const EXIT_USAGE: u8 = 2;
+const EXIT_BUDGET: u8 = 3;
+const EXIT_TIMEOUT: u8 = 4;
+const EXIT_RUNTIME: u8 = 5;
+const SKILL_MD: &str = include_str!("../../../docs/SKILL.md");
+
+#[derive(Debug, Parser)]
+#[command(name = "cm", about = "Agent-first CLI for colab-manager", version)]
+struct Cli {
+    /// Emit machine-readable JSON output
+    #[arg(long, global = true)]
+    json: bool,
+
+    /// Override daemon base URL (default: http://127.0.0.1:3840)
+    #[arg(long, global = true, env = "CM_DAEMON_URL")]
+    daemon_url: Option<String>,
+
+    #[command(subcommand)]
+    command: Commands,
+}
+
+#[derive(Debug, Subcommand)]
+enum Commands {
+    /// Manage the local colab-managerd daemon
+    Daemon {
+        #[command(subcommand)]
+        action: DaemonAction,
+    },
+    /// Start a profile VM
+    Up {
+        profile: String,
+        /// Wait until the VM passes its health check
+        #[arg(long)]
+        wait: bool,
+        /// Timeout in seconds when --wait is set
+        #[arg(long, default_value_t = 600)]
+        timeout: u64,
+        /// Acquire a lease immediately for this owner
+        #[arg(long)]
+        lease: Option<String>,
+        /// Lease TTL in seconds
+        #[arg(long, default_value_t = 3600)]
+        ttl: u64,
+        /// Caller identity shown in history
+        #[arg(long, default_value = "cli")]
+        initiator: String,
+    },
+    /// Stop a running profile VM
+    Down {
+        profile: String,
+        #[arg(long, default_value = "Stopped via cm down")]
+        reason: String,
+    },
+    /// Keep an active machine running longer
+    Extend {
+        profile: String,
+        #[arg(long, default_value_t = 60)]
+        minutes: i64,
+    },
+    /// Show status of all profiles or one specific profile
+    Status { profile: Option<String> },
+    /// Block until a starting profile becomes ready
+    WaitReady {
+        profile: String,
+        #[arg(long, default_value_t = 600)]
+        timeout: u64,
+    },
+    /// Show or stream setup/bridge logs for a profile
+    Logs {
+        profile: String,
+        #[arg(long, default_value_t = 50)]
+        tail: usize,
+        #[arg(short, long)]
+        follow: bool,
+    },
+    /// Manage profiles and communication contracts
+    Profile {
+        #[command(subcommand)]
+        action: Box<ProfileAction>,
+    },
+    /// Manage leases held by agents
+    Lease {
+        #[command(subcommand)]
+        action: LeaseAction,
+    },
+    /// Show compute-unit balance and consumption rate
+    Usage {
+        #[arg(long)]
+        refresh: bool,
+    },
+    /// Show or update spending limits
+    Limits {
+        #[command(subcommand)]
+        action: LimitsAction,
+    },
+    /// Open an SSH shell or run a command on a running profile
+    Ssh {
+        profile: String,
+        #[arg(last = true)]
+        cmd: Vec<String>,
+    },
+    /// Sign in to Google Colab for colab-manager
+    Login {
+        /// Authorization code copied from Google consent page
+        #[arg(long)]
+        code: Option<String>,
+    },
+    /// Sign out / clear colab-manager saved Colab credentials
+    Logout,
+    /// Print the bundled SKILL.md operator guide for agents
+    Skill,
+}
+
+#[derive(Debug, Subcommand)]
+enum DaemonAction {
+    Start,
+    Stop,
+    Status,
+}
+
+#[derive(Debug, Subcommand)]
+enum ProfileAction {
+    List,
+    Show {
+        id: String,
+    },
+    Create {
+        /// Profile ID slug (required unless --from-yaml is used)
+        id: Option<String>,
+        /// Load complete profile definition from a YAML file
+        #[arg(long)]
+        from_yaml: Option<String>,
+        #[arg(long)]
+        name: Option<String>,
+        #[arg(long, default_value = "Custom Colab profile")]
+        description: String,
+        /// Comma-separated fallback GPUs (e.g. l4,t4 or cpu)
+        #[arg(long, default_value = "cpu")]
+        gpu: String,
+        #[arg(long)]
+        high_mem: bool,
+        #[arg(long, default_value = "shell")]
+        service: String,
+        #[arg(long)]
+        local_port: Option<u16>,
+        #[arg(long)]
+        vm_port: Option<u16>,
+        #[arg(long)]
+        health: Option<String>,
+        #[arg(long, default_value_t = 10)]
+        idle_minutes: u32,
+        #[arg(long, default_value_t = 10.0)]
+        budget: f64,
+        /// Relative or absolute path for the setup script
+        #[arg(long)]
+        setup: Option<String>,
+        /// Inline bash script content to write to the profile's setup script
+        #[arg(long)]
+        setup_script: Option<String>,
+        /// Local script file whose contents will be saved as the profile's setup script
+        #[arg(long)]
+        setup_file: Option<String>,
+        #[arg(long)]
+        on_ready: Option<String>,
+        #[arg(long)]
+        pre_stop: Option<String>,
+        /// Drive sync items to enable before shutdown (repeatable)
+        #[arg(long)]
+        sync: Vec<String>,
+    },
+    #[command(alias = "set")]
+    Update {
+        id: String,
+        #[arg(long)]
+        name: Option<String>,
+        #[arg(long)]
+        description: Option<String>,
+        #[arg(long)]
+        gpu: Option<String>,
+        #[arg(long)]
+        high_mem: Option<bool>,
+        #[arg(long)]
+        service: Option<String>,
+        #[arg(long)]
+        local_port: Option<u16>,
+        #[arg(long)]
+        vm_port: Option<u16>,
+        #[arg(long)]
+        health: Option<String>,
+        #[arg(long)]
+        idle_minutes: Option<u32>,
+        #[arg(long)]
+        budget: Option<f64>,
+        #[arg(long)]
+        setup: Option<String>,
+        #[arg(long)]
+        setup_script: Option<String>,
+        #[arg(long)]
+        setup_file: Option<String>,
+        #[arg(long)]
+        on_ready: Option<String>,
+        #[arg(long)]
+        pre_stop: Option<String>,
+    },
+    Delete {
+        id: String,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum LeaseAction {
+    List,
+    Acquire {
+        profile: String,
+        #[arg(long)]
+        owner: String,
+        #[arg(long, default_value_t = 3600)]
+        ttl: u64,
+    },
+    Release {
+        lease_id: String,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum LimitsAction {
+    Show,
+    Set {
+        #[arg(long)]
+        min_balance: Option<f64>,
+        #[arg(long)]
+        daily_limit: Option<f64>,
+    },
+}
+
+#[tokio::main]
+async fn main() -> ExitCode {
+    let cli = Cli::parse();
+    let json_mode = cli.json;
+    match run(cli).await {
+        Ok(code) => ExitCode::from(code),
+        Err(e) => {
+            if json_mode {
+                let payload = json!({
+                    "ok": false,
+                    "error": e.message,
+                    "code": e.code,
+                });
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&payload).unwrap_or_default()
+                );
+            } else {
+                eprintln!("error: {}", e.message);
+            }
+            ExitCode::from(e.exit_code)
+        }
+    }
+}
+
+struct CliFailure {
+    exit_code: u8,
+    code: &'static str,
+    message: String,
+}
+
+impl CliFailure {
+    fn runtime(msg: impl Into<String>) -> Self {
+        Self {
+            exit_code: EXIT_RUNTIME,
+            code: "RUNTIME_ERROR",
+            message: msg.into(),
+        }
+    }
+    fn usage(msg: impl Into<String>) -> Self {
+        Self {
+            exit_code: EXIT_USAGE,
+            code: "USAGE_ERROR",
+            message: msg.into(),
+        }
+    }
+    fn budget(msg: impl Into<String>) -> Self {
+        Self {
+            exit_code: EXIT_BUDGET,
+            code: "BUDGET_BLOCKED",
+            message: msg.into(),
+        }
+    }
+    fn timeout(msg: impl Into<String>) -> Self {
+        Self {
+            exit_code: EXIT_TIMEOUT,
+            code: "TIMEOUT",
+            message: msg.into(),
+        }
+    }
+}
+
+async fn run(cli: Cli) -> Result<u8, CliFailure> {
+    let paths = AppPaths::resolve();
+    let base_url = cli
+        .daemon_url
+        .unwrap_or_else(|| paths.daemon_base_url())
+        .trim_end_matches('/')
+        .to_owned();
+    let http = Client::builder()
+        .timeout(Duration::from_secs(30))
+        .build()
+        .map_err(|e| CliFailure::runtime(e.to_string()))?;
+
+    match cli.command {
+        Commands::Daemon { action } => match action {
+            DaemonAction::Start => {
+                ensure_daemon_running(&http, &base_url, &paths).await?;
+                if cli.json {
+                    print_json(&json!({ "ok": true, "url": base_url }));
+                } else {
+                    println!("colab-managerd running at {base_url}");
+                }
+                Ok(EXIT_OK)
+            }
+            DaemonAction::Stop => {
+                let pid_file = paths.data_dir.join("colab-managerd.pid");
+                let raw = std::fs::read_to_string(&pid_file)
+                    .map_err(|_| CliFailure::runtime("daemon pid file not found"))?;
+                let pid = raw.trim();
+                let status = std::process::Command::new("kill")
+                    .arg(pid)
+                    .status()
+                    .map_err(|e| CliFailure::runtime(e.to_string()))?;
+                if !status.success() {
+                    return Err(CliFailure::runtime(format!("failed to stop pid {pid}")));
+                }
+                let _ = std::fs::remove_file(&pid_file);
+                if cli.json {
+                    print_json(&json!({ "ok": true, "stopped_pid": pid }));
+                } else {
+                    println!("stopped colab-managerd (pid {pid})");
+                }
+                Ok(EXIT_OK)
+            }
+            DaemonAction::Status => {
+                let alive = daemon_healthy(&http, &base_url).await;
+                if cli.json {
+                    print_json(&json!({ "running": alive, "url": base_url }));
+                } else {
+                    println!(
+                        "colab-managerd ({base_url}): {}",
+                        if alive { "running" } else { "stopped" }
+                    );
+                }
+                Ok(if alive { EXIT_OK } else { EXIT_RUNTIME })
+            }
+        },
+
+        Commands::Up {
+            profile,
+            wait,
+            timeout,
+            lease,
+            ttl,
+            initiator,
+        } => {
+            ensure_daemon_running(&http, &base_url, &paths).await?;
+            let resp = http
+                .post(format!("{base_url}/api/v1/sessions/{profile}/up"))
+                .json(&json!({
+                    "initiator": initiator,
+                    "lease_owner": lease,
+                    "lease_ttl_secs": ttl,
+                }))
+                .send()
+                .await
+                .map_err(|e| CliFailure::runtime(e.to_string()))?;
+
+            let sess: SessionRecord = decode_response(resp).await?;
+            if wait {
+                let ready = wait_until_ready(&http, &base_url, &profile, timeout, cli.json).await?;
+                return Ok(ready);
+            }
+            if cli.json {
+                print_json(&sess);
+            } else {
+                println!(
+                    "started {} (session {}, state={})",
+                    sess.profile_id,
+                    sess.colab_session_name,
+                    sess.state.as_str()
+                );
+            }
+            Ok(EXIT_OK)
+        }
+
+        Commands::Down { profile, reason } => {
+            let resp = http
+                .post(format!("{base_url}/api/v1/sessions/{profile}/down"))
+                .json(&json!({ "reason": reason }))
+                .send()
+                .await
+                .map_err(|e| CliFailure::runtime(e.to_string()))?;
+            let sess: SessionRecord = decode_response(resp).await?;
+            if cli.json {
+                print_json(&sess);
+            } else {
+                println!(
+                    "stopped {} ({:.1} credits spent)",
+                    sess.profile_id, sess.spent_cu
+                );
+            }
+            Ok(EXIT_OK)
+        }
+
+        Commands::Extend { profile, minutes } => {
+            let resp = http
+                .post(format!("{base_url}/api/v1/sessions/{profile}/extend"))
+                .json(&json!({ "minutes": minutes }))
+                .send()
+                .await
+                .map_err(|e| CliFailure::runtime(e.to_string()))?;
+            let sess: SessionRecord = decode_response(resp).await?;
+            if cli.json {
+                print_json(&sess);
+            } else {
+                println!("extended {} by {} minutes", sess.profile_id, minutes);
+            }
+            Ok(EXIT_OK)
+        }
+
+        Commands::Status { profile } => {
+            let snap: StatusSnapshot = fetch_status(&http, &base_url).await?;
+            if let Some(pid) = profile {
+                let pv = snap
+                    .profiles
+                    .into_iter()
+                    .find(|p| p.profile.id == pid)
+                    .ok_or_else(|| CliFailure::usage(format!("profile '{pid}' not found")))?;
+                if cli.json {
+                    print_json(&pv);
+                } else {
+                    print_profile_status(&pv);
+                }
+            } else if cli.json {
+                print_json(&snap);
+            } else {
+                let bal_str = snap
+                    .balance_cu
+                    .map(|b| format!("{b:.1} CU"))
+                    .unwrap_or_else(|| "unavailable".to_owned());
+                println!(
+                    "Balance: {} | Today: {:.1}/{:.0} CU | Live rate: {} CU/h",
+                    bal_str,
+                    snap.today_spent_cu,
+                    snap.limits.daily_limit_cu,
+                    format_rate(snap.live_rate_cu_h)
+                );
+                if let Some(ref err) = snap.usage_error {
+                    println!("Colab usage error: {err}");
+                }
+                for pv in &snap.profiles {
+                    print_profile_status(pv);
+                }
+            }
+            Ok(EXIT_OK)
+        }
+
+        Commands::WaitReady { profile, timeout } => {
+            wait_until_ready(&http, &base_url, &profile, timeout, cli.json).await
+        }
+
+        Commands::Logs {
+            profile,
+            tail,
+            follow,
+        } => {
+            if follow {
+                let url = format!("{base_url}/api/v1/sessions/{profile}/logs/stream");
+                let resp = http
+                    .get(url)
+                    .send()
+                    .await
+                    .map_err(|e| CliFailure::runtime(e.to_string()))?;
+                if !resp.status().is_success() {
+                    return Err(CliFailure::runtime(format!(
+                        "failed to stream logs: {}",
+                        resp.status()
+                    )));
+                }
+                let mut stream = resp.bytes_stream();
+                let mut buf = String::new();
+                while let Some(chunk) = stream.next().await {
+                    let bytes = chunk.map_err(|e| CliFailure::runtime(e.to_string()))?;
+                    buf.push_str(&String::from_utf8_lossy(&bytes));
+                    while let Some(idx) = buf.find('\n') {
+                        let line = buf[..idx].trim_end().to_owned();
+                        buf.drain(..=idx);
+                        if let Some(data) = line.strip_prefix("data:") {
+                            let msg = data.trim();
+                            if cli.json {
+                                print_json(&json!({ "profile": profile, "line": msg }));
+                            } else {
+                                println!("{msg}");
+                            }
+                        }
+                    }
+                }
+                Ok(EXIT_OK)
+            } else {
+                let resp = http
+                    .get(format!(
+                        "{base_url}/api/v1/sessions/{profile}/logs?tail={tail}"
+                    ))
+                    .send()
+                    .await
+                    .map_err(|e| CliFailure::runtime(e.to_string()))?;
+                let val: serde_json::Value = decode_response(resp).await?;
+                if cli.json {
+                    print_json(&val);
+                } else if let Some(lines) = val.get("lines").and_then(|v| v.as_array()) {
+                    for l in lines {
+                        if let Some(s) = l.as_str() {
+                            println!("{s}");
+                        }
+                    }
+                }
+                Ok(EXIT_OK)
+            }
+        }
+
+        Commands::Profile { action } => match *action {
+            ProfileAction::List => {
+                let resp = http
+                    .get(format!("{base_url}/api/v1/profiles"))
+                    .send()
+                    .await
+                    .map_err(|e| CliFailure::runtime(e.to_string()))?;
+                let list: Vec<Profile> = decode_response(resp).await?;
+                if cli.json {
+                    print_json(&list);
+                } else {
+                    for p in list {
+                        println!(
+                            "{:<16} {:<16} gpu={} idle={}m cap={:.0}CU",
+                            p.id,
+                            p.name,
+                            p.gpu
+                                .iter()
+                                .map(|g| g.display_name())
+                                .collect::<Vec<_>>()
+                                .join(","),
+                            p.idle_minutes,
+                            p.budget_per_session
+                        );
+                    }
+                }
+                Ok(EXIT_OK)
+            }
+            ProfileAction::Show { id } => {
+                let resp = http
+                    .get(format!("{base_url}/api/v1/profiles/{id}"))
+                    .send()
+                    .await
+                    .map_err(|e| CliFailure::runtime(e.to_string()))?;
+                let p: Profile = decode_response(resp).await?;
+                if cli.json {
+                    print_json(&json!({
+                        "profile": p,
+                        "endpoint_url": p.endpoint_url(),
+                    }));
+                } else {
+                    println!("{} ({})", p.name, p.id);
+                    println!("  description: {}", p.description);
+                    println!("  service: {}", p.contract.service.as_str());
+                    if let Some(url) = p.endpoint_url() {
+                        println!("  endpoint: {url}");
+                    }
+                    if let Some(h) = &p.contract.health {
+                        println!("  health: {h}");
+                    }
+                }
+                Ok(EXIT_OK)
+            }
+            ProfileAction::Create {
+                id,
+                from_yaml,
+                name,
+                description,
+                gpu,
+                high_mem,
+                service,
+                local_port,
+                vm_port,
+                health,
+                idle_minutes,
+                budget,
+                setup,
+                setup_script,
+                setup_file,
+                on_ready,
+                pre_stop,
+                sync,
+            } => {
+                let prof = if let Some(yaml_path) = from_yaml {
+                    let raw = std::fs::read_to_string(&yaml_path).map_err(|e| {
+                        CliFailure::usage(format!("failed reading {yaml_path}: {e}"))
+                    })?;
+                    let mut parsed: Profile = serde_yaml::from_str(&raw).map_err(|e| {
+                        CliFailure::usage(format!("invalid profile YAML {yaml_path}: {e}"))
+                    })?;
+                    if let Some(override_id) = id {
+                        parsed.id = override_id;
+                    }
+                    parsed
+                } else {
+                    let id = id.ok_or_else(|| {
+                        CliFailure::usage("profile <id> is required unless --from-yaml is provided")
+                    })?;
+                    let gpus: Vec<GpuTier> = gpu.split(',').filter_map(GpuTier::parse).collect();
+                    if gpus.is_empty() {
+                        return Err(CliFailure::usage("invalid --gpu list"));
+                    }
+                    let svc = ServiceKind::parse(&service)
+                        .ok_or_else(|| CliFailure::usage("invalid --service"))?;
+                    let (icon, tint) = match svc {
+                        ServiceKind::Comfyui => ("image", "warm"),
+                        ServiceKind::Openai => ("chat", "blue"),
+                        ServiceKind::Shell => ("term", "sage"),
+                    };
+                    let mut pre_stop_sync = BTreeMap::new();
+                    for item in sync {
+                        pre_stop_sync.insert(item, true);
+                    }
+                    Profile {
+                        id: id.clone(),
+                        name: name.unwrap_or_else(|| id.clone()),
+                        description,
+                        icon: icon.into(),
+                        tint: tint.into(),
+                        gpu: gpus,
+                        high_mem,
+                        setup: setup.unwrap_or_else(|| format!("setup/{id}.sh")),
+                        contract: ServiceContract {
+                            service: svc,
+                            local_port,
+                            vm_port,
+                            health,
+                        },
+                        idle_minutes,
+                        budget_per_session: budget,
+                        pre_stop_sync,
+                        on_ready,
+                        pre_stop,
+                        typical_phases_secs: [10, 60, 0, 10],
+                    }
+                };
+                let resp = http
+                    .post(format!("{base_url}/api/v1/profiles"))
+                    .json(&prof)
+                    .send()
+                    .await
+                    .map_err(|e| CliFailure::runtime(e.to_string()))?;
+                let saved: Profile = decode_response(resp).await?;
+
+                let script_body = match (setup_script, setup_file) {
+                    (Some(s), _) => Some(s),
+                    (None, Some(path)) => Some(std::fs::read_to_string(&path).map_err(|e| {
+                        CliFailure::usage(format!("failed reading --setup-file {path}: {e}"))
+                    })?),
+                    (None, None) => None,
+                };
+                if let Some(content) = script_body {
+                    let sresp = http
+                        .put(format!("{base_url}/api/v1/profiles/{}/setup", saved.id))
+                        .json(&json!({ "content": content }))
+                        .send()
+                        .await
+                        .map_err(|e| CliFailure::runtime(e.to_string()))?;
+                    let _: serde_json::Value = decode_response(sresp).await?;
+                }
+
+                if cli.json {
+                    print_json(&saved);
+                } else {
+                    println!("created profile '{}'", saved.id);
+                }
+                Ok(EXIT_OK)
+            }
+            ProfileAction::Update {
+                id,
+                name,
+                description,
+                gpu,
+                high_mem,
+                service,
+                local_port,
+                vm_port,
+                health,
+                idle_minutes,
+                budget,
+                setup,
+                setup_script,
+                setup_file,
+                on_ready,
+                pre_stop,
+            } => {
+                let cur_resp = http
+                    .get(format!("{base_url}/api/v1/profiles/{id}"))
+                    .send()
+                    .await
+                    .map_err(|e| CliFailure::runtime(e.to_string()))?;
+                let mut prof: Profile = decode_response(cur_resp).await?;
+                if let Some(v) = name {
+                    prof.name = v;
+                }
+                if let Some(v) = description {
+                    prof.description = v;
+                }
+                if let Some(v) = gpu {
+                    let gpus: Vec<GpuTier> = v.split(',').filter_map(GpuTier::parse).collect();
+                    if gpus.is_empty() {
+                        return Err(CliFailure::usage("invalid --gpu list"));
+                    }
+                    prof.gpu = gpus;
+                }
+                if let Some(v) = high_mem {
+                    prof.high_mem = v;
+                }
+                if let Some(v) = service {
+                    prof.contract.service = ServiceKind::parse(&v)
+                        .ok_or_else(|| CliFailure::usage("invalid --service"))?;
+                }
+                if let Some(v) = local_port {
+                    prof.contract.local_port = Some(v);
+                }
+                if let Some(v) = vm_port {
+                    prof.contract.vm_port = Some(v);
+                }
+                if let Some(v) = health {
+                    prof.contract.health = Some(v);
+                }
+                if let Some(v) = idle_minutes {
+                    prof.idle_minutes = v;
+                }
+                if let Some(v) = budget {
+                    prof.budget_per_session = v;
+                }
+                if let Some(v) = setup {
+                    prof.setup = v;
+                }
+                if let Some(v) = on_ready {
+                    prof.on_ready = Some(v);
+                }
+                if let Some(v) = pre_stop {
+                    prof.pre_stop = Some(v);
+                }
+
+                let resp = http
+                    .put(format!("{base_url}/api/v1/profiles/{id}"))
+                    .json(&prof)
+                    .send()
+                    .await
+                    .map_err(|e| CliFailure::runtime(e.to_string()))?;
+                let saved: Profile = decode_response(resp).await?;
+
+                let script_body = match (setup_script, setup_file) {
+                    (Some(s), _) => Some(s),
+                    (None, Some(path)) => Some(std::fs::read_to_string(&path).map_err(|e| {
+                        CliFailure::usage(format!("failed reading --setup-file {path}: {e}"))
+                    })?),
+                    (None, None) => None,
+                };
+                if let Some(content) = script_body {
+                    let sresp = http
+                        .put(format!("{base_url}/api/v1/profiles/{}/setup", saved.id))
+                        .json(&json!({ "content": content }))
+                        .send()
+                        .await
+                        .map_err(|e| CliFailure::runtime(e.to_string()))?;
+                    let _: serde_json::Value = decode_response(sresp).await?;
+                }
+
+                if cli.json {
+                    print_json(&saved);
+                } else {
+                    println!("updated profile '{}'", saved.id);
+                }
+                Ok(EXIT_OK)
+            }
+            ProfileAction::Delete { id } => {
+                let resp = http
+                    .delete(format!("{base_url}/api/v1/profiles/{id}"))
+                    .send()
+                    .await
+                    .map_err(|e| CliFailure::runtime(e.to_string()))?;
+                let val: serde_json::Value = decode_response(resp).await?;
+                if cli.json {
+                    print_json(&val);
+                } else {
+                    println!("deleted profile '{id}'");
+                }
+                Ok(EXIT_OK)
+            }
+        },
+
+        Commands::Lease { action } => match action {
+            LeaseAction::List => {
+                let snap = fetch_status(&http, &base_url).await?;
+                let leases: Vec<Lease> = snap.profiles.into_iter().flat_map(|p| p.leases).collect();
+                if cli.json {
+                    print_json(&leases);
+                } else if leases.is_empty() {
+                    println!("no active leases");
+                } else {
+                    for l in leases {
+                        println!(
+                            "{}  profile={} owner={} expires={}",
+                            l.id, l.profile_id, l.owner, l.expires_at
+                        );
+                    }
+                }
+                Ok(EXIT_OK)
+            }
+            LeaseAction::Acquire {
+                profile,
+                owner,
+                ttl,
+            } => {
+                let resp = http
+                    .post(format!("{base_url}/api/v1/leases"))
+                    .json(&json!({
+                        "profile_id": profile,
+                        "owner": owner,
+                        "ttl_secs": ttl,
+                    }))
+                    .send()
+                    .await
+                    .map_err(|e| CliFailure::runtime(e.to_string()))?;
+                let lease: Lease = decode_response(resp).await?;
+                if cli.json {
+                    print_json(&lease);
+                } else {
+                    println!(
+                        "acquired lease {} for {} (expires {})",
+                        lease.id, lease.profile_id, lease.expires_at
+                    );
+                }
+                Ok(EXIT_OK)
+            }
+            LeaseAction::Release { lease_id } => {
+                let resp = http
+                    .delete(format!("{base_url}/api/v1/leases/{lease_id}"))
+                    .send()
+                    .await
+                    .map_err(|e| CliFailure::runtime(e.to_string()))?;
+                let val: serde_json::Value = decode_response(resp).await?;
+                if cli.json {
+                    print_json(&val);
+                } else {
+                    println!("released lease {lease_id}");
+                }
+                Ok(EXIT_OK)
+            }
+        },
+
+        Commands::Usage { refresh } => {
+            let snap = if refresh {
+                let resp = http
+                    .post(format!("{base_url}/api/v1/usage/refresh"))
+                    .send()
+                    .await
+                    .map_err(|e| CliFailure::runtime(e.to_string()))?;
+                decode_response::<StatusSnapshot>(resp).await?
+            } else {
+                fetch_status(&http, &base_url).await?
+            };
+            if cli.json {
+                print_json(&json!({
+                    "balance_cu": snap.balance_cu,
+                    "colab_rate_cu_h": snap.colab_rate_cu_h,
+                    "usage_error": snap.usage_error,
+                    "live_rate_cu_h": snap.live_rate_cu_h,
+                    "today_spent_cu": snap.today_spent_cu,
+                    "month_spent_cu": snap.month_spent_cu,
+                    "forecast_hours": snap.forecast_hours,
+                }));
+            } else {
+                let bal_str = snap
+                    .balance_cu
+                    .map(|b| format!("{b:.2} CU"))
+                    .unwrap_or_else(|| "unavailable".to_owned());
+                println!(
+                    "Balance: {} | Live rate: {:.2} CU/h | Today: {:.2} CU | Month: {:.2} CU",
+                    bal_str, snap.live_rate_cu_h, snap.today_spent_cu, snap.month_spent_cu
+                );
+                if let Some(ref err) = snap.usage_error {
+                    println!("Colab usage error: {err}");
+                }
+            }
+            Ok(EXIT_OK)
+        }
+
+        Commands::Limits { action } => match action {
+            LimitsAction::Show => {
+                let resp = http
+                    .get(format!("{base_url}/api/v1/limits"))
+                    .send()
+                    .await
+                    .map_err(|e| CliFailure::runtime(e.to_string()))?;
+                let lim: SpendingLimits = decode_response(resp).await?;
+                if cli.json {
+                    print_json(&lim);
+                } else {
+                    println!(
+                        "min_balance_cu={:.1}, daily_limit_cu={:.1}",
+                        lim.min_balance_cu, lim.daily_limit_cu
+                    );
+                }
+                Ok(EXIT_OK)
+            }
+            LimitsAction::Set {
+                min_balance,
+                daily_limit,
+            } => {
+                let cur: SpendingLimits = decode_response(
+                    http.get(format!("{base_url}/api/v1/limits"))
+                        .send()
+                        .await
+                        .map_err(|e| CliFailure::runtime(e.to_string()))?,
+                )
+                .await?;
+                let updated = SpendingLimits {
+                    min_balance_cu: min_balance.unwrap_or(cur.min_balance_cu),
+                    daily_limit_cu: daily_limit.unwrap_or(cur.daily_limit_cu),
+                };
+                let resp = http
+                    .put(format!("{base_url}/api/v1/limits"))
+                    .json(&updated)
+                    .send()
+                    .await
+                    .map_err(|e| CliFailure::runtime(e.to_string()))?;
+                let saved: SpendingLimits = decode_response(resp).await?;
+                if cli.json {
+                    print_json(&saved);
+                } else {
+                    println!(
+                        "saved limits: min_balance_cu={:.1}, daily_limit_cu={:.1}",
+                        saved.min_balance_cu, saved.daily_limit_cu
+                    );
+                }
+                Ok(EXIT_OK)
+            }
+        },
+
+        Commands::Ssh { profile, cmd } => {
+            let sess_name = format!("cm-{profile}");
+            let mut command = std::process::Command::new("colab");
+            command.args(["ssh", "-s", &sess_name]);
+            if !cmd.is_empty() {
+                command.arg("--");
+                command.args(cmd);
+            }
+            let status = command
+                .status()
+                .map_err(|e| CliFailure::runtime(format!("failed to invoke colab ssh: {e}")))?;
+            Ok(status.code().unwrap_or(1) as u8)
+        }
+
+        Commands::Login { code } => {
+            ensure_daemon_running(&http, &base_url, &paths).await?;
+            let auth_code = match code {
+                Some(c) => c,
+                None => {
+                    let resp = http
+                        .post(format!("{base_url}/api/v1/auth/start"))
+                        .send()
+                        .await
+                        .map_err(|e| CliFailure::runtime(e.to_string()))?;
+                    let val: serde_json::Value = decode_response(resp).await?;
+                    let url = val
+                        .get("auth_url")
+                        .and_then(|v| v.as_str())
+                        .ok_or_else(|| CliFailure::runtime("missing auth_url from daemon"))?;
+                    if cli.json {
+                        print_json(&val);
+                        return Ok(EXIT_OK);
+                    }
+                    println!("Open this URL in your browser:\n\n  {url}\n");
+                    eprint!("Paste authorization code: ");
+                    let mut line = String::new();
+                    std::io::stdin()
+                        .read_line(&mut line)
+                        .map_err(|e| CliFailure::runtime(e.to_string()))?;
+                    line.trim().to_owned()
+                }
+            };
+
+            let resp = http
+                .post(format!("{base_url}/api/v1/auth/complete"))
+                .json(&json!({ "code": auth_code }))
+                .send()
+                .await
+                .map_err(|e| CliFailure::runtime(e.to_string()))?;
+            let val: serde_json::Value = decode_response(resp).await?;
+            if cli.json {
+                print_json(&val);
+            } else {
+                let email = val
+                    .get("email")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("Google Colab");
+                let bal = val
+                    .get("snapshot")
+                    .and_then(|s| s.get("balance_cu"))
+                    .and_then(|b| b.as_f64());
+                match bal {
+                    Some(b) => println!("Connected as {email} ({b:.1} CU available)."),
+                    None => println!("Connected as {email}."),
+                }
+            }
+            Ok(EXIT_OK)
+        }
+
+        Commands::Logout => {
+            ensure_daemon_running(&http, &base_url, &paths).await?;
+            let resp = http
+                .post(format!("{base_url}/api/v1/auth/logout"))
+                .send()
+                .await
+                .map_err(|e| CliFailure::runtime(e.to_string()))?;
+            let val: serde_json::Value = decode_response(resp).await?;
+            if cli.json {
+                print_json(&val);
+            } else {
+                println!("Signed out from colab-manager.");
+            }
+            Ok(EXIT_OK)
+        }
+
+        Commands::Skill => {
+            print!("{SKILL_MD}");
+            Ok(EXIT_OK)
+        }
+    }
+}
+
+async fn daemon_healthy(http: &Client, base_url: &str) -> bool {
+    http.get(format!("{base_url}/api/v1/health"))
+        .timeout(Duration::from_secs(2))
+        .send()
+        .await
+        .is_ok_and(|r| r.status().is_success())
+}
+
+async fn ensure_daemon_running(
+    http: &Client,
+    base_url: &str,
+    paths: &AppPaths,
+) -> Result<(), CliFailure> {
+    if daemon_healthy(http, base_url).await {
+        return Ok(());
+    }
+    let daemon_bin = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.join("colab-managerd")))
+        .filter(|p| p.exists())
+        .unwrap_or_else(|| std::path::PathBuf::from("colab-managerd"));
+
+    std::process::Command::new(&daemon_bin)
+        .args([
+            "--host",
+            &paths.daemon_host,
+            "--port",
+            &paths.daemon_port.to_string(),
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| {
+            CliFailure::runtime(format!(
+                "daemon is not running and failed to start {}: {e}",
+                daemon_bin.display()
+            ))
+        })?;
+
+    for _ in 0..30 {
+        if daemon_healthy(http, base_url).await {
+            return Ok(());
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+
+    Err(CliFailure::runtime(format!(
+        "timed out waiting for colab-managerd at {base_url}"
+    )))
+}
+
+async fn fetch_status(http: &Client, base_url: &str) -> Result<StatusSnapshot, CliFailure> {
+    let resp = http
+        .get(format!("{base_url}/api/v1/status"))
+        .send()
+        .await
+        .map_err(|e| CliFailure::runtime(format!("daemon unreachable at {base_url}: {e}")))?;
+    decode_response(resp).await
+}
+
+async fn wait_until_ready(
+    http: &Client,
+    base_url: &str,
+    profile: &str,
+    timeout_secs: u64,
+    json_mode: bool,
+) -> Result<u8, CliFailure> {
+    let deadline = Instant::now() + Duration::from_secs(timeout_secs);
+    loop {
+        let snap = fetch_status(http, base_url).await?;
+        let pv = snap
+            .profiles
+            .into_iter()
+            .find(|p| p.profile.id == profile)
+            .ok_or_else(|| CliFailure::usage(format!("profile '{profile}' not found")))?;
+
+        match pv.active_session.as_ref() {
+            Some(sess) if sess.state.is_running_or_ready() => {
+                if json_mode {
+                    print_json(&json!({
+                        "ready": true,
+                        "profile": pv.profile.id,
+                        "endpoint": pv.profile.endpoint_url(),
+                        "session": sess,
+                    }));
+                } else if let Some(url) = pv.profile.endpoint_url() {
+                    println!("{} ready at {url}", pv.profile.name);
+                } else {
+                    println!("{} ready", pv.profile.name);
+                }
+                return Ok(EXIT_OK);
+            }
+            Some(sess) if sess.state == SessionState::Failed => {
+                return Err(CliFailure::runtime(
+                    sess.error_message
+                        .clone()
+                        .unwrap_or_else(|| "session failed".to_owned()),
+                ));
+            }
+            Some(_) => {}
+            None => {
+                return Err(CliFailure::runtime(format!(
+                    "no active session for '{profile}'"
+                )));
+            }
+        }
+
+        if Instant::now() >= deadline {
+            return Err(CliFailure::timeout(format!(
+                "timed out after {timeout_secs}s waiting for '{profile}' to become ready"
+            )));
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+}
+
+async fn decode_response<T: serde::de::DeserializeOwned>(
+    resp: reqwest::Response,
+) -> Result<T, CliFailure> {
+    let status = resp.status();
+    let text = resp
+        .text()
+        .await
+        .map_err(|e| CliFailure::runtime(e.to_string()))?;
+
+    if status.is_success() {
+        return serde_json::from_str(&text)
+            .map_err(|e| CliFailure::runtime(format!("invalid JSON from daemon: {e}")));
+    }
+
+    if status == StatusCode::PAYMENT_REQUIRED || text.contains("BUDGET_BLOCKED") {
+        return Err(CliFailure::budget(text));
+    }
+    if status == StatusCode::BAD_REQUEST || status == StatusCode::NOT_FOUND {
+        return Err(CliFailure::usage(text));
+    }
+    Err(CliFailure::runtime(format!("HTTP {status}: {text}")))
+}
+
+fn print_profile_status(pv: &cm_core::ProfileView) {
+    match &pv.active_session {
+        Some(sess) => {
+            let up = (chrono::Utc::now() - sess.started_at).num_seconds();
+            let phase = sess
+                .current_phase
+                .map(|p| format!(" phase={}", p.as_str()))
+                .unwrap_or_default();
+            let addr = pv
+                .profile
+                .endpoint_url()
+                .unwrap_or_else(|| "ssh".to_owned());
+            println!(
+                "  {:<16} {:<10} gpu={:<4} up={} spent={:.2}CU addr={}{}",
+                pv.profile.id,
+                sess.state.as_str(),
+                sess.gpu.display_name(),
+                format_duration_secs(up),
+                sess.spent_cu,
+                addr,
+                phase
+            );
+        }
+        None => {
+            println!("  {:<16} off", pv.profile.id);
+        }
+    }
+}
+
+fn print_json<T: serde::Serialize>(v: &T) {
+    println!("{}", serde_json::to_string_pretty(v).unwrap_or_default());
+}

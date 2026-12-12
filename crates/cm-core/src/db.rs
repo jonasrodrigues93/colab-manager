@@ -1,0 +1,642 @@
+use std::collections::HashMap;
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+
+use chrono::{DateTime, Duration, Utc};
+use rusqlite::{Connection, OptionalExtension, params};
+
+use crate::error::Result;
+use crate::models::{
+    DailyProfileSpend, EventKind, EventRecord, GpuTier, Lease, Profile, ProfileSpendSummary,
+    SessionRecord, SessionState, SetupPhase, SpendingLimits, UsageSample,
+};
+
+#[derive(Clone)]
+pub struct Database {
+    conn: Arc<Mutex<Connection>>,
+}
+
+impl Database {
+    pub fn open(path: &Path) -> Result<Self> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let conn = Connection::open(path)?;
+        conn.execute_batch(
+            "
+            PRAGMA journal_mode = WAL;
+            PRAGMA foreign_keys = ON;
+            PRAGMA busy_timeout = 5000;
+            ",
+        )?;
+        let db = Self {
+            conn: Arc::new(Mutex::new(conn)),
+        };
+        db.migrate()?;
+        Ok(db)
+    }
+
+    pub fn open_in_memory() -> Result<Self> {
+        let conn = Connection::open_in_memory()?;
+        let db = Self {
+            conn: Arc::new(Mutex::new(conn)),
+        };
+        db.migrate()?;
+        Ok(db)
+    }
+
+    fn migrate(&self) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute_batch(
+            "
+            CREATE TABLE IF NOT EXISTS sessions (
+                id TEXT PRIMARY KEY,
+                profile_id TEXT NOT NULL,
+                colab_session_name TEXT NOT NULL,
+                endpoint TEXT,
+                gpu TEXT NOT NULL,
+                state TEXT NOT NULL,
+                current_phase TEXT,
+                phase_started_at TEXT,
+                started_at TEXT NOT NULL,
+                ready_at TEXT,
+                stopped_at TEXT,
+                last_use_at TEXT NOT NULL,
+                extended_until TEXT,
+                spent_cu REAL NOT NULL DEFAULT 0.0,
+                stop_reason TEXT,
+                error_message TEXT,
+                initiator TEXT NOT NULL DEFAULT 'you'
+            );
+            CREATE INDEX IF NOT EXISTS idx_sessions_profile_state
+                ON sessions(profile_id, state);
+            CREATE INDEX IF NOT EXISTS idx_sessions_started
+                ON sessions(started_at);
+
+            CREATE TABLE IF NOT EXISTS setup_phases (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                session_id TEXT NOT NULL,
+                profile_id TEXT NOT NULL,
+                phase TEXT NOT NULL,
+                duration_secs INTEGER NOT NULL,
+                recorded_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_setup_phases_profile
+                ON setup_phases(profile_id, phase);
+
+            CREATE TABLE IF NOT EXISTS usage_samples (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                sampled_at TEXT NOT NULL,
+                balance_cu REAL NOT NULL,
+                burn_rate_cu_h REAL NOT NULL,
+                assignments_count INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE INDEX IF NOT EXISTS idx_usage_sampled_at
+                ON usage_samples(sampled_at);
+
+            CREATE TABLE IF NOT EXISTS leases (
+                id TEXT PRIMARY KEY,
+                session_id TEXT NOT NULL,
+                profile_id TEXT NOT NULL,
+                owner TEXT NOT NULL,
+                acquired_at TEXT NOT NULL,
+                expires_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_leases_session
+                ON leases(session_id);
+
+            CREATE TABLE IF NOT EXISTS events (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                ts TEXT NOT NULL,
+                kind TEXT NOT NULL,
+                profile_id TEXT,
+                title TEXT NOT NULL,
+                detail TEXT NOT NULL DEFAULT ''
+            );
+            CREATE INDEX IF NOT EXISTS idx_events_ts
+                ON events(ts DESC);
+
+            CREATE TABLE IF NOT EXISTS settings (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                min_balance_cu REAL NOT NULL,
+                daily_limit_cu REAL NOT NULL
+            );
+            INSERT OR IGNORE INTO settings (id, min_balance_cu, daily_limit_cu)
+            VALUES (1, 20.0, 15.0);
+            ",
+        )?;
+        Ok(())
+    }
+
+    pub fn insert_session(&self, s: &SessionRecord) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO sessions (
+                id, profile_id, colab_session_name, endpoint, gpu, state,
+                current_phase, phase_started_at, started_at, ready_at, stopped_at,
+                last_use_at, extended_until, spent_cu, stop_reason, error_message, initiator
+            ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17)",
+            params![
+                s.id,
+                s.profile_id,
+                s.colab_session_name,
+                s.endpoint,
+                s.gpu.as_str(),
+                s.state.as_str(),
+                s.current_phase.map(|p| p.as_str()),
+                s.phase_started_at.map(|t| t.to_rfc3339()),
+                s.started_at.to_rfc3339(),
+                s.ready_at.map(|t| t.to_rfc3339()),
+                s.stopped_at.map(|t| t.to_rfc3339()),
+                s.last_use_at.to_rfc3339(),
+                s.extended_until.map(|t| t.to_rfc3339()),
+                s.spent_cu,
+                s.stop_reason,
+                s.error_message,
+                s.initiator,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn update_session(&self, s: &SessionRecord) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE sessions SET
+                endpoint = ?2,
+                gpu = ?3,
+                state = ?4,
+                current_phase = ?5,
+                phase_started_at = ?6,
+                ready_at = ?7,
+                stopped_at = ?8,
+                last_use_at = ?9,
+                extended_until = ?10,
+                spent_cu = ?11,
+                stop_reason = ?12,
+                error_message = ?13
+             WHERE id = ?1",
+            params![
+                s.id,
+                s.endpoint,
+                s.gpu.as_str(),
+                s.state.as_str(),
+                s.current_phase.map(|p| p.as_str()),
+                s.phase_started_at.map(|t| t.to_rfc3339()),
+                s.ready_at.map(|t| t.to_rfc3339()),
+                s.stopped_at.map(|t| t.to_rfc3339()),
+                s.last_use_at.to_rfc3339(),
+                s.extended_until.map(|t| t.to_rfc3339()),
+                s.spent_cu,
+                s.stop_reason,
+                s.error_message,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn active_sessions(&self) -> Result<Vec<SessionRecord>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, profile_id, colab_session_name, endpoint, gpu, state,
+                    current_phase, phase_started_at, started_at, ready_at, stopped_at,
+                    last_use_at, extended_until, spent_cu, stop_reason, error_message, initiator
+             FROM sessions
+             WHERE state IN ('creating','setup','ready','idle','stopping')
+             ORDER BY started_at DESC",
+        )?;
+        let rows = stmt.query_map([], map_session_row)?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn last_finished_session(&self, profile_id: &str) -> Result<Option<SessionRecord>> {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT id, profile_id, colab_session_name, endpoint, gpu, state,
+                    current_phase, phase_started_at, started_at, ready_at, stopped_at,
+                    last_use_at, extended_until, spent_cu, stop_reason, error_message, initiator
+             FROM sessions
+             WHERE profile_id = ?1 AND state IN ('stopped','failed')
+             ORDER BY started_at DESC
+             LIMIT 1",
+            params![profile_id],
+            map_session_row,
+        )
+        .optional()
+        .map_err(Into::into)
+    }
+
+    pub fn record_setup_phase(
+        &self,
+        session_id: &str,
+        profile_id: &str,
+        phase: SetupPhase,
+        duration_secs: u64,
+    ) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO setup_phases (session_id, profile_id, phase, duration_secs, recorded_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![
+                session_id,
+                profile_id,
+                phase.as_str(),
+                duration_secs as i64,
+                Utc::now().to_rfc3339(),
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn typical_phases_for_profile(&self, profile: &Profile) -> Result<[u64; 4]> {
+        let conn = self.conn.lock().unwrap();
+        let mut out = profile.typical_phases_secs;
+        let mut stmt = conn.prepare(
+            "SELECT phase, AVG(duration_secs)
+             FROM (
+                 SELECT phase, duration_secs
+                 FROM setup_phases
+                 WHERE profile_id = ?1
+                 ORDER BY id DESC
+                 LIMIT 40
+             )
+             GROUP BY phase",
+        )?;
+        let rows = stmt.query_map(params![profile.id], |row| {
+            let phase: String = row.get(0)?;
+            let avg: f64 = row.get(1)?;
+            Ok((phase, avg))
+        })?;
+        for r in rows {
+            let (phase_str, avg) = r?;
+            if let Some(phase) = SetupPhase::parse(&phase_str) {
+                out[phase.index()] = avg.round().max(1.0) as u64;
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn record_usage_sample(
+        &self,
+        balance_cu: f64,
+        burn_rate_cu_h: f64,
+        assignments_count: u32,
+    ) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO usage_samples (sampled_at, balance_cu, burn_rate_cu_h, assignments_count)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![
+                Utc::now().to_rfc3339(),
+                balance_cu,
+                burn_rate_cu_h,
+                assignments_count as i64
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn latest_usage_sample(&self) -> Result<Option<UsageSample>> {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT id, sampled_at, balance_cu, burn_rate_cu_h, assignments_count
+             FROM usage_samples
+             ORDER BY id DESC
+             LIMIT 1",
+            [],
+            |row| {
+                let ts: String = row.get(1)?;
+                Ok(UsageSample {
+                    id: row.get(0)?,
+                    sampled_at: parse_dt(&ts),
+                    balance_cu: row.get(2)?,
+                    burn_rate_cu_h: row.get(3)?,
+                    assignments_count: row.get::<_, i64>(4)?.max(0) as u32,
+                })
+            },
+        )
+        .optional()
+        .map_err(Into::into)
+    }
+
+    pub fn recent_usage_samples(&self, days: i64) -> Result<Vec<UsageSample>> {
+        let cutoff = (Utc::now() - Duration::days(days)).to_rfc3339();
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, sampled_at, balance_cu, burn_rate_cu_h, assignments_count
+             FROM usage_samples
+             WHERE sampled_at >= ?1
+             ORDER BY sampled_at ASC",
+        )?;
+        let rows = stmt.query_map(params![cutoff], |row| {
+            let ts: String = row.get(1)?;
+            Ok(UsageSample {
+                id: row.get(0)?,
+                sampled_at: parse_dt(&ts),
+                balance_cu: row.get(2)?,
+                burn_rate_cu_h: row.get(3)?,
+                assignments_count: row.get::<_, i64>(4)?.max(0) as u32,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn acquire_lease(&self, lease: &Lease) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO leases (id, session_id, profile_id, owner, acquired_at, expires_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                lease.id,
+                lease.session_id,
+                lease.profile_id,
+                lease.owner,
+                lease.acquired_at.to_rfc3339(),
+                lease.expires_at.to_rfc3339(),
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn release_lease(&self, lease_id: &str) -> Result<bool> {
+        let conn = self.conn.lock().unwrap();
+        let affected = conn.execute("DELETE FROM leases WHERE id = ?1", params![lease_id])?;
+        Ok(affected > 0)
+    }
+
+    pub fn release_session_leases(&self, session_id: &str) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "DELETE FROM leases WHERE session_id = ?1",
+            params![session_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn active_leases(&self) -> Result<Vec<Lease>> {
+        let now = Utc::now().to_rfc3339();
+        let conn = self.conn.lock().unwrap();
+        conn.execute("DELETE FROM leases WHERE expires_at <= ?1", params![now])?;
+        let mut stmt = conn.prepare(
+            "SELECT id, session_id, profile_id, owner, acquired_at, expires_at
+             FROM leases
+             ORDER BY acquired_at ASC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            let acq: String = row.get(4)?;
+            let exp: String = row.get(5)?;
+            Ok(Lease {
+                id: row.get(0)?,
+                session_id: row.get(1)?,
+                profile_id: row.get(2)?,
+                owner: row.get(3)?,
+                acquired_at: parse_dt(&acq),
+                expires_at: parse_dt(&exp),
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn record_event(
+        &self,
+        kind: EventKind,
+        profile_id: Option<&str>,
+        title: &str,
+        detail: &str,
+    ) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO events (ts, kind, profile_id, title, detail)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![
+                Utc::now().to_rfc3339(),
+                kind.as_str(),
+                profile_id,
+                title,
+                detail,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn recent_events(&self, limit: usize) -> Result<Vec<EventRecord>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, ts, kind, profile_id, title, detail
+             FROM events
+             ORDER BY id DESC
+             LIMIT ?1",
+        )?;
+        let rows = stmt.query_map(params![limit as i64], |row| {
+            let ts: String = row.get(1)?;
+            let kind_s: String = row.get(2)?;
+            Ok(EventRecord {
+                id: row.get(0)?,
+                ts: parse_dt(&ts),
+                kind: EventKind::parse(&kind_s),
+                profile_id: row.get(3)?,
+                title: row.get(4)?,
+                detail: row.get(5)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn spending_limits(&self) -> Result<SpendingLimits> {
+        let conn = self.conn.lock().unwrap();
+        let limits = conn
+            .query_row(
+                "SELECT min_balance_cu, daily_limit_cu FROM settings WHERE id = 1",
+                [],
+                |row| {
+                    Ok(SpendingLimits {
+                        min_balance_cu: row.get(0)?,
+                        daily_limit_cu: row.get(1)?,
+                    })
+                },
+            )
+            .optional()?
+            .unwrap_or_default();
+        Ok(limits)
+    }
+
+    pub fn set_spending_limits(&self, limits: SpendingLimits) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO settings (id, min_balance_cu, daily_limit_cu)
+             VALUES (1, ?1, ?2)
+             ON CONFLICT(id) DO UPDATE SET
+               min_balance_cu = excluded.min_balance_cu,
+               daily_limit_cu = excluded.daily_limit_cu",
+            params![limits.min_balance_cu, limits.daily_limit_cu],
+        )?;
+        Ok(())
+    }
+
+    pub fn spend_today_cu(&self) -> Result<f64> {
+        let today_prefix = Utc::now().format("%Y-%m-%d").to_string();
+        let conn = self.conn.lock().unwrap();
+        let total: f64 = conn.query_row(
+            "SELECT COALESCE(SUM(spent_cu), 0.0)
+             FROM sessions
+             WHERE substr(started_at, 1, 10) = ?1",
+            params![today_prefix],
+            |row| row.get(0),
+        )?;
+        Ok(total)
+    }
+
+    pub fn spend_month_cu(&self) -> Result<f64> {
+        let month_prefix = Utc::now().format("%Y-%m").to_string();
+        let conn = self.conn.lock().unwrap();
+        let total: f64 = conn.query_row(
+            "SELECT COALESCE(SUM(spent_cu), 0.0)
+             FROM sessions
+             WHERE substr(started_at, 1, 7) = ?1",
+            params![month_prefix],
+            |row| row.get(0),
+        )?;
+        Ok(total)
+    }
+
+    pub fn daily_spend_last_30_days(&self) -> Result<Vec<DailyProfileSpend>> {
+        let cutoff = (Utc::now() - Duration::days(30))
+            .format("%Y-%m-%d")
+            .to_string();
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT substr(started_at, 1, 10) AS day, profile_id, COALESCE(SUM(spent_cu), 0.0)
+             FROM sessions
+             WHERE substr(started_at, 1, 10) >= ?1
+             GROUP BY day, profile_id
+             ORDER BY day ASC",
+        )?;
+        let rows = stmt.query_map(params![cutoff], |row| {
+            Ok(DailyProfileSpend {
+                day: row.get(0)?,
+                profile_id: row.get(1)?,
+                spent_cu: row.get(2)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn month_spend_by_profile(&self, profiles: &[Profile]) -> Result<Vec<ProfileSpendSummary>> {
+        let month_prefix = Utc::now().format("%Y-%m").to_string();
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT profile_id, COUNT(*), COALESCE(SUM(spent_cu), 0.0)
+             FROM sessions
+             WHERE substr(started_at, 1, 7) = ?1
+             GROUP BY profile_id",
+        )?;
+        let rows = stmt.query_map(params![month_prefix], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, i64>(1)?.max(0) as u64,
+                row.get::<_, f64>(2)?,
+            ))
+        })?;
+        let mut map: HashMap<String, (u64, f64)> = HashMap::new();
+        for r in rows {
+            let (id, count, spent) = r?;
+            map.insert(id, (count, spent));
+        }
+        let mut out: Vec<ProfileSpendSummary> = profiles
+            .iter()
+            .map(|p| {
+                let (sessions_count, spent_cu) = map.get(&p.id).copied().unwrap_or((0, 0.0));
+                ProfileSpendSummary {
+                    profile_id: p.id.clone(),
+                    profile_name: p.name.clone(),
+                    tint: p.tint.clone(),
+                    sessions_count,
+                    spent_cu,
+                    rate_cu_h: p.primary_gpu().rate_cu_per_hour(),
+                }
+            })
+            .collect();
+        out.sort_by(|a, b| {
+            b.spent_cu
+                .partial_cmp(&a.spent_cu)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+        Ok(out)
+    }
+}
+
+fn map_session_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<SessionRecord> {
+    let gpu_s: String = row.get(4)?;
+    let state_s: String = row.get(5)?;
+    let phase_s: Option<String> = row.get(6)?;
+    let phase_started: Option<String> = row.get(7)?;
+    let started: String = row.get(8)?;
+    let ready: Option<String> = row.get(9)?;
+    let stopped: Option<String> = row.get(10)?;
+    let last_use: String = row.get(11)?;
+    let extended: Option<String> = row.get(12)?;
+
+    Ok(SessionRecord {
+        id: row.get(0)?,
+        profile_id: row.get(1)?,
+        colab_session_name: row.get(2)?,
+        endpoint: row.get(3)?,
+        gpu: GpuTier::parse(&gpu_s).unwrap_or(GpuTier::Cpu),
+        state: SessionState::parse(&state_s),
+        current_phase: phase_s.as_deref().and_then(SetupPhase::parse),
+        phase_started_at: phase_started.as_deref().map(parse_dt),
+        started_at: parse_dt(&started),
+        ready_at: ready.as_deref().map(parse_dt),
+        stopped_at: stopped.as_deref().map(parse_dt),
+        last_use_at: parse_dt(&last_use),
+        extended_until: extended.as_deref().map(parse_dt),
+        spent_cu: row.get(13)?,
+        stop_reason: row.get(14)?,
+        error_message: row.get(15)?,
+        initiator: row.get(16)?,
+    })
+}
+
+fn parse_dt(s: &str) -> DateTime<Utc> {
+    DateTime::parse_from_rfc3339(s)
+        .map(|d| d.with_timezone(&Utc))
+        .unwrap_or_else(|_| Utc::now())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn roundtrip_session_and_limits() {
+        let db = Database::open_in_memory().unwrap();
+        let limits = SpendingLimits {
+            min_balance_cu: 25.0,
+            daily_limit_cu: 18.0,
+        };
+        db.set_spending_limits(limits).unwrap();
+        let loaded = db.spending_limits().unwrap();
+        assert_eq!(loaded.min_balance_cu, 25.0);
+        assert_eq!(loaded.daily_limit_cu, 18.0);
+    }
+}

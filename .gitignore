@@ -1,0 +1,7 @@
+/target/
+**/assets/
+*.db
+*.db-shm
+*.db-wal
+.env
+.DS_Store

@@ -1,0 +1,173 @@
+pub mod api;
+pub mod history;
+pub mod manager;
+pub mod profiles;
+pub mod ui_home;
+pub mod ui_icons;
+
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use topcoat::Result;
+use topcoat::asset::{AssetBundle, RouterBuilderAssetExt};
+use topcoat::context::Cx;
+use topcoat::router::response::{IntoResponse, Response};
+use topcoat::router::{
+    Body, Router, RouterBuilderDiscoverExt, Slot, href, layout, module_router, page, route,
+};
+use topcoat::runtime::{RuntimeLayer, link_attrs, prefetch_mode};
+use topcoat::view::{View, view};
+use topcoat_asset::{Bundler, BundlerConfig};
+
+use crate::manager::ManagerState;
+use crate::ui_home::home_page;
+
+const STYLES_CSS: &str = include_str!("styles.css");
+
+/// Ensure the `assets/` bundle exists beside the executable, then load it.
+pub fn ensure_asset_bundle() -> std::io::Result<AssetBundle> {
+    let exe = std::env::current_exe()?;
+    let exe_dir = exe.parent().ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "current executable has no parent directory",
+        )
+    })?;
+    let assets_dir = exe_dir.join("assets");
+    let manifest_path = assets_dir.join("manifest.toml");
+
+    let needs_bundle = match (
+        std::fs::metadata(&exe).and_then(|m| m.modified()),
+        std::fs::metadata(&manifest_path).and_then(|m| m.modified()),
+    ) {
+        (Ok(exe_time), Ok(man_time)) => exe_time > man_time,
+        _ => true,
+    };
+
+    if needs_bundle {
+        let binary = std::fs::read(&exe)?;
+        let config = BundlerConfig::new().cache_dir(assets_dir.join(".cache"));
+        Bundler::new(&config)
+            .bundle(&binary, &assets_dir)
+            .map_err(|e| std::io::Error::other(format!("asset bundling failed: {e}")))?;
+    }
+
+    AssetBundle::load_dir(assets_dir)
+}
+
+/// Build the Topcoat router containing both the Web UI and `/api/v1/*` endpoints.
+pub fn build_router(state: Arc<ManagerState>, assets: Option<AssetBundle>) -> Router {
+    let mut builder = module_router!().with(state).discover();
+    if let Some(bundle) = assets {
+        builder = builder.assets(bundle);
+    }
+    builder.layer(RuntimeLayer::new()).build()
+}
+
+pub fn default_pid_file(data_dir: &std::path::Path) -> PathBuf {
+    data_dir.join("colab-managerd.pid")
+}
+
+#[layout]
+async fn root_layout(cx: &Cx, slot: Slot<'_>) -> Result<impl View> {
+    let is_home = href!(page).is_current(cx);
+    let is_profiles = href!(profiles::page).is_current(cx);
+    let is_history = href!(history::page).is_current(cx);
+    let mode = prefetch_mode(cx);
+    let home_attrs = link_attrs(cx, href!(page), mode);
+    let profiles_attrs = link_attrs(cx, href!(profiles::page), mode);
+    let history_attrs = link_attrs(cx, href!(history::page), mode);
+
+    Ok(view! {
+        <!DOCTYPE html>
+        <html lang="en">
+            <head>
+                <meta charset="utf-8">
+                <meta name="viewport" content="width=device-width, initial-scale=1">
+                <title>"colab-manager"</title>
+                <link rel="preconnect" href="https://fonts.googleapis.com">
+                <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin="">
+                <link
+                    href="https://fonts.googleapis.com/css2?family=Figtree:wght@400..700&display=swap"
+                    rel="stylesheet"
+                >
+                <link rel="stylesheet" href=(href!(app_css))>
+                <script defer="" src=(href!(app_js))></script>
+                topcoat::runtime::script()
+            </head>
+            <body>
+                <header class="top">
+                    <a class="logo" href=(href!(page))>
+                        <i aria-hidden="true"></i>
+                        "colab-manager"
+                    </a>
+                    <nav class="tabs" aria-label="Main">
+                        <a
+                            (home_attrs)
+                            aria-current=(if is_home { "page" } else { "false" })
+                        >
+                            "Home"
+                        </a>
+                        <a
+                            (profiles_attrs)
+                            aria-current=(if is_profiles { "page" } else { "false" })
+                        >
+                            "Profiles"
+                        </a>
+                        <a
+                            (history_attrs)
+                            aria-current=(if is_history { "page" } else { "false" })
+                        >
+                            "History"
+                        </a>
+                    </nav>
+                </header>
+
+                <main>
+                    (slot)
+                </main>
+            </body>
+        </html>
+    })
+}
+
+#[page]
+pub async fn page(cx: &Cx) -> Result<impl View> {
+    Ok(view! { home_page() })
+}
+
+struct CssResponse(&'static str);
+
+impl IntoResponse for CssResponse {
+    fn into_response(self, _cx: &Cx) -> Result<Response> {
+        Ok(Response::builder()
+            .header("Content-Type", "text/css; charset=utf-8")
+            .header("Cache-Control", "public, max-age=3600")
+            .body(Body::from(self.0))?)
+    }
+}
+
+#[route(GET "/app.css")]
+pub async fn app_css(cx: &Cx) -> Result<CssResponse> {
+    let _ = cx;
+    Ok(CssResponse(STYLES_CSS))
+}
+
+struct JsResponse(&'static str);
+
+impl IntoResponse for JsResponse {
+    fn into_response(self, _cx: &Cx) -> Result<Response> {
+        Ok(Response::builder()
+            .header("Content-Type", "application/javascript; charset=utf-8")
+            .header("Cache-Control", "public, max-age=3600")
+            .body(Body::from(self.0))?)
+    }
+}
+
+#[route(GET "/app.js")]
+pub async fn app_js(cx: &Cx) -> Result<JsResponse> {
+    let _ = cx;
+    Ok(JsResponse(
+        "document.addEventListener('click',function(e){var b=e.target.closest('[data-copy]');if(b&&navigator.clipboard){navigator.clipboard.writeText(b.dataset.copy);}});",
+    ))
+}

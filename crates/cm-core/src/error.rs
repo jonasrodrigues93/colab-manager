@@ -1,0 +1,45 @@
+use thiserror::Error;
+
+#[derive(Debug, Error)]
+pub enum CmError {
+    #[error("profile '{0}' not found")]
+    ProfileNotFound(String),
+
+    #[error("profile '{0}' already exists")]
+    ProfileAlreadyExists(String),
+
+    #[error("invalid profile id '{0}': use lowercase letters, digits, and hyphens")]
+    InvalidProfileId(String),
+
+    #[error("session for profile '{0}' is already active")]
+    SessionAlreadyActive(String),
+
+    #[error("no active session for profile '{0}'")]
+    SessionNotActive(String),
+
+    #[error("budget guard blocked start: {0}")]
+    BudgetBlocked(String),
+
+    #[error("validation error: {0}")]
+    Validation(String),
+
+    #[error("colab error: {0}")]
+    Colab(String),
+
+    #[error("bridge error: {0}")]
+    Bridge(String),
+
+    #[error("database error: {0}")]
+    Db(#[from] rusqlite::Error),
+
+    #[error("io error: {0}")]
+    Io(#[from] std::io::Error),
+
+    #[error("yaml error: {0}")]
+    Yaml(#[from] serde_yaml::Error),
+
+    #[error("json error: {0}")]
+    Json(#[from] serde_json::Error),
+}
+
+pub type Result<T> = std::result::Result<T, CmError>;

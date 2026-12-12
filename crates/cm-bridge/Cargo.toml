@@ -1,0 +1,12 @@
+[package]
+name = "cm-bridge"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+cm-core = { path = "../cm-core" }
+reqwest.workspace = true
+tokio.workspace = true
+tracing.workspace = true
