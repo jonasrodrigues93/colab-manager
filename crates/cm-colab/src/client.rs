@@ -502,6 +502,7 @@ pub struct MockState {
     pub call_log: Vec<String>,
     pub download_fixtures: HashMap<String, Vec<u8>>,
     pub download_error: Option<String>,
+    pub fail_keepalive_sessions: std::collections::HashSet<String>,
 }
 
 impl Default for MockState {
@@ -521,6 +522,7 @@ impl Default for MockState {
             call_log: Vec::new(),
             download_fixtures: HashMap::new(),
             download_error: None,
+            fail_keepalive_sessions: std::collections::HashSet::new(),
         }
     }
 }
@@ -802,6 +804,9 @@ impl ColabClient for MockColabClient {
     ) -> BoxFuture<'a, Result<()>> {
         Box::pin(async move {
             let mut st = self.state.lock().unwrap();
+            if st.fail_keepalive_sessions.contains(session_name) {
+                return Err(CmError::Colab("mock keepalive failure".to_owned()));
+            }
             *st.heartbeats.entry(session_name.to_owned()).or_insert(0) += 1;
             Ok(())
         })

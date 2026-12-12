@@ -979,3 +979,153 @@ async fn monthly_budget_blocks_start_and_stops_running_session() {
     handle.abort();
     let _ = std::fs::remove_dir_all(root);
 }
+
+#[tokio::test]
+async fn session_loss_detection_outage_guard_and_bounded_recreate() {
+    let mock = MockColabClient::default();
+    let mock_state = Arc::clone(&mock.state);
+    let (root, base_url, state, handle) = spawn_test_server(mock).await;
+    let client = reqwest::Client::new();
+
+    // Configure image-studio with on_lost = recreate
+    let mut tpl = state.get_template("image-studio").unwrap();
+    tpl.on_lost = cm_core::OnLost::Recreate;
+    tpl.idle_minutes = 60;
+    cm_core::templates::save_template(&state.paths.templates_dir, &tpl).unwrap();
+
+    // Start image-studio and wait until Ready
+    assert_eq!(
+        client
+            .post(format!("{base_url}/api/v1/sessions/image-studio/up"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    let mut first_sess = None;
+    for _ in 0..40 {
+        if let Some(s) = state
+            .db
+            .active_sessions()
+            .unwrap()
+            .into_iter()
+            .find(|s| s.template_id == "image-studio" && s.state == SessionState::Ready)
+        {
+            first_sess = Some(s);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let first_sess = first_sess.expect("image-studio should become Ready");
+
+    // Acquire a lease to verify leases on lost session are released
+    let lease_resp = client
+        .post(format!("{base_url}/api/v1/leases"))
+        .json(&serde_json::json!({
+            "template_id": "image-studio",
+            "owner": "test-runner",
+            "ttl_secs": 300
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(lease_resp.status(), 200);
+    assert_eq!(state.db.active_leases().unwrap().len(), 1);
+
+    // Case 1: Colab returns empty list WITHOUT keepalive failure -> outage guard skips loss
+    {
+        let mut st = mock_state.lock().unwrap();
+        st.active.clear();
+    }
+    state.reconcile_sessions().await;
+    assert_eq!(state.db.active_sessions().unwrap().len(), 1);
+
+    // Case 2: Keepalive fails too -> session marked Lost, lease released, recovery started
+    {
+        let mut st = mock_state.lock().unwrap();
+        st.fail_keepalive_sessions
+            .insert(first_sess.colab_session_name.clone());
+    }
+    state.send_all_keepalives().await;
+    state.reconcile_sessions().await;
+
+    assert!(
+        state.db.active_leases().unwrap().is_empty(),
+        "leases on lost session must be released"
+    );
+    let events = state.db.recent_events(10).unwrap();
+    assert!(
+        events
+            .iter()
+            .any(|e| e.kind == cm_core::EventKind::Err
+                && e.title == "Image studio was ended by Colab"),
+        "expected ended-by-Colab error event, got: {events:?}"
+    );
+
+    // Wait for recreated session to become Ready
+    let mut recovered = None;
+    for _ in 0..40 {
+        if let Some(s) = state
+            .db
+            .active_sessions()
+            .unwrap()
+            .into_iter()
+            .find(|s| {
+                s.template_id == "image-studio"
+                    && s.id != first_sess.id
+                    && s.state == SessionState::Ready
+            })
+        {
+            recovered = Some(s);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let recovered = recovered.expect("recovery session should start and become Ready");
+    assert_eq!(recovered.initiator, "recovery");
+
+    // Case 3: Second loss within 1 hour (>= 2) -> marked Lost, NOT recreated
+    {
+        let mut st = mock_state.lock().unwrap();
+        st.active.clear();
+        st.fail_keepalive_sessions
+            .insert(recovered.colab_session_name.clone());
+    }
+    state.send_all_keepalives().await;
+    state.reconcile_sessions().await;
+
+    assert!(
+        state.db.active_sessions().unwrap().is_empty(),
+        "second loss within 1h must not recreate"
+    );
+    let snap: cm_core::StatusSnapshot = client
+        .get(format!("{base_url}/api/v1/status"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let tv = snap
+        .templates
+        .into_iter()
+        .find(|t| t.template.id == "image-studio")
+        .unwrap();
+    assert_eq!(tv.last_outcome, Some(SessionState::Lost));
+    assert_eq!(
+        tv.last_stop_reason.as_deref(),
+        Some("Ended remotely on Colab")
+    );
+
+    let events2 = state.db.recent_events(10).unwrap();
+    assert!(
+        events2
+            .iter()
+            .any(|e| e.title.contains("was lost twice within an hour; not recreating")),
+        "expected rate-limit recovery event, got: {events2:?}"
+    );
+
+    handle.abort();
+    let _ = std::fs::remove_dir_all(root);
+}

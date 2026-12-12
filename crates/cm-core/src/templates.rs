@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use tracing::warn;
 
 use crate::error::{CmError, Result};
-use crate::models::{GpuTier, ServiceContract, ServiceKind, Template};
+use crate::models::{GpuTier, OnLost, ServiceContract, ServiceKind, Template};
 use crate::secrets::validate_secret_name;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -348,6 +348,10 @@ pub fn render_template_yaml_lines(template: &Template) -> Vec<(String, Option<St
             "install_timeout_secs".into(),
             Some(template.install_timeout_secs.to_string()),
         ),
+        (
+            "on_lost".into(),
+            Some(template.on_lost.as_str().to_owned()),
+        ),
     ]
 }
 
@@ -381,6 +385,7 @@ pub fn ensure_default_templates(templates_dir: &Path) -> Result<()> {
                 idle_minutes: 10,
                 budget_per_session: 20.0,
                 install_timeout_secs: 1800,
+                on_lost: OnLost::Notify,
                 typical_phases_secs: [8, 120, 90, 15],
             },
             "# Install ComfyUI, custom nodes, and models here.",
@@ -406,6 +411,7 @@ pub fn ensure_default_templates(templates_dir: &Path) -> Result<()> {
                 idle_minutes: 15,
                 budget_per_session: 40.0,
                 install_timeout_secs: 1800,
+                on_lost: OnLost::Notify,
                 typical_phases_secs: [20, 120, 210, 15],
             },
             "# Install llama.cpp and download GGUF models here.",
@@ -431,6 +437,7 @@ pub fn ensure_default_templates(templates_dir: &Path) -> Result<()> {
                 idle_minutes: 10,
                 budget_per_session: 2.0,
                 install_timeout_secs: 1800,
+                on_lost: OnLost::Notify,
                 typical_phases_secs: [8, 30, 0, 5],
             },
             "# Install CLI tools and prepare /content/work here.",
@@ -491,6 +498,7 @@ mod tests {
             idle_minutes: 10,
             budget_per_session: 5.0,
             install_timeout_secs: 1800,
+            on_lost: OnLost::Notify,
             typical_phases_secs: [10, 60, 0, 10],
         }
     }

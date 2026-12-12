@@ -262,6 +262,9 @@ async fn home_live(
                                 <span class="txt">
                                     <b>(tv.template.name.clone())</b>
                                     " is off. "
+                                    if tv.last_outcome == Some(SessionState::Lost) {
+                                        "Ended by Colab. "
+                                    }
                                     if let Some(ref last) = tv.last_used_label {
                                         "Last used " (last.clone()) "."
                                     }

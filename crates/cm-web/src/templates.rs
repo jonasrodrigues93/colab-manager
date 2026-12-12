@@ -169,6 +169,7 @@ impl TemplateDraft {
             idle_minutes,
             budget_per_session: cap,
             install_timeout_secs,
+            on_lost: base.on_lost,
             typical_phases_secs: base.typical_phases_secs,
         })
     }

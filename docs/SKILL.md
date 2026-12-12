@@ -111,6 +111,10 @@ cm template delete image-studio --json
    cm down chat-brain --json
    ```
 
+5. **Handle external Colab preemption (`lost` state):**
+   - Colab may terminate a runtime externally (preemption or session timeout). When detected, the session transitions to `lost` (`cm wait-ready` exits non-zero with `"session lost: ended by Colab"`, and `cm status <id> --json` reports `last_outcome: "lost"`).
+   - **Never assume in-progress VM state or running inference survived a `lost` event.** Re-run `cm up <id> --wait ...` if recovery (`on_lost: recreate`) is not enabled on the template, and retry your work cleanly.
+
 ## Artifacts
 
 - The Colab VM is destroyed on stop; **anything not downloaded is lost.**

@@ -6,7 +6,7 @@ use clap::{Parser, Subcommand};
 use cm_core::budget::{format_duration_secs, format_rate};
 use cm_core::secrets::SecretInfo;
 use cm_core::{
-    AppPaths, GpuTier, Lease, ServiceContract, ServiceKind, SessionRecord, SessionState,
+    AppPaths, GpuTier, Lease, OnLost, ServiceContract, ServiceKind, SessionRecord, SessionState,
     SpendingLimits, StatusSnapshot, Template, TemplateView,
 };
 use futures_util::StreamExt;
@@ -199,6 +199,9 @@ enum TemplateAction {
         /// Install script timeout in seconds (60..=7200)
         #[arg(long, default_value_t = 1800)]
         install_timeout: u64,
+        /// Action when Colab terminates the session externally (notify or recreate)
+        #[arg(long, default_value = "notify")]
+        on_lost: String,
         /// Local script file whose contents will be saved as install.sh
         #[arg(long)]
         install_file: Option<String>,
@@ -237,6 +240,9 @@ enum TemplateAction {
         budget: Option<f64>,
         #[arg(long)]
         install_timeout: Option<u64>,
+        /// Action when Colab terminates the session externally (notify or recreate)
+        #[arg(long)]
+        on_lost: Option<String>,
         /// Local script file whose contents will be saved as install.sh
         #[arg(long)]
         install_file: Option<String>,
@@ -759,6 +765,7 @@ async fn run(cli: Cli) -> Result<u8, CliFailure> {
                 idle_minutes,
                 budget,
                 install_timeout,
+                on_lost,
                 install_file,
                 start_file,
             } => {
@@ -783,6 +790,9 @@ async fn run(cli: Cli) -> Result<u8, CliFailure> {
                     }
                     let svc = ServiceKind::parse(&service)
                         .ok_or_else(|| CliFailure::usage("invalid --service"))?;
+                    let on_lost_val = OnLost::parse(&on_lost).ok_or_else(|| {
+                        CliFailure::usage("invalid --on-lost (expected notify or recreate)")
+                    })?;
                     let (icon, tint) = match svc {
                         ServiceKind::Comfyui => ("image", "warm"),
                         ServiceKind::Openai => ("chat", "blue"),
@@ -807,6 +817,7 @@ async fn run(cli: Cli) -> Result<u8, CliFailure> {
                         idle_minutes,
                         budget_per_session: budget,
                         install_timeout_secs: install_timeout,
+                        on_lost: on_lost_val,
                         typical_phases_secs: [10, 60, 0, 10],
                     }
                 };
@@ -868,6 +879,7 @@ async fn run(cli: Cli) -> Result<u8, CliFailure> {
                 idle_minutes,
                 budget,
                 install_timeout,
+                on_lost,
                 install_file,
                 start_file,
             } => {
@@ -933,6 +945,11 @@ async fn run(cli: Cli) -> Result<u8, CliFailure> {
                 }
                 if let Some(v) = install_timeout {
                     tpl.install_timeout_secs = v;
+                }
+                if let Some(v) = on_lost {
+                    tpl.on_lost = OnLost::parse(&v).ok_or_else(|| {
+                        CliFailure::usage("invalid --on-lost (expected notify or recreate)")
+                    })?;
                 }
 
                 let resp = http
@@ -1428,11 +1445,24 @@ async fn wait_until_ready(
                         .unwrap_or_else(|| "session failed".to_owned()),
                 ));
             }
+            Some(sess) if sess.state == SessionState::Lost => {
+                return Err(CliFailure::runtime("session lost: ended by Colab"));
+            }
             Some(_) => {}
             None => {
-                return Err(CliFailure::runtime(format!(
-                    "no active session for '{template}'"
-                )));
+                return match tv.last_outcome {
+                    Some(SessionState::Lost) => {
+                        Err(CliFailure::runtime("session lost: ended by Colab"))
+                    }
+                    Some(SessionState::Failed) => Err(CliFailure::runtime(
+                        tv.last_stop_reason
+                            .clone()
+                            .unwrap_or_else(|| "session failed".to_owned()),
+                    )),
+                    _ => Err(CliFailure::runtime(format!(
+                        "no active session for '{template}'"
+                    ))),
+                };
             }
         }
 
@@ -1510,7 +1540,20 @@ fn print_template_status(tv: &TemplateView) {
             );
         }
         None => {
-            println!("  {:<16} off", tv.template.id);
+            if let Some(outcome) = tv.last_outcome {
+                let reason = tv
+                    .last_stop_reason
+                    .as_deref()
+                    .map(|r| format!(" ({r})"))
+                    .unwrap_or_default();
+                println!(
+                    "  {:<16} off [last={}{reason}]",
+                    tv.template.id,
+                    outcome.as_str()
+                );
+            } else {
+                println!("  {:<16} off", tv.template.id);
+            }
         }
     }
 }

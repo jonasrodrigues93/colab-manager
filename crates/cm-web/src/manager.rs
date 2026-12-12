@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -19,9 +19,9 @@ use cm_core::templates::{
     validate_template_id, write_script,
 };
 use cm_core::{
-    AppPaths, CmError, Database, EventKind, GpuTier, HistorySnapshot, Lease, Result, SessionRecord,
-    SessionState, SetupPhase, SpendingLimits, StatusSnapshot, Template, TemplateView,
-    WatchdogStatus,
+    AppPaths, CmError, Database, EventKind, GpuTier, HistorySnapshot, Lease, OnLost, Result,
+    SessionRecord, SessionState, SetupPhase, SpendingLimits, StatusSnapshot, Template,
+    TemplateView, WatchdogStatus,
 };
 use tokio::sync::broadcast;
 use tracing::{error, info, warn};
@@ -83,6 +83,7 @@ pub struct ManagerState {
     tunnels: Mutex<HashMap<String, SshTunnel>>,
     logs: Mutex<HashMap<String, LogChannel>>,
     backup_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    failed_keepalives: Mutex<HashSet<String>>,
     watchdog: Mutex<WatchdogStatus>,
     auth_status: Mutex<AuthStatus>,
     pending_login: Mutex<Option<PendingOAuthLogin>>,
@@ -110,6 +111,7 @@ impl ManagerState {
             tunnels: Mutex::new(HashMap::new()),
             logs: Mutex::new(HashMap::new()),
             backup_locks: Mutex::new(HashMap::new()),
+            failed_keepalives: Mutex::new(HashSet::new()),
             watchdog: Mutex::new(WatchdogStatus {
                 connected: true,
                 last_heartbeat_at: None,
@@ -276,7 +278,10 @@ impl ManagerState {
                 .cloned()
                 .collect();
 
-            let last_used_label = match self.db.last_finished_session(&t.id)? {
+            let prev_finished = self.db.last_finished_session(&t.id)?;
+            let last_outcome = prev_finished.as_ref().map(|p| p.state);
+            let last_stop_reason = prev_finished.as_ref().and_then(|p| p.stop_reason.clone());
+            let last_used_label = match prev_finished {
                 Some(prev) => {
                     let dur = prev
                         .stopped_at
@@ -309,6 +314,8 @@ impl ManagerState {
                 typical_phases_secs,
                 last_backup_at,
                 last_backup_bytes,
+                last_outcome,
+                last_stop_reason,
             });
         }
 
@@ -1214,6 +1221,7 @@ impl ManagerState {
             warn!(template = %template.id, "colab stop warning: {e}");
         }
         self.db.release_session_leases(&session.id)?;
+        self.failed_keepalives.lock().unwrap().remove(&session.id);
 
         let now = Utc::now();
         session.state = SessionState::Stopped;
@@ -1401,10 +1409,16 @@ impl ManagerState {
                 .send_keepalive(&sess.colab_session_name, ep)
                 .await
             {
-                Ok(()) => {}
+                Ok(()) => {
+                    self.failed_keepalives.lock().unwrap().remove(&sess.id);
+                }
                 Err(e) => {
                     all_ok = false;
                     last_err = Some(e.to_string());
+                    self.failed_keepalives
+                        .lock()
+                        .unwrap()
+                        .insert(sess.id.clone());
                     warn!(session = %sess.colab_session_name, "keepalive failed: {e}");
                 }
             }
@@ -1520,7 +1534,7 @@ impl ManagerState {
         Ok(())
     }
 
-    pub async fn reconcile_sessions(&self) {
+    pub async fn reconcile_sessions(self: &Arc<Self>) {
         let Ok(remote) = self.colab.list_sessions().await else {
             return;
         };
@@ -1528,32 +1542,83 @@ impl ManagerState {
             return;
         };
         for mut sess in active {
-            if sess.state == SessionState::Creating {
+            if sess.state == SessionState::Creating || sess.state == SessionState::Stopping {
                 continue;
             }
             let still_exists = remote.iter().any(|r| {
                 r.name == sess.colab_session_name
                     || sess.endpoint.as_deref() == Some(r.endpoint.as_str())
             });
-            if !still_exists {
-                warn!(session = %sess.colab_session_name, "session vanished on Colab backend");
-                self.bridges.stop_bridge(&sess.template_id);
-                let tunnel = { self.tunnels.lock().unwrap().remove(&sess.template_id) };
-                if let Some(t) = tunnel {
-                    t.stop().await;
-                }
-                let _ = self.db.release_session_leases(&sess.id);
-                sess.state = SessionState::Stopped;
-                sess.stopped_at = Some(Utc::now());
-                sess.stop_reason = Some("Ended remotely on Colab".to_owned());
-                let _ = self.db.update_session(&sess);
-                let _ = self.db.record_event(
-                    EventKind::Auto,
-                    Some(&sess.template_id),
-                    &format!("{} ended on Colab.", sess.template_id),
-                    "Session was no longer listed by `colab sessions`.",
+            if still_exists {
+                continue;
+            }
+            let keepalive_failed = self.failed_keepalives.lock().unwrap().contains(&sess.id);
+            // Outage guard: if Colab returns an empty list, require a failed keepalive too.
+            if remote.is_empty() && !keepalive_failed {
+                warn!(
+                    session = %sess.colab_session_name,
+                    "session missing from empty remote list without keepalive failure; skipping loss detection"
                 );
-                self.notify_ui();
+                continue;
+            }
+
+            warn!(session = %sess.colab_session_name, "session vanished on Colab backend");
+            self.bridges.stop_bridge(&sess.template_id);
+            let tunnel = { self.tunnels.lock().unwrap().remove(&sess.template_id) };
+            if let Some(t) = tunnel {
+                t.stop().await;
+            }
+            let _ = self.db.release_session_leases(&sess.id);
+            self.failed_keepalives.lock().unwrap().remove(&sess.id);
+
+            let now = Utc::now();
+            sess.state = SessionState::Lost;
+            sess.stopped_at = Some(now);
+            sess.stop_reason = Some("Ended remotely on Colab".to_owned());
+            let _ = self.db.update_session(&sess);
+
+            let template = self.get_template(&sess.template_id).ok();
+            let display_name = template
+                .as_ref()
+                .map(|t| t.name.as_str())
+                .unwrap_or(&sess.template_id);
+            let _ = self.db.record_event(
+                EventKind::Err,
+                Some(&sess.template_id),
+                &format!("{display_name} was ended by Colab"),
+                "Session was no longer listed on Colab.",
+            );
+            self.append_log(&sess.template_id, "session lost: ended by Colab");
+            self.notify_ui();
+
+            if let Some(tpl) = template
+                && tpl.on_lost == OnLost::Recreate
+            {
+                let since = now - chrono::Duration::minutes(60);
+                let recent_losses = self
+                    .db
+                    .count_recent_lost_sessions(&tpl.id, since)
+                    .unwrap_or(0);
+                if recent_losses >= 2 {
+                    let _ = self.db.record_event(
+                        EventKind::Err,
+                        Some(&tpl.id),
+                        &format!("{} was lost twice within an hour; not recreating", tpl.name),
+                        "Automatic recovery paused to avoid repeated loss.",
+                    );
+                    self.notify_ui();
+                } else if let Err(e) = self
+                    .start_template(&tpl.id, "recovery", None, 3600, false)
+                    .await
+                {
+                    let _ = self.db.record_event(
+                        EventKind::Err,
+                        Some(&tpl.id),
+                        &format!("{} recovery start failed", tpl.name),
+                        &e.to_string(),
+                    );
+                    self.notify_ui();
+                }
             }
         }
     }

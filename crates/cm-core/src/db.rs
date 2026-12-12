@@ -256,7 +256,7 @@ impl Database {
                     current_phase, phase_started_at, started_at, ready_at, stopped_at,
                     last_use_at, extended_until, spent_cu, stop_reason, error_message, initiator
              FROM sessions
-             WHERE template_id = ?1 AND state IN ('stopped','failed')
+             WHERE template_id = ?1 AND state IN ('stopped','failed','lost')
              ORDER BY started_at DESC
              LIMIT 1",
             params![template_id],
@@ -264,6 +264,23 @@ impl Database {
         )
         .optional()
         .map_err(Into::into)
+    }
+
+    pub fn count_recent_lost_sessions(
+        &self,
+        template_id: &str,
+        since: DateTime<Utc>,
+    ) -> Result<usize> {
+        let conn = self.conn.lock().unwrap();
+        let count: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM sessions
+             WHERE template_id = ?1
+               AND state = 'lost'
+               AND COALESCE(stopped_at, started_at) >= ?2",
+            params![template_id, since.to_rfc3339()],
+            |row| row.get(0),
+        )?;
+        Ok(count.max(0) as usize)
     }
 
     pub fn record_setup_phase(

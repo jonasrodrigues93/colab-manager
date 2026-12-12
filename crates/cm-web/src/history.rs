@@ -174,6 +174,9 @@ pub async fn page(cx: &Cx) -> Result<impl View> {
                             let time_str = ev.ts.format("%H:%M").to_string();
                             let (badge, badge_cls) = match ev.kind {
                                 EventKind::Auto => ("Automatic", "who auto"),
+                                EventKind::Err if ev.title.contains("was ended by Colab") => {
+                                    ("Ended by Colab", "who err")
+                                }
                                 EventKind::Err => ("Problem", "who err"),
                                 _ => ("", "who"),
                             };

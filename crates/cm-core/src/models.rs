@@ -129,6 +129,32 @@ pub struct ServiceContract {
     pub health: Option<String>,
 }
 
+/// Action to take when Colab terminates a session externally.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum OnLost {
+    #[default]
+    Notify,
+    Recreate,
+}
+
+impl OnLost {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Notify => "notify",
+            Self::Recreate => "recreate",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "notify" => Some(Self::Notify),
+            "recreate" => Some(Self::Recreate),
+            _ => None,
+        }
+    }
+}
+
 /// Declarative machine recipe stored in `~/.config/colab-manager/templates/<id>/template.yaml`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Template {
@@ -151,6 +177,8 @@ pub struct Template {
     pub budget_per_session: f64,
     #[serde(default = "default_install_timeout")]
     pub install_timeout_secs: u64,
+    #[serde(default)]
+    pub on_lost: OnLost,
     #[serde(default = "default_typical_phases")]
     pub typical_phases_secs: [u64; 4],
 }
@@ -199,6 +227,7 @@ pub enum SessionState {
     Stopping,
     Stopped,
     Failed,
+    Lost,
 }
 
 impl SessionState {
@@ -211,6 +240,7 @@ impl SessionState {
             Self::Stopping => "stopping",
             Self::Stopped => "stopped",
             Self::Failed => "failed",
+            Self::Lost => "lost",
         }
     }
 
@@ -237,6 +267,7 @@ impl SessionState {
             "idle" => Self::Idle,
             "stopping" => Self::Stopping,
             "failed" => Self::Failed,
+            "lost" => Self::Lost,
             _ => Self::Stopped,
         }
     }
@@ -442,6 +473,10 @@ pub struct TemplateView {
     pub last_backup_at: Option<DateTime<Utc>>,
     #[serde(default)]
     pub last_backup_bytes: Option<u64>,
+    #[serde(default)]
+    pub last_outcome: Option<SessionState>,
+    #[serde(default)]
+    pub last_stop_reason: Option<String>,
 }
 
 /// Unified daemon state returned by `/api/v1/status` and consumed by UI + CLI.
@@ -488,5 +523,16 @@ mod tests {
         assert_eq!(SetupPhase::parse("model_download"), Some(SetupPhase::Restore));
         assert_eq!(SetupPhase::parse("health_check"), Some(SetupPhase::HealthCheck));
         assert_eq!(SetupPhase::parse("unknown"), None);
+    }
+
+    #[test]
+    fn session_state_lost_is_terminal_and_roundtrips() {
+        assert!(!SessionState::Lost.is_active());
+        assert!(!SessionState::Lost.is_running_or_ready());
+        assert!(!SessionState::Lost.is_preparing());
+        assert_eq!(SessionState::Lost.as_str(), "lost");
+        assert_eq!(SessionState::parse("lost"), SessionState::Lost);
+        let serialized = serde_json::to_string(&SessionState::Lost).unwrap();
+        assert_eq!(serialized, "\"lost\"");
     }
 }
