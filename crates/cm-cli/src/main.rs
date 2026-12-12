@@ -63,6 +63,9 @@ enum Commands {
         /// Skip restoring user_folders backup on start
         #[arg(long)]
         no_restore: bool,
+        /// GPU to start on; must be one the template supports. Required when it supports several
+        #[arg(long)]
+        gpu: Option<String>,
     },
     /// Stop a running template VM
     Down {
@@ -71,9 +74,7 @@ enum Commands {
         reason: String,
     },
     /// Back up a running template's user folders
-    Backup {
-        template: String,
-    },
+    Backup { template: String },
     /// Attach to a template for external supervisors (e.g. llama-swap)
     Attach {
         template: String,
@@ -83,6 +84,9 @@ enum Commands {
         /// Lease TTL in seconds (renewed every ttl/3 seconds)
         #[arg(long, default_value_t = 120)]
         ttl: u64,
+        /// GPU to start on if the VM is off; required when the template supports several
+        #[arg(long)]
+        gpu: Option<String>,
     },
     /// Download a file or directory from a running template VM
     Pull {
@@ -183,7 +187,7 @@ enum TemplateAction {
         name: Option<String>,
         #[arg(long, default_value = "Custom Colab template")]
         description: String,
-        /// Comma-separated fallback hardware tiers (e.g. l4,t4 or cpu)
+        /// Comma-separated GPUs this template supports (e.g. l4 or l4,a100, or cpu). One is chosen at start with --gpu
         #[arg(long, default_value = "cpu")]
         hardware: String,
         #[arg(long)]
@@ -434,6 +438,7 @@ async fn run(cli: Cli) -> Result<u8, CliFailure> {
             ttl,
             initiator,
             no_restore,
+            gpu,
         } => {
             ensure_daemon_running(&http, &base_url, &paths).await?;
             let resp = http
@@ -443,6 +448,7 @@ async fn run(cli: Cli) -> Result<u8, CliFailure> {
                     "lease_owner": lease,
                     "lease_ttl_secs": ttl,
                     "no_restore": no_restore,
+                    "gpu": gpu,
                 }))
                 .send()
                 .await
@@ -508,7 +514,19 @@ async fn run(cli: Cli) -> Result<u8, CliFailure> {
             template,
             down_on_exit,
             ttl,
-        } => run_attach(&http, &base_url, &paths, &template, down_on_exit, ttl).await,
+            gpu,
+        } => {
+            run_attach(
+                &http,
+                &base_url,
+                &paths,
+                &template,
+                down_on_exit,
+                ttl,
+                gpu.as_deref(),
+            )
+            .await
+        }
 
         Commands::Pull {
             template,
@@ -798,7 +816,9 @@ async fn run(cli: Cli) -> Result<u8, CliFailure> {
                     parsed
                 } else {
                     let id = id.ok_or_else(|| {
-                        CliFailure::usage("template <id> is required unless --from-yaml is provided")
+                        CliFailure::usage(
+                            "template <id> is required unless --from-yaml is provided",
+                        )
                     })?;
                     let hw: Vec<GpuTier> = hardware.split(',').filter_map(GpuTier::parse).collect();
                     if hw.is_empty() {
@@ -1088,7 +1108,8 @@ async fn run(cli: Cli) -> Result<u8, CliFailure> {
         Commands::Lease { action } => match action {
             LeaseAction::List => {
                 let snap = fetch_status(&http, &base_url).await?;
-                let leases: Vec<Lease> = snap.templates.into_iter().flat_map(|t| t.leases).collect();
+                let leases: Vec<Lease> =
+                    snap.templates.into_iter().flat_map(|t| t.leases).collect();
                 if cli.json {
                     print_json(&leases);
                 } else if leases.is_empty() {
@@ -1235,7 +1256,9 @@ async fn run(cli: Cli) -> Result<u8, CliFailure> {
                 if let Some(d) = month_start_day
                     && !(1..=28).contains(&d)
                 {
-                    return Err(CliFailure::usage("--month-start-day must be between 1 and 28"));
+                    return Err(CliFailure::usage(
+                        "--month-start-day must be between 1 and 28",
+                    ));
                 }
                 let updated = SpendingLimits {
                     min_balance_cu: min_balance.unwrap_or(cur.min_balance_cu),
@@ -1369,6 +1392,25 @@ async fn daemon_healthy(http: &Client, base_url: &str) -> bool {
         .is_ok_and(|r| r.status().is_success())
 }
 
+/// Daemon log file kept above this size is rotated to `colab-managerd.log.1`.
+const DAEMON_LOG_MAX_BYTES: u64 = 10 * 1024 * 1024;
+
+/// Open `<data>/logs/colab-managerd.log` for append (rotating it once it is
+/// large) and return two handles for the daemon's stdout and stderr.
+fn open_daemon_log(paths: &AppPaths) -> std::io::Result<(std::fs::File, std::fs::File)> {
+    std::fs::create_dir_all(&paths.logs_dir)?;
+    let path = paths.logs_dir.join("colab-managerd.log");
+    if std::fs::metadata(&path).is_ok_and(|m| m.len() > DAEMON_LOG_MAX_BYTES) {
+        let _ = std::fs::rename(&path, paths.logs_dir.join("colab-managerd.log.1"));
+    }
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)?;
+    let err = file.try_clone()?;
+    Ok((file, err))
+}
+
 async fn ensure_daemon_running(
     http: &Client,
     base_url: &str,
@@ -1383,23 +1425,39 @@ async fn ensure_daemon_running(
         .filter(|p| p.exists())
         .unwrap_or_else(|| std::path::PathBuf::from("colab-managerd"));
 
-    std::process::Command::new(&daemon_bin)
-        .args([
-            "--host",
-            &paths.daemon_host,
-            "--port",
-            &paths.daemon_port.to_string(),
-        ])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|e| {
-            CliFailure::runtime(format!(
-                "daemon is not running and failed to start {}: {e}",
-                daemon_bin.display()
-            ))
-        })?;
+    let (log_out, log_err) = open_daemon_log(paths)
+        .map_err(|e| CliFailure::runtime(format!("failed to open daemon log: {e}")))?;
+    let mut cmd = std::process::Command::new(&daemon_bin);
+    cmd.args([
+        "--host",
+        &paths.daemon_host,
+        "--port",
+        &paths.daemon_port.to_string(),
+    ])
+    .stdin(Stdio::null())
+    .stdout(log_out)
+    .stderr(log_err);
+    // Run the daemon in its own session so it outlives the terminal or tool
+    // that started it (no SIGHUP / process-group kill reaches it).
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        // SAFETY: setsid is async-signal-safe and touches no Rust state.
+        unsafe {
+            cmd.pre_exec(|| {
+                if libc::setsid() == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+    }
+    cmd.spawn().map_err(|e| {
+        CliFailure::runtime(format!(
+            "daemon is not running and failed to start {}: {e}",
+            daemon_bin.display()
+        ))
+    })?;
 
     for _ in 0..30 {
         if daemon_healthy(http, base_url).await {
@@ -1621,6 +1679,7 @@ async fn run_attach(
     template: &str,
     down_on_exit: bool,
     ttl: u64,
+    gpu: Option<&str>,
 ) -> Result<u8, CliFailure> {
     if ttl == 0 {
         return Err(CliFailure::usage("--ttl must be at least 1 second"));
@@ -1630,7 +1689,7 @@ async fn run_attach(
 
     let up_resp = http
         .post(format!("{base_url}/api/v1/sessions/{template}/up"))
-        .json(&json!({ "initiator": "attach" }))
+        .json(&json!({ "initiator": "attach", "gpu": gpu }))
         .send()
         .await
         .map_err(|e| CliFailure::runtime(e.to_string()))?;
@@ -1749,7 +1808,10 @@ async fn run_attach(
                 continue;
             }
         };
-        let tv = snap.templates.into_iter().find(|t| t.template.id == template);
+        let tv = snap
+            .templates
+            .into_iter()
+            .find(|t| t.template.id == template);
         let active_matches = match tv.as_ref().and_then(|t| t.active_session.as_ref()) {
             Some(sess) => {
                 sess.id == session_id
@@ -1786,7 +1848,10 @@ async fn run_attach(
 
     if down_on_exit
         && let Ok(snap) = fetch_status(&shutdown_http, base_url).await
-        && let Some(tv) = snap.templates.into_iter().find(|t| t.template.id == template)
+        && let Some(tv) = snap
+            .templates
+            .into_iter()
+            .find(|t| t.template.id == template)
         && let Some(sess) = tv.active_session
     {
         let has_other_lease = tv

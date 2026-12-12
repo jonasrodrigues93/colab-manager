@@ -122,7 +122,7 @@ pub fn validate_template(template: &Template) -> Result<()> {
     validate_template_id(&template.id)?;
     if template.hardware.is_empty() {
         return Err(CmError::Validation(
-            "template must have at least one machine power tier".to_owned(),
+            "template must support at least one GPU (or cpu)".to_owned(),
         ));
     }
     if template.idle_minutes == 0 {
@@ -149,6 +149,61 @@ pub fn validate_template(template: &Template) -> Result<()> {
 }
 
 /// Convert an arbitrary display name into a valid template id slug.
+/// Whether `gpu` can be allocated on this account. CPU is always allowed;
+/// with unknown eligibility (`None`) every tier is allowed.
+pub fn gpu_is_eligible(gpu: GpuTier, eligible: Option<&[GpuTier]>) -> bool {
+    gpu == GpuTier::Cpu || eligible.is_none_or(|list| list.contains(&gpu))
+}
+
+/// Choose the GPU for a start. The template lists the GPUs it supports; the
+/// caller picks one of them. There is no automatic fallback.
+///
+/// - `requested` must be one of `template.hardware`.
+/// - Without `requested`, the template must support exactly one GPU.
+/// - The chosen GPU must be eligible on the account (when known).
+pub fn resolve_start_gpu(
+    template: &Template,
+    requested: Option<GpuTier>,
+    eligible: Option<&[GpuTier]>,
+) -> Result<GpuTier> {
+    let supported = || {
+        template
+            .hardware
+            .iter()
+            .map(|g| g.as_str())
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let gpu = match requested {
+        Some(g) if template.hardware.contains(&g) => g,
+        Some(g) => {
+            return Err(CmError::Validation(format!(
+                "{} is not supported by template '{}' (supported: {})",
+                g.as_str(),
+                template.id,
+                supported()
+            )));
+        }
+        None => match template.hardware.as_slice() {
+            [only] => *only,
+            _ => {
+                return Err(CmError::Validation(format!(
+                    "template '{}' supports several GPUs; choose one with --gpu ({})",
+                    template.id,
+                    supported()
+                )));
+            }
+        },
+    };
+    if !gpu_is_eligible(gpu, eligible) {
+        return Err(CmError::Validation(format!(
+            "{} is not available on this Colab account",
+            gpu.display_name()
+        )));
+    }
+    Ok(gpu)
+}
+
 pub fn slugify(name: &str) -> String {
     let mut slug = String::new();
     let mut prev_dash = false;
@@ -348,10 +403,7 @@ pub fn render_template_yaml_lines(template: &Template) -> Vec<(String, Option<St
             "install_timeout_secs".into(),
             Some(template.install_timeout_secs.to_string()),
         ),
-        (
-            "on_lost".into(),
-            Some(template.on_lost.as_str().to_owned()),
-        ),
+        ("on_lost".into(), Some(template.on_lost.as_str().to_owned())),
     ]
 }
 
@@ -527,7 +579,10 @@ mod tests {
         .unwrap();
         #[cfg(unix)]
         {
-            let mode = std::fs::metadata(&script_path).unwrap().permissions().mode();
+            let mode = std::fs::metadata(&script_path)
+                .unwrap()
+                .permissions()
+                .mode();
             assert_eq!(mode & 0o777, 0o755);
         }
         assert_eq!(
@@ -599,5 +654,35 @@ mod tests {
         assert!(all.is_empty());
 
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn resolve_start_gpu_rules() {
+        let mut t = sample_template("demo");
+        t.hardware = vec![GpuTier::L4];
+        assert_eq!(resolve_start_gpu(&t, None, None).unwrap(), GpuTier::L4);
+        assert_eq!(
+            resolve_start_gpu(&t, Some(GpuTier::L4), Some(&[GpuTier::L4])).unwrap(),
+            GpuTier::L4
+        );
+        // Not supported by the template.
+        assert!(resolve_start_gpu(&t, Some(GpuTier::A100), None).is_err());
+        // Known to be unavailable on the account.
+        let err = resolve_start_gpu(&t, None, Some(&[GpuTier::T4])).unwrap_err();
+        assert!(err.to_string().contains("not available"));
+
+        t.hardware = vec![GpuTier::L4, GpuTier::A100];
+        let err = resolve_start_gpu(&t, None, None).unwrap_err();
+        assert!(err.to_string().contains("choose one"));
+        assert_eq!(
+            resolve_start_gpu(&t, Some(GpuTier::A100), None).unwrap(),
+            GpuTier::A100
+        );
+
+        t.hardware = vec![GpuTier::Cpu];
+        assert_eq!(
+            resolve_start_gpu(&t, None, Some(&[])).unwrap(),
+            GpuTier::Cpu
+        );
     }
 }

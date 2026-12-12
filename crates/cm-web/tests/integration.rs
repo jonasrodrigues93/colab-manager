@@ -296,23 +296,85 @@ async fn empty_state_has_no_fake_templates_or_balance() {
 }
 
 #[tokio::test]
-async fn gpu_fallback_and_lease_idle_shutdown() {
+async fn gpu_choice_without_fallback_and_lease_idle_shutdown() {
     let mock = MockColabClient::default();
-    mock.state.lock().unwrap().fail_gpu.push(GpuTier::L4);
+    let mock_state = Arc::clone(&mock.state);
     let (root, base_url, state, handle) = spawn_test_server(mock).await;
     let client = reqwest::Client::new();
+    let up = |body: serde_json::Value| {
+        client
+            .post(format!("{base_url}/api/v1/sessions/image-studio/up"))
+            .json(&body)
+            .send()
+    };
 
-    // Start image-studio: L4 fails, should fall back to T4
-    let resp = client
-        .post(format!("{base_url}/api/v1/sessions/image-studio/up"))
-        .json(&serde_json::json!({
-            "initiator": "agent",
-            "lease_owner": "batch-1",
-            "lease_ttl_secs": 3600
-        }))
-        .send()
-        .await
-        .unwrap();
+    // image-studio supports L4 and T4: a start must name one.
+    let resp = up(serde_json::json!({})).await.unwrap();
+    assert_eq!(resp.status(), 400);
+    assert!(resp.text().await.unwrap().contains("choose one"));
+
+    // A GPU the template does not support is refused.
+    let resp = up(serde_json::json!({ "gpu": "a100" })).await.unwrap();
+    assert_eq!(resp.status(), 400);
+
+    // Colab reports only T4 as eligible: L4 is refused before any VM is made.
+    mock_state.lock().unwrap().eligible_gpus = Some(vec![GpuTier::T4]);
+    state.sample_usage().await;
+    assert_eq!(
+        state.snapshot().unwrap().eligible_gpus,
+        Some(vec![GpuTier::T4])
+    );
+    let resp = up(serde_json::json!({ "gpu": "l4" })).await.unwrap();
+    assert_eq!(resp.status(), 400);
+    assert!(resp.text().await.unwrap().contains("not available"));
+    assert!(state.db.active_sessions().unwrap().is_empty());
+
+    // L4 is eligible but Colab has none at deploy time: the session fails,
+    // and T4 is not tried.
+    {
+        let mut st = mock_state.lock().unwrap();
+        st.eligible_gpus = Some(vec![GpuTier::L4, GpuTier::T4]);
+        st.fail_gpu.push(GpuTier::L4);
+    }
+    state.sample_usage().await;
+    let resp = up(serde_json::json!({ "gpu": "l4" })).await.unwrap();
+    assert_eq!(resp.status(), 200);
+    let mut failed = None;
+    for _ in 0..40 {
+        if let Some(prev) = state.db.last_finished_session("image-studio").unwrap() {
+            failed = Some(prev);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let failed = failed.expect("session should have failed");
+    assert_eq!(failed.state, SessionState::Failed);
+    assert_eq!(failed.gpu, GpuTier::L4);
+    assert!(
+        failed
+            .error_message
+            .unwrap_or_default()
+            .contains("L4 unavailable")
+    );
+    assert!(
+        !mock_state
+            .lock()
+            .unwrap()
+            .call_log
+            .iter()
+            .any(|c| c == "new_session:T4"),
+        "no fallback allocation expected"
+    );
+
+    // Start on T4 explicitly, with a lease.
+    let resp = up(serde_json::json!({
+        "gpu": "t4",
+        "initiator": "agent",
+        "lease_owner": "batch-1",
+        "lease_ttl_secs": 3600
+    }))
+    .await
+    .unwrap();
     assert_eq!(resp.status(), 200);
 
     let mut chosen_gpu = None;
@@ -394,7 +456,9 @@ async fn template_scripts_api_roundtrip() {
         ("start", "#!/usr/bin/env bash\necho start\n"),
     ] {
         let put_resp = client
-            .put(format!("{base_url}/api/v1/templates/demo-tpl/scripts/{kind}"))
+            .put(format!(
+                "{base_url}/api/v1/templates/demo-tpl/scripts/{kind}"
+            ))
             .json(&serde_json::json!({ "content": body }))
             .send()
             .await
@@ -402,7 +466,9 @@ async fn template_scripts_api_roundtrip() {
         assert_eq!(put_resp.status(), 200);
 
         let get_resp: serde_json::Value = client
-            .get(format!("{base_url}/api/v1/templates/demo-tpl/scripts/{kind}"))
+            .get(format!(
+                "{base_url}/api/v1/templates/demo-tpl/scripts/{kind}"
+            ))
             .send()
             .await
             .unwrap()
@@ -414,7 +480,9 @@ async fn template_scripts_api_roundtrip() {
     }
 
     let bad_resp = client
-        .get(format!("{base_url}/api/v1/templates/demo-tpl/scripts/other"))
+        .get(format!(
+            "{base_url}/api/v1/templates/demo-tpl/scripts/other"
+        ))
         .send()
         .await
         .unwrap();
@@ -704,7 +772,13 @@ async fn pull_file_and_dir_and_updates_activity() {
     }
 
     // Set old last_use_at to verify pull updates activity
-    let mut sess = state.db.active_sessions().unwrap().into_iter().next().unwrap();
+    let mut sess = state
+        .db
+        .active_sessions()
+        .unwrap()
+        .into_iter()
+        .next()
+        .unwrap();
     let old_use = Utc::now() - chrono::Duration::minutes(5);
     sess.last_use_at = old_use;
     state.db.update_session(&sess).unwrap();
@@ -806,7 +880,13 @@ async fn pull_file_and_dir_and_updates_activity() {
     );
 
     // Activity updated
-    let updated_sess = state.db.active_sessions().unwrap().into_iter().next().unwrap();
+    let updated_sess = state
+        .db
+        .active_sessions()
+        .unwrap()
+        .into_iter()
+        .next()
+        .unwrap();
     assert!(updated_sess.last_use_at > old_use);
 
     handle.abort();
@@ -845,7 +925,9 @@ async fn secrets_validation_injection_and_redaction() {
     );
     assert_eq!(
         client
-            .put(format!("{base_url}/api/v1/templates/sec-tpl/scripts/install"))
+            .put(format!(
+                "{base_url}/api/v1/templates/sec-tpl/scripts/install"
+            ))
             .json(&serde_json::json!({ "content": "#!/usr/bin/env bash\necho token=$HF_TOKEN\n" }))
             .send()
             .await
@@ -985,7 +1067,13 @@ async fn monthly_budget_blocks_start_and_stops_running_session() {
         .unwrap();
     assert_eq!(lim_resp.status(), 200);
 
-    let mut sess = state.db.active_sessions().unwrap().into_iter().next().unwrap();
+    let mut sess = state
+        .db
+        .active_sessions()
+        .unwrap()
+        .into_iter()
+        .next()
+        .unwrap();
     sess.spent_cu = 1.0;
     state.db.update_session(&sess).unwrap();
 
@@ -1029,6 +1117,7 @@ async fn session_loss_detection_outage_guard_and_bounded_recreate() {
     assert_eq!(
         client
             .post(format!("{base_url}/api/v1/sessions/image-studio/up"))
+            .json(&serde_json::json!({ "gpu": "l4" }))
             .send()
             .await
             .unwrap()
@@ -1098,17 +1187,11 @@ async fn session_loss_detection_outage_guard_and_bounded_recreate() {
     // Wait for recreated session to become Ready
     let mut recovered = None;
     for _ in 0..40 {
-        if let Some(s) = state
-            .db
-            .active_sessions()
-            .unwrap()
-            .into_iter()
-            .find(|s| {
-                s.template_id == "image-studio"
-                    && s.id != first_sess.id
-                    && s.state == SessionState::Ready
-            })
-        {
+        if let Some(s) = state.db.active_sessions().unwrap().into_iter().find(|s| {
+            s.template_id == "image-studio"
+                && s.id != first_sess.id
+                && s.state == SessionState::Ready
+        }) {
             recovered = Some(s);
             break;
         }
@@ -1152,9 +1235,9 @@ async fn session_loss_detection_outage_guard_and_bounded_recreate() {
 
     let events2 = state.db.recent_events(10).unwrap();
     assert!(
-        events2
-            .iter()
-            .any(|e| e.title.contains("was lost twice within an hour; not recreating")),
+        events2.iter().any(|e| e
+            .title
+            .contains("was lost twice within an hour; not recreating")),
         "expected rate-limit recovery event, got: {events2:?}"
     );
 
@@ -1188,12 +1271,7 @@ async fn lease_renew_api_and_cm_attach_down_on_exit() {
     let mock = MockColabClient::default();
     let (root, base_url, state, handle) = spawn_test_server(mock).await;
     let client = reqwest::Client::new();
-    let port: u16 = base_url
-        .rsplit(':')
-        .next()
-        .unwrap()
-        .parse()
-        .unwrap();
+    let port: u16 = base_url.rsplit(':').next().unwrap().parse().unwrap();
 
     // Unknown lease renewal returns 404
     let missing = client
@@ -1207,7 +1285,15 @@ async fn lease_renew_api_and_cm_attach_down_on_exit() {
     // Build / locate `cm` binary and spawn `cm attach chat-brain --down-on-exit --ttl 3`
     let cm_bin = find_or_build_cm_bin();
     let mut child = tokio::process::Command::new(&cm_bin)
-        .args(["attach", "chat-brain", "--down-on-exit", "--ttl", "3"])
+        .args([
+            "attach",
+            "chat-brain",
+            "--gpu",
+            "a100",
+            "--down-on-exit",
+            "--ttl",
+            "3",
+        ])
         .env("CM_HOST", "127.0.0.1")
         .env("CM_PORT", port.to_string())
         .env("CM_CONFIG_DIR", &state.paths.config_dir)
@@ -1276,6 +1362,7 @@ async fn lease_renew_api_and_cm_attach_down_on_exit() {
             .post(format!("{base_url}/api/v1/sessions/chat-brain/up"))
             .json(&serde_json::json!({
                 "initiator": "cli",
+                "gpu": "a100",
                 "lease_owner": "other-agent",
                 "lease_ttl_secs": 300
             }))

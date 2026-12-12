@@ -15,8 +15,8 @@ use cm_core::secrets::{
     SecretInfo, delete_secret, format_secrets_env, get_secret, list_secrets, redact, set_secret,
 };
 use cm_core::templates::{
-    ScriptKind, delete_template, load_all_templates, load_template, read_script, save_template,
-    validate_template_id, write_script,
+    ScriptKind, delete_template, load_all_templates, load_template, read_script, resolve_start_gpu,
+    save_template, validate_template_id, write_script,
 };
 use cm_core::{
     AppPaths, CmError, Database, EventKind, GpuTier, HistorySnapshot, Lease, OnLost, Result,
@@ -60,6 +60,11 @@ pub struct PullResult {
     pub size_bytes: u64,
 }
 
+/// Log lines kept in memory per template.
+const LOG_LINES_KEPT: usize = 250;
+/// A template log file above this size is rotated to `<id>.log.1`.
+const TEMPLATE_LOG_MAX_BYTES: u64 = 2 * 1024 * 1024;
+
 #[derive(Debug, Clone)]
 struct LogChannel {
     lines: Vec<String>,
@@ -88,6 +93,7 @@ pub struct ManagerState {
     auth_status: Mutex<AuthStatus>,
     pending_login: Mutex<Option<PendingOAuthLogin>>,
     last_usage_error: Mutex<Option<String>>,
+    eligible_gpus: Mutex<Option<Vec<GpuTier>>>,
     last_tick: Mutex<DateTime<Utc>>,
     ui_events: broadcast::Sender<()>,
     pub enable_tunnels: bool,
@@ -126,6 +132,7 @@ impl ManagerState {
             }),
             pending_login: Mutex::new(None),
             last_usage_error: Mutex::new(None),
+            eligible_gpus: Mutex::new(None),
             last_tick: Mutex::new(Utc::now()),
             ui_events,
             enable_tunnels,
@@ -141,10 +148,17 @@ impl ManagerState {
     }
 
     pub fn append_log(&self, template_id: &str, line: impl Into<String>) {
-        let entry = format!("{}  {}", Utc::now().format("%H:%M:%S"), line.into());
+        let now = Utc::now();
+        let line = line.into();
+        let entry = format!("{}  {}", now.format("%H:%M:%S"), line);
         let mut logs = self.logs.lock().unwrap();
-        let chan = logs.entry(template_id.to_owned()).or_default();
-        if chan.lines.len() >= 250 {
+        // Seed the channel from the file before this line is written to it.
+        let chan = self.log_channel(&mut logs, template_id);
+        self.persist_log_line(
+            template_id,
+            &format!("{}  {}", now.format("%Y-%m-%d %H:%M:%S"), line),
+        );
+        if chan.lines.len() >= LOG_LINES_KEPT {
             chan.lines.remove(0);
         }
         chan.lines.push(entry.clone());
@@ -154,18 +168,72 @@ impl ManagerState {
     }
 
     pub fn recent_logs(&self, template_id: &str, tail: usize) -> Vec<String> {
-        let logs = self.logs.lock().unwrap();
-        let Some(chan) = logs.get(template_id) else {
-            return Vec::new();
-        };
+        let mut logs = self.logs.lock().unwrap();
+        let chan = self.log_channel(&mut logs, template_id);
         let start = chan.lines.len().saturating_sub(tail);
         chan.lines[start..].to_vec()
     }
 
     pub fn subscribe_logs(&self, template_id: &str) -> (Vec<String>, broadcast::Receiver<String>) {
         let mut logs = self.logs.lock().unwrap();
-        let chan = logs.entry(template_id.to_owned()).or_default();
+        let chan = self.log_channel(&mut logs, template_id);
         (chan.lines.clone(), chan.tx.subscribe())
+    }
+
+    /// `<data>/logs/templates/<id>.log`: template logs survive daemon restarts.
+    fn template_log_path(&self, template_id: &str) -> Option<std::path::PathBuf> {
+        validate_template_id(template_id).ok()?;
+        Some(
+            self.paths
+                .logs_dir
+                .join("templates")
+                .join(format!("{template_id}.log")),
+        )
+    }
+
+    fn persist_log_line(&self, template_id: &str, line: &str) {
+        use std::io::Write;
+        let Some(path) = self.template_log_path(template_id) else {
+            return;
+        };
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        if std::fs::metadata(&path).is_ok_and(|m| m.len() > TEMPLATE_LOG_MAX_BYTES) {
+            let _ = std::fs::rename(&path, path.with_extension("log.1"));
+        }
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+        {
+            let _ = writeln!(f, "{line}");
+        }
+    }
+
+    /// The in-memory channel for a template, seeded from its log file the
+    /// first time it is used after a daemon start.
+    fn log_channel<'a>(
+        &self,
+        logs: &'a mut HashMap<String, LogChannel>,
+        template_id: &str,
+    ) -> &'a mut LogChannel {
+        logs.entry(template_id.to_owned()).or_insert_with(|| {
+            let mut chan = LogChannel::default();
+            if let Some(raw) = self
+                .template_log_path(template_id)
+                .and_then(|p| std::fs::read_to_string(p).ok())
+            {
+                let lines: Vec<&str> = raw.lines().collect();
+                let start = lines.len().saturating_sub(LOG_LINES_KEPT);
+                chan.lines = lines[start..]
+                    .iter()
+                    // Stored as "YYYY-MM-DD HH:MM:SS  msg"; memory keeps "HH:MM:SS  msg".
+                    .map(|l| l.get(11..).unwrap_or(l).to_owned())
+                    .collect();
+            }
+            chan
+        })
     }
 
     pub fn list_templates(&self) -> Result<Vec<Template>> {
@@ -338,6 +406,7 @@ impl ManagerState {
             month_spent_cu,
             monthly_limit_cu: limits.monthly_limit_cu,
             forecast_hours,
+            eligible_gpus: self.eligible_gpus.lock().unwrap().clone(),
             limits,
             watchdog,
             templates: template_views,
@@ -367,10 +436,15 @@ impl ManagerState {
     }
 
     /// Start a template session asynchronously and begin setup phases.
+    ///
+    /// `gpu` picks one of the template's supported GPUs; it may be omitted
+    /// only when the template supports exactly one. There is no fallback:
+    /// if Colab cannot allocate it, the session fails.
     pub async fn start_template(
         self: &Arc<Self>,
         template_id: &str,
         initiator: &str,
+        gpu: Option<GpuTier>,
         lease_owner: Option<String>,
         lease_ttl_secs: u64,
         no_restore: bool,
@@ -386,6 +460,9 @@ impl ManagerState {
         {
             return Err(CmError::SessionAlreadyActive(template_id.to_owned()));
         }
+
+        let eligible = self.eligible_gpus.lock().unwrap().clone();
+        let gpu = resolve_start_gpu(&template, gpu, eligible.as_deref())?;
 
         let limits = self.db.spending_limits()?;
         let today_spent = self.db.spend_today_cu()?;
@@ -404,7 +481,6 @@ impl ManagerState {
         let now = Utc::now();
         let session_id = uuid::Uuid::new_v4().to_string();
         let colab_session_name = format!("cm-{template_id}");
-        let gpu = template.primary_hardware();
 
         let session = SessionRecord {
             id: session_id.clone(),
@@ -488,64 +564,37 @@ impl ManagerState {
     ) {
         let secret_values: Vec<String> = resolved_secrets.iter().map(|(_, v)| v.clone()).collect();
         let has_secrets = !resolved_secrets.is_empty();
-        // Phase 0: Allocation with GPU fallback list
+        // Phase 0: Allocation of the GPU chosen at start. No fallback.
         let p0_start = Utc::now();
-        let mut allocated: Option<(GpuTier, String)> = None;
-        let mut last_err = String::new();
-
-        for (idx, gpu) in template.hardware.iter().copied().enumerate() {
-            self.append_log(
-                &template.id,
-                format!(
-                    "allocating {} ({})...",
-                    gpu.display_name(),
-                    gpu.friendly_label()
-                ),
-            );
-            match self
-                .colab
-                .new_session(&session.colab_session_name, gpu, template.high_mem)
-                .await
-            {
-                Ok(endpoint) => {
-                    if idx > 0 {
-                        let _ = self.db.record_event(
-                            EventKind::Err,
-                            Some(&template.id),
-                            &format!(
-                                "No {} was free for {}.",
-                                template.hardware[0].friendly_label().to_lowercase(),
-                                template.name
-                            ),
-                            &format!(
-                                "{} ({}) was used instead.",
-                                gpu.friendly_label(),
-                                gpu.display_name()
-                            ),
-                        );
-                    }
-                    allocated = Some((gpu, endpoint));
-                    break;
-                }
-                Err(e) => {
-                    warn!(template = %template.id, gpu = %gpu.display_name(), "allocation failed: {e}");
-                    self.append_log(
-                        &template.id,
-                        format!("{} unavailable: {e}", gpu.display_name()),
-                    );
-                    last_err = e.to_string();
-                }
+        let gpu = session.gpu;
+        self.append_log(
+            &template.id,
+            format!(
+                "allocating {} ({})...",
+                gpu.display_name(),
+                gpu.friendly_label()
+            ),
+        );
+        let endpoint = match self
+            .colab
+            .new_session(&session.colab_session_name, gpu, template.high_mem)
+            .await
+        {
+            Ok(endpoint) => endpoint,
+            Err(e) => {
+                warn!(template = %template.id, gpu = %gpu.display_name(), "allocation failed: {e}");
+                self.append_log(
+                    &template.id,
+                    format!("{} unavailable: {e}", gpu.display_name()),
+                );
+                self.fail_session(
+                    &mut session,
+                    &template,
+                    format!("allocation failed: {} unavailable: {e}", gpu.display_name()),
+                )
+                .await;
+                return;
             }
-        }
-
-        let Some((chosen_gpu, endpoint)) = allocated else {
-            self.fail_session(
-                &mut session,
-                &template,
-                format!("allocation failed: {last_err}"),
-            )
-            .await;
-            return;
         };
 
         let p0_secs = (Utc::now() - p0_start).num_seconds().max(1) as u64;
@@ -553,7 +602,6 @@ impl ManagerState {
             self.db
                 .record_setup_phase(&session.id, &template.id, SetupPhase::Allocation, p0_secs);
 
-        session.gpu = chosen_gpu;
         session.endpoint = Some(endpoint.clone());
         session.state = SessionState::Setup;
         session.current_phase = Some(SetupPhase::Install);
@@ -634,9 +682,9 @@ impl ManagerState {
         }
 
         let p1_secs = (Utc::now() - p1_start).num_seconds().max(1) as u64;
-        let _ =
-            self.db
-                .record_setup_phase(&session.id, &template.id, SetupPhase::Install, p1_secs);
+        let _ = self
+            .db
+            .record_setup_phase(&session.id, &template.id, SetupPhase::Install, p1_secs);
 
         // Phase 2: Restore user folders
         session.current_phase = Some(SetupPhase::Restore);
@@ -733,8 +781,12 @@ impl ManagerState {
                             .start_bridge(template.id.clone(), local_port, upstream, cb)
                             .await
                         {
-                            self.fail_session(&mut session, &template, format!("bridge error: {e}"))
-                                .await;
+                            self.fail_session(
+                                &mut session,
+                                &template,
+                                format!("bridge error: {e}"),
+                            )
+                            .await;
                             return;
                         }
                     }
@@ -929,10 +981,7 @@ impl ManagerState {
             .await?;
 
         let Some(size) = parse_backup_marker(&raw)? else {
-            self.append_log(
-                &template.id,
-                "backup: no user folders exist yet; skipping",
-            );
+            self.append_log(&template.id, "backup: no user folders exist yet; skipping");
             return Ok(None);
         };
 
@@ -1046,7 +1095,11 @@ impl ManagerState {
                     .join(format!("pull-{}.tar.gz", uuid::Uuid::new_v4()));
                 let dl_res = self
                     .colab
-                    .download_file(&session.colab_session_name, "content/cm/pull.tar.gz", &tmp_tar)
+                    .download_file(
+                        &session.colab_session_name,
+                        "content/cm/pull.tar.gz",
+                        &tmp_tar,
+                    )
                     .await;
                 let extract_res = match dl_res {
                     Ok(()) => {
@@ -1460,6 +1513,7 @@ impl ManagerState {
         match self.colab.get_usage().await {
             Ok(usage) => {
                 *self.last_usage_error.lock().unwrap() = None;
+                *self.eligible_gpus.lock().unwrap() = usage.eligible_gpus.clone();
                 let _ = self.db.record_usage_sample(
                     usage.balance_cu,
                     usage.rate_cu_h,
@@ -1621,7 +1675,7 @@ impl ManagerState {
                     );
                     self.notify_ui();
                 } else if let Err(e) = self
-                    .start_template(&tpl.id, "recovery", None, 3600, false)
+                    .start_template(&tpl.id, "recovery", Some(sess.gpu), None, 3600, false)
                     .await
                 {
                     let _ = self.db.record_event(
@@ -1676,7 +1730,8 @@ pub fn spawn_background_loops(state: Arc<ManagerState>) {
 
     let s5 = Arc::clone(&state);
     tokio::spawn(async move {
-        let mut interval = tokio::time::interval(Duration::from_secs(USERDATA_BACKUP_INTERVAL_SECS));
+        let mut interval =
+            tokio::time::interval(Duration::from_secs(USERDATA_BACKUP_INTERVAL_SECS));
         interval.tick().await;
         loop {
             interval.tick().await;
@@ -1761,7 +1816,9 @@ fn parse_backup_marker(output: &str) -> Result<Option<u64>> {
             }
         }
     }
-    Err(CmError::Colab("backup produced no status marker".to_owned()))
+    Err(CmError::Colab(
+        "backup produced no status marker".to_owned(),
+    ))
 }
 
 fn finalize_backup_archive(dir: &Path, tmp_path: &Path) -> Result<u64> {
@@ -1775,9 +1832,8 @@ fn finalize_backup_archive(dir: &Path, tmp_path: &Path) -> Result<u64> {
         }
         let mut f = std::fs::File::open(tmp_path)?;
         let mut magic = [0u8; 2];
-        f.read_exact(&mut magic).map_err(|_| {
-            CmError::Colab("backup archive is shorter than 2 bytes".to_owned())
-        })?;
+        f.read_exact(&mut magic)
+            .map_err(|_| CmError::Colab("backup archive is shorter than 2 bytes".to_owned()))?;
         if magic != [0x1f, 0x8b] {
             return Err(CmError::Colab(
                 "downloaded backup is not a valid gzip archive".to_owned(),
@@ -1945,7 +2001,10 @@ mod tests {
     #[test]
     fn parses_backup_markers_and_finalizes_archive() {
         assert_eq!(parse_backup_marker("__CM_BACKUP=empty\n").unwrap(), None);
-        assert_eq!(parse_backup_marker("log\n__CM_BACKUP=1234\n").unwrap(), Some(1234));
+        assert_eq!(
+            parse_backup_marker("log\n__CM_BACKUP=1234\n").unwrap(),
+            Some(1234)
+        );
         assert!(parse_backup_marker("no marker").is_err());
 
         let dir = std::env::temp_dir().join(format!("cm-bk-test-{}", uuid::Uuid::new_v4()));
@@ -2038,6 +2097,51 @@ mod tests {
         assert!(extract_pull_archive(&abs_tar, &tmp.join("out2")).is_err());
 
         let _ = std::fs::remove_dir_all(tmp);
+    }
+
+    #[tokio::test]
+    async fn template_logs_survive_restart() {
+        let root = std::env::temp_dir().join(format!("cm-mgr-test-{}", uuid::Uuid::new_v4()));
+        let paths = AppPaths {
+            config_dir: root.join("config"),
+            templates_dir: root.join("config/templates"),
+            data_dir: root.join("data"),
+            userdata_dir: root.join("data/userdata"),
+            db_path: root.join("data/state.db"),
+            logs_dir: root.join("data/logs"),
+            colab_adc_file: root.join("config/colab-adc.json"),
+            colab_sessions_file: root.join("colab-sessions.json"),
+            daemon_host: "127.0.0.1".to_owned(),
+            daemon_port: 0,
+        };
+        {
+            let db = Database::open(&paths.db_path).unwrap();
+            let state = ManagerState::new(
+                paths.clone(),
+                db,
+                Arc::new(MockColabClient::default()),
+                false,
+            )
+            .unwrap();
+            state.append_log("workbench", "first line");
+            state.append_log("workbench", "second line");
+            assert_eq!(state.recent_logs("workbench", 10).len(), 2);
+        }
+        let db = Database::open(&paths.db_path).unwrap();
+        let state = ManagerState::new(
+            paths.clone(),
+            db,
+            Arc::new(MockColabClient::default()),
+            false,
+        )
+        .unwrap();
+        state.append_log("workbench", "third line");
+        let lines = state.recent_logs("workbench", 10);
+        assert_eq!(lines.len(), 3, "{lines:?}");
+        assert!(lines[0].ends_with("  first line"), "{lines:?}");
+        assert_eq!(lines[1].len(), "HH:MM:SS  second line".len(), "{lines:?}");
+        assert!(state.recent_logs("unknown-tpl", 10).is_empty());
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[tokio::test]

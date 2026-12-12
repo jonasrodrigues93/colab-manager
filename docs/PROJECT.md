@@ -117,7 +117,7 @@ colab-manager (local bridge)  ──tunnel──►  Colab VM :8080 / :8188
 | Leases: each agent holds a lease; the VM stops only with no leases and no traffic | SkyPilot, k8s | Several agents share one VM safely |
 | Budget limits: per session, day, month, plus a minimum balance to start | Vast.ai, RunPod | Protects the monthly CU |
 | Estimate before start: CU/h, setup time, hours left | RunPod | The agent decides with numbers |
-| GPU fallback list, e.g. `gpu: [L4, T4]` | SkyPilot | Allocation can fail |
+| Supported GPU list per template, e.g. `hardware: [l4, t4]`; one is chosen at start, GPUs the account can't get are greyed out, no automatic fallback | — | Predictable cost and hardware |
 | Hooks: `on_ready`, `pre_stop` (sync outputs to Drive); periodic sync | RunPod, Modal | The disk is wiped, also on watchdog shutdown |
 | Environment cache: `.tar` on Drive, rebuilt when setup changes | Modal image cache | Faster setup |
 | Secrets in the keyring, injected only into the VM | RunPod secrets | HF tokens etc. |

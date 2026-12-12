@@ -2,10 +2,11 @@ use std::sync::Arc;
 
 use chrono::Utc;
 use cm_core::budget::{format_duration_secs, format_rate};
-use cm_core::templates::{ScriptKind, render_template_yaml_lines, validate_template_id, validate_user_folders};
-use cm_core::{
-    GpuTier, OnLost, ServiceContract, ServiceKind, SessionState, SetupPhase, Template,
+use cm_core::templates::{
+    ScriptKind, gpu_is_eligible, render_template_yaml_lines, validate_template_id,
+    validate_user_folders,
 };
+use cm_core::{GpuTier, OnLost, ServiceContract, ServiceKind, SessionState, SetupPhase, Template};
 use topcoat::Result;
 use topcoat::context::{Cx, context};
 use topcoat::router::{href, page, query_params};
@@ -13,7 +14,7 @@ use topcoat::runtime::{Event, Signal, procedure, record, shard, signal};
 use topcoat::view::{View, ViewExt, view};
 
 use crate::manager::ManagerState;
-use crate::ui_home::{format_backup_label, start_machine_proc, stop_machine_proc};
+use crate::ui_home::{format_backup_label, stop_machine_proc};
 use crate::ui_icons::{chevron, template_icon};
 
 #[topcoat::router::query_params(error = bad_request)]
@@ -101,7 +102,11 @@ impl TemplateDraft {
         }
     }
 
-    fn to_template(&self, base: &Template, allow_new_id: bool) -> std::result::Result<Template, String> {
+    fn to_template(
+        &self,
+        base: &Template,
+        allow_new_id: bool,
+    ) -> std::result::Result<Template, String> {
         let id = if allow_new_id {
             let trimmed = self.id.trim().to_owned();
             validate_template_id(&trimmed).map_err(|e| e.to_string())?;
@@ -118,7 +123,7 @@ impl TemplateDraft {
             .filter_map(GpuTier::parse)
             .collect();
         if hardware.is_empty() {
-            return Err("Select at least one hardware tier.".to_owned());
+            return Err("Select at least one supported GPU.".to_owned());
         }
         let idle_minutes: u32 = self
             .idle_str
@@ -141,8 +146,8 @@ impl TemplateDraft {
         if !(60..=7200).contains(&install_timeout_secs) {
             return Err("Install timeout must be between 60 and 7200 seconds.".to_owned());
         }
-        let on_lost = OnLost::parse(&self.on_lost)
-            .ok_or_else(|| "Invalid on_lost action.".to_owned())?;
+        let on_lost =
+            OnLost::parse(&self.on_lost).ok_or_else(|| "Invalid on_lost action.".to_owned())?;
 
         let user_folders: Vec<String> = self
             .user_folders_text
@@ -252,14 +257,8 @@ pub async fn page(cx: &Cx) -> Result<impl View> {
 
     let (query_id, is_edit_q, is_new) = {
         let q = query_params::<TemplatesQuery>(cx)?;
-        let edit_flag = q
-            .edit
-            .as_deref()
-            .is_some_and(|v| v == "1" || v == "true");
-        let new_flag = q
-            .new
-            .as_deref()
-            .is_some_and(|v| v == "1" || v == "true");
+        let edit_flag = q.edit.as_deref().is_some_and(|v| v == "1" || v == "true");
+        let new_flag = q.new.as_deref().is_some_and(|v| v == "1" || v == "true");
         (q.id.clone(), edit_flag, new_flag)
     };
 
@@ -307,7 +306,12 @@ pub async fn page(cx: &Cx) -> Result<impl View> {
                                 .iter()
                                 .map(|g| g.display_name())
                                 .collect::<Vec<_>>()
-                                .join(" → ");
+                                .join(" / ");
+                            let startable = tv
+                                .template
+                                .hardware
+                                .iter()
+                                .any(|g| gpu_is_eligible(*g, snap.eligible_gpus.as_deref()));
                             let ready_m = tv.template.typical_ready_minutes();
                             let (st_label, st_cls) = match tv.active_session.as_ref().map(|s| s.state) {
                                 Some(SessionState::Ready | SessionState::Idle) => ("Running", "pill on"),
@@ -394,21 +398,23 @@ pub async fn page(cx: &Cx) -> Result<impl View> {
                                     if is_active {
                                         <a class="btn soft small" href=(href!(crate::page))>"View on Dashboard"</a>
                                     } else {
-                                        let tid_start = tid.clone();
-                                        <button
-                                            type="button"
-                                            class="btn soft small"
-                                            @click=$(async |_e| {
-                                                let res = start_machine_proc(tid_start.clone()).await;
-                                                if res.is_ok() {
-                                                    toast.set(Some(res.unwrap()));
-                                                } else {
-                                                    toast.set(Some(res.unwrap_err()));
-                                                }
-                                            })
-                                        >
-                                            "Start"
-                                        </button>
+                                        if startable {
+                                            <a
+                                                class="btn soft small"
+                                                href=(href!(crate::page).query([("start", "1"), ("pick", tid.as_str())]))
+                                            >
+                                                "Start"
+                                            </a>
+                                        } else {
+                                            <button
+                                                type="button"
+                                                class="btn soft small"
+                                                disabled=(true)
+                                                title="No supported GPU is available on your Colab account"
+                                            >
+                                                "Start"
+                                            </button>
+                                        }
                                     }
                                 </div>
                             </article>
@@ -467,15 +473,16 @@ pub async fn page(cx: &Cx) -> Result<impl View> {
             .as_deref()
             .filter(|id| snap.templates.iter().any(|t| t.template.id == *id))
             .or_else(|| snap.templates.first().map(|t| t.template.id.as_str()));
-        let Some(tv) = selected_id.and_then(|id| {
-            snap.templates.iter().find(|t| t.template.id == id).cloned()
-        }) else {
+        let Some(tv) =
+            selected_id.and_then(|id| snap.templates.iter().find(|t| t.template.id == id).cloned())
+        else {
             return Ok(view! {
                 <div class="card empty">
                     <p style="margin-bottom:10px">"Template not found."</p>
                     <a class="btn soft" href=(href!(crate::templates::page))>"← All templates"</a>
                 </div>
-            }.boxed());
+            }
+            .boxed());
         };
         (tv.template.clone(), Some(tv), false)
     };
@@ -525,7 +532,8 @@ pub async fn page(cx: &Cx) -> Result<impl View> {
         .is_some_and(|tv| tv.active_session.is_some());
     let can_backup = maybe_tv.as_ref().is_some_and(|tv| {
         !tv.template.user_folders.is_empty()
-            && tv.active_session
+            && tv
+                .active_session
                 .as_ref()
                 .is_some_and(|s| s.state.is_running_or_ready())
     });
@@ -649,8 +657,8 @@ pub async fn page(cx: &Cx) -> Result<impl View> {
                     </div>
 
                     <div class="group">
-                        <h3>"Machine power"</h3>
-                        <p>"Pick one or more, in order of preference. If the first is busy, the next one is used."</p>
+                        <h3>"Supported GPUs"</h3>
+                        <p>"Pick the GPUs this template can run on. You choose one of them each time you start it. If Colab can't give you that GPU, the start fails."</p>
                         hardware_picker(
                             hardware_csv: $(draft.read().hardware_csv.to_owned()),
                             draft: draft.clone(),
@@ -1125,22 +1133,13 @@ pub async fn page(cx: &Cx) -> Result<impl View> {
                                     "Turn off"
                                 </button>
                             } else {
-                                let tid_start = base_tpl.id.clone();
-                                <button
-                                    type="button"
+                                <a
                                     class="btn soft"
                                     style="margin-left:auto"
-                                    @click=$(async |_e| {
-                                        let res = start_machine_proc(tid_start.clone()).await;
-                                        if res.is_ok() {
-                                            toast.set(Some(res.unwrap()));
-                                        } else {
-                                            toast.set(Some(res.unwrap_err()));
-                                        }
-                                    })
+                                    href=(href!(crate::page).query([("start", "1"), ("pick", base_tpl.id.as_str())]))
                                 >
                                     "Start it"
-                                </button>
+                                </a>
                             }
                             dirty_status(template_id: base_tpl.id.clone(), draft: $(draft.get()))
                         }
@@ -1236,7 +1235,12 @@ pub async fn page(cx: &Cx) -> Result<impl View> {
 }
 
 #[shard]
-async fn editor_header(cx: &Cx, icon: String, tint: String, draft: TemplateDraft) -> Result<impl View> {
+async fn editor_header(
+    cx: &Cx,
+    icon: String,
+    tint: String,
+    draft: TemplateDraft,
+) -> Result<impl View> {
     let title = if draft.name.trim().is_empty() {
         "Untitled".to_owned()
     } else {
@@ -1261,7 +1265,12 @@ async fn editor_facts(cx: &Cx, ready_min: u64, draft: TemplateDraft) -> Result<i
         .unwrap_or(GpuTier::Cpu);
     let rate = first_gpu.rate_cu_per_hour().max(0.01);
     let cap = draft.cap_str.trim().parse::<f64>().unwrap_or(1.0).max(1.0);
-    let idle = draft.idle_str.trim().parse::<f64>().unwrap_or(10.0).max(1.0);
+    let idle = draft
+        .idle_str
+        .trim()
+        .parse::<f64>()
+        .unwrap_or(10.0)
+        .max(1.0);
     let max_secs = ((cap / rate) * 3600.0).round() as i64;
     let worst_idle = rate * idle / 60.0;
 
@@ -1294,10 +1303,7 @@ async fn hardware_picker(
     draft: Signal<TemplateDraft>,
     toast: Signal<Option<String>>,
 ) -> Result<impl View> {
-    let picked: Vec<GpuTier> = hardware_csv
-        .split(',')
-        .filter_map(GpuTier::parse)
-        .collect();
+    let picked: Vec<GpuTier> = hardware_csv.split(',').filter_map(GpuTier::parse).collect();
     let first = picked.first().copied().unwrap_or(GpuTier::Cpu);
     let hours_200 = (200.0 / first.rate_cu_per_hour()).round() as i64;
 
@@ -1305,8 +1311,7 @@ async fn hardware_picker(
         <div class="power">
             #[key(tier.as_str())]
             for tier in GpuTier::ALL {
-                let idx = picked.iter().position(|g| *g == tier);
-                let checked = idx.is_some();
+                let checked = picked.contains(&tier);
                 let next_csv = if checked {
                     picked
                         .iter()
@@ -1325,7 +1330,7 @@ async fn hardware_picker(
                         checked=(checked)
                         @change=$(|_e| {
                             if next_csv.is_empty() {
-                                toast.set(Some("Pick at least one hardware tier.".to_owned()));
+                                toast.set(Some("Pick at least one supported GPU.".to_owned()));
                             } else {
                                 let d = draft.get();
                                 draft.set(TemplateDraft {
@@ -1351,11 +1356,6 @@ async fn hardware_picker(
                     >
                     <b>(tier.friendly_label())</b>
                     <span>(tier.display_name()) " · " (format_rate(tier.rate_cu_per_hour())) " credits/h"</span>
-                    if let Some(pos) = idx
-                        && picked.len() > 1
-                    {
-                        <i class="order">(pos + 1)</i>
-                    }
                 </label>
             }
         </div>
@@ -1686,7 +1686,10 @@ pub async fn create_template_proc(cx: &Cx, draft: TemplateDraft) -> Result<Resul
     {
         return Ok(Err(e.to_string()));
     }
-    Ok(Ok(format!("{} created. Click All templates to browse.", saved.name)))
+    Ok(Ok(format!(
+        "{} created. Click All templates to browse.",
+        saved.name
+    )))
 }
 
 #[procedure]

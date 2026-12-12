@@ -1,4 +1,4 @@
-use cm_core::{CmError, Result};
+use cm_core::{CmError, GpuTier, Result};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -6,6 +6,10 @@ pub struct ColabUsage {
     pub balance_cu: f64,
     pub rate_cu_h: f64,
     pub assignments_count: u32,
+    /// GPUs the account can allocate (`eligibleGpus` from Colab's ccu-info).
+    /// `None` when the response did not include it.
+    #[serde(default)]
+    pub eligible_gpus: Option<Vec<GpuTier>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -48,11 +52,41 @@ pub fn parse_usage_output(stdout: &str) -> Result<ColabUsage> {
             balance_cu,
             rate_cu_h,
             assignments_count,
+            eligible_gpus: None,
         }),
         _ => Err(CmError::Colab(format!(
             "unexpected `colab usage` output: {stdout}"
         ))),
     }
+}
+
+/// Extract `eligibleGpus` from `colab --logtostderr usage` stderr, where the
+/// CLI logs the raw ccu-info body, e.g.
+/// `{"currentBalance":359.7, ..., "eligibleGpus":["G4","A100","L4","T4"], ...}`.
+/// Unknown GPU names are skipped. Returns `None` if no body is found.
+pub fn parse_eligible_gpus(stderr: &str) -> Option<Vec<GpuTier>> {
+    for line in stderr.lines() {
+        if !line.contains("\"eligibleGpus\"") {
+            continue;
+        }
+        let (Some(start), Some(end)) = (line.find('{'), line.rfind('}')) else {
+            continue;
+        };
+        let Ok(body) = serde_json::from_str::<serde_json::Value>(&line[start..=end]) else {
+            continue;
+        };
+        let Some(list) = body.get("eligibleGpus").and_then(|v| v.as_array()) else {
+            continue;
+        };
+        return Some(
+            list.iter()
+                .filter_map(|v| v.as_str())
+                .filter_map(GpuTier::parse)
+                .filter(|g| *g != GpuTier::Cpu)
+                .collect(),
+        );
+    }
+    None
 }
 
 /// Parse output lines of `colab sessions`:
@@ -128,5 +162,16 @@ mod tests {
         assert_eq!(list[0].endpoint, "m-s-abc123");
         assert_eq!(list[0].status.as_deref(), Some("IDLE"));
         assert_eq!(list[1].name, "?");
+    }
+
+    #[test]
+    fn parses_eligible_gpus_from_debug_log() {
+        let stderr = "2026-12-12 18:29:38,259 - colab_cli.client - DEBUG - Response Body: )]}'\n\
+{\"currentBalance\":359.7, \"consumptionRateHourly\":0, \"assignmentsCount\":0, \"eligibleGpus\":[\"G4\", \"A100\", \"L4\", \"T4\", \"X9\"], \"ineligibleGpus\":[\"H100\"]}\n";
+        assert_eq!(
+            parse_eligible_gpus(stderr),
+            Some(vec![GpuTier::G4, GpuTier::A100, GpuTier::L4, GpuTier::T4])
+        );
+        assert_eq!(parse_eligible_gpus("no body here"), None);
     }
 }

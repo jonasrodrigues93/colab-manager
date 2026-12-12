@@ -28,7 +28,7 @@ Templates live as self-contained directories under `~/.config/colab-manager/temp
 
 ### 1. Create a template + scripts in one command
 
-Example — **ComfyUI** template on L4 (fallback T4), bridged to `http://127.0.0.1:18188`:
+Example — **ComfyUI** template supporting L4 and T4, bridged to `http://127.0.0.1:18188`:
 
 ```bash
 cm template create image-studio \
@@ -50,7 +50,7 @@ cm template create image-studio \
 
 You can also import a full YAML file with `cm template create --from-yaml template.yaml --json`.
 
-Example — **llama.cpp / OpenAI-compatible** template on A100 (fallback L4):
+Example — **llama.cpp / OpenAI-compatible** template supporting A100 and L4:
 
 ```bash
 cm template create chat-brain \
@@ -88,8 +88,9 @@ cm template delete image-studio --json
 
 1. **Start a template with a lease and block until ready:**
    ```bash
-   cm up chat-brain --wait --timeout 600 --lease my-task --ttl 3600 --initiator opencode --json
+   cm up chat-brain --gpu a100 --wait --timeout 600 --lease my-task --ttl 3600 --initiator opencode --json
    ```
+   - `--gpu` picks one of the template's supported GPUs (`hardware`). It is required when the template supports several, optional when it supports one. A GPU the template does not support, or that the Colab account cannot get (`eligible_gpus` in `cm status --json`), fails with exit code `2` before any VM is created. There is no fallback: if Colab has no free unit of that GPU, the session ends `failed`.
    - While a lease is active, the VM will **not** idle-shutdown.
    - If the VM is already starting, `cm wait-ready chat-brain --timeout 600 --json` blocks until the health check passes.
 
@@ -142,7 +143,7 @@ cm template delete image-studio --json
 
 ## Scale-to-zero integration (`llama-swap`)
 
-`cm attach <template> [--down-on-exit] [--ttl 120]` turns a template into a supervised foreground process suitable for `llama-swap`:
+`cm attach <template> [--gpu <gpu>] [--down-on-exit] [--ttl 120]` turns a template into a supervised foreground process suitable for `llama-swap`:
 
 1. Starts the VM (or reuses an existing active session), waits until `contract.health` passes, acquires a renewable lease (`attach:<pid>`), and prints the local endpoint URL to stdout.
 2. Renews the lease in a loop every `ttl / 3` seconds so the VM will not idle-shutdown while `llama-swap` keeps the model loaded. If the VM stops or is lost on Colab, `cm attach` exits with code `1`.
@@ -156,7 +157,7 @@ healthCheckTimeout: 600
 models:
   "colab/qwen-72b":
     proxy: "http://127.0.0.1:18080"
-    cmd: "cm attach chat-brain --down-on-exit --ttl 120"
+    cmd: "cm attach chat-brain --gpu a100 --down-on-exit --ttl 120"
     checkEndpoint: "/health"
     ttl: 900
 ```

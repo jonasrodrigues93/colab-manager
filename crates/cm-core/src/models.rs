@@ -14,9 +14,10 @@ pub enum GpuTier {
 }
 
 impl GpuTier {
-    pub const ALL: [GpuTier; 5] = [
+    pub const ALL: [GpuTier; 6] = [
         GpuTier::T4,
         GpuTier::L4,
+        GpuTier::G4,
         GpuTier::A100,
         GpuTier::H100,
         GpuTier::Cpu,
@@ -494,6 +495,10 @@ pub struct StatusSnapshot {
     #[serde(default)]
     pub monthly_limit_cu: Option<f64>,
     pub forecast_hours: Option<f64>,
+    /// GPUs this Colab account can allocate, as last reported by Colab.
+    /// `None` when unknown. CPU is always allowed and never listed.
+    #[serde(default)]
+    pub eligible_gpus: Option<Vec<GpuTier>>,
     pub limits: SpendingLimits,
     pub watchdog: WatchdogStatus,
     pub templates: Vec<TemplateView>,
@@ -516,12 +521,21 @@ mod tests {
 
     #[test]
     fn setup_phase_parses_current_and_legacy_names() {
-        assert_eq!(SetupPhase::parse("allocation"), Some(SetupPhase::Allocation));
+        assert_eq!(
+            SetupPhase::parse("allocation"),
+            Some(SetupPhase::Allocation)
+        );
         assert_eq!(SetupPhase::parse("install"), Some(SetupPhase::Install));
         assert_eq!(SetupPhase::parse("setup_script"), Some(SetupPhase::Install));
         assert_eq!(SetupPhase::parse("restore"), Some(SetupPhase::Restore));
-        assert_eq!(SetupPhase::parse("model_download"), Some(SetupPhase::Restore));
-        assert_eq!(SetupPhase::parse("health_check"), Some(SetupPhase::HealthCheck));
+        assert_eq!(
+            SetupPhase::parse("model_download"),
+            Some(SetupPhase::Restore)
+        );
+        assert_eq!(
+            SetupPhase::parse("health_check"),
+            Some(SetupPhase::HealthCheck)
+        );
         assert_eq!(SetupPhase::parse("unknown"), None);
     }
 

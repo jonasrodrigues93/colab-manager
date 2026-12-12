@@ -3,8 +3,8 @@ use std::sync::Arc;
 use cm_core::secrets::SecretInfo;
 use cm_core::templates::ScriptKind;
 use cm_core::{
-    CmError, EventKind, HistorySnapshot, Lease, SessionRecord, SpendingLimits, StatusSnapshot,
-    Template,
+    CmError, EventKind, GpuTier, HistorySnapshot, Lease, SessionRecord, SpendingLimits,
+    StatusSnapshot, Template,
 };
 use futures_core::Stream;
 use futures_util::stream;
@@ -32,9 +32,9 @@ pub struct ApiErrorBody {
 
 fn api_err(err: CmError) -> topcoat::Error {
     match err {
-        CmError::TemplateNotFound(_)
-        | CmError::SessionNotActive(_)
-        | CmError::NotFound(_) => not_found().into(),
+        CmError::TemplateNotFound(_) | CmError::SessionNotActive(_) | CmError::NotFound(_) => {
+            not_found().into()
+        }
         CmError::InvalidTemplateId(msg)
         | CmError::Validation(msg)
         | CmError::TemplateAlreadyExists(msg)
@@ -66,6 +66,10 @@ pub struct StartRequest {
     pub lease_ttl_secs: u64,
     #[serde(default)]
     pub no_restore: bool,
+    /// One of the template's supported GPUs (e.g. "l4"). Optional when the
+    /// template supports exactly one.
+    #[serde(default)]
+    pub gpu: Option<String>,
 }
 
 fn default_initiator() -> String {
@@ -175,7 +179,10 @@ pub async fn create_template(cx: &Cx, Json(template): Json<Template>) -> Result<
 }
 
 #[route(PUT "/api/v1/templates/{id}")]
-pub async fn update_template(cx: &Cx, Json(mut template): Json<Template>) -> Result<Json<Template>> {
+pub async fn update_template(
+    cx: &Cx,
+    Json(mut template): Json<Template>,
+) -> Result<Json<Template>> {
     let mgr = context::<Arc<ManagerState>>(cx);
     let tid = id(cx).to_owned();
     template.id = tid;
@@ -203,8 +210,12 @@ pub struct ScriptResponse {
 }
 
 fn parse_script_kind(raw: &str) -> Result<ScriptKind> {
-    ScriptKind::parse(raw)
-        .ok_or_else(|| bad_request(format!("invalid script kind '{raw}': expected install or start")).into())
+    ScriptKind::parse(raw).ok_or_else(|| {
+        bad_request(format!(
+            "invalid script kind '{raw}': expected install or start"
+        ))
+        .into()
+    })
 }
 
 #[route(GET "/api/v1/templates/{id}/scripts/{kind}")]
@@ -291,11 +302,26 @@ pub async fn session_up(cx: &Cx, body: Option<Json<StartRequest>>) -> Result<Res
         lease_owner: None,
         lease_ttl_secs: 3600,
         no_restore: false,
+        gpu: None,
     });
+    let gpu = match req.gpu.as_deref().map(str::trim).filter(|g| !g.is_empty()) {
+        None => None,
+        Some(raw) => match GpuTier::parse(raw) {
+            Some(g) => Some(g),
+            None => {
+                return json_error_response(
+                    StatusCode::BAD_REQUEST,
+                    "VALIDATION",
+                    format!("unknown GPU '{raw}' (use t4, l4, g4, a100, h100 or cpu)"),
+                );
+            }
+        },
+    };
     match mgr
         .start_template(
             tid,
             &req.initiator,
+            gpu,
             req.lease_owner,
             req.lease_ttl_secs,
             req.no_restore,
@@ -308,6 +334,9 @@ pub async fn session_up(cx: &Cx, body: Option<Json<StartRequest>>) -> Result<Res
         }
         Err(CmError::SessionAlreadyActive(msg)) => {
             json_error_response(StatusCode::CONFLICT, "ALREADY_ACTIVE", msg)
+        }
+        Err(CmError::Validation(msg)) => {
+            json_error_response(StatusCode::BAD_REQUEST, "VALIDATION", msg)
         }
         Err(e) => Err(api_err(e)),
     }
@@ -347,20 +376,14 @@ pub async fn session_pull(cx: &Cx, Json(req): Json<PullRequest>) -> Result<Respo
     let mgr = context::<Arc<ManagerState>>(cx);
     let tid = id(cx);
     match mgr
-        .pull(
-            tid,
-            &req.remote_path,
-            std::path::Path::new(&req.local_path),
-        )
+        .pull(tid, &req.remote_path, std::path::Path::new(&req.local_path))
         .await
     {
         Ok(res) => Json(res).into_response(cx),
         Err(CmError::Conflict(msg)) => {
             json_error_response(StatusCode::CONFLICT, "NO_ACTIVE_SESSION", msg)
         }
-        Err(CmError::NotFound(msg)) => {
-            json_error_response(StatusCode::NOT_FOUND, "NOT_FOUND", msg)
-        }
+        Err(CmError::NotFound(msg)) => json_error_response(StatusCode::NOT_FOUND, "NOT_FOUND", msg),
         Err(CmError::Validation(msg)) => {
             json_error_response(StatusCode::BAD_REQUEST, "VALIDATION", msg)
         }

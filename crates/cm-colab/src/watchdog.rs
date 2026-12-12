@@ -51,18 +51,34 @@ pub fn bootstrap_python_code(timeout_secs: u64, check_secs: u64) -> String {
     let encoded = base64_encode(WATCHDOG_SOURCE.as_bytes());
     format!(
         r#"import base64, os, subprocess
-os.makedirs({REMOTE_DIR:?}, exist_ok=True)
-with open({REMOTE_DIR:?} + '/vm_watchdog.py', 'wb') as f:
-    f.write(base64.b64decode({encoded:?}))
-logf = open({REMOTE_DIR:?} + '/watchdog.log', 'ab')
-p = subprocess.Popen(
-    ['python3', {REMOTE_DIR:?} + '/vm_watchdog.py', '--heartbeat', {REMOTE_DIR:?} + '/heartbeat.json', '--timeout', '{timeout_secs}', '--check', '{check_secs}'],
-    stdout=logf,
-    stderr=subprocess.STDOUT,
-    stdin=subprocess.DEVNULL,
-    start_new_session=True,
-)
-print('watchdog pid', p.pid)
+def _running():
+    for pid in os.listdir('/proc'):
+        if not pid.isdigit():
+            continue
+        try:
+            with open('/proc/' + pid + '/cmdline', 'rb') as c:
+                argv = c.read().split(b'\0')
+        except OSError:
+            continue
+        if len(argv) > 1 and b'python' in os.path.basename(argv[0]) and argv[1].endswith(b'/vm_watchdog.py'):
+            return pid
+    return None
+_existing = _running()
+if _existing:
+    print('watchdog pid', _existing, '(already running)')
+else:
+    os.makedirs({REMOTE_DIR:?}, exist_ok=True)
+    with open({REMOTE_DIR:?} + '/vm_watchdog.py', 'wb') as f:
+        f.write(base64.b64decode({encoded:?}))
+    logf = open({REMOTE_DIR:?} + '/watchdog.log', 'ab')
+    p = subprocess.Popen(
+        ['python3', {REMOTE_DIR:?} + '/vm_watchdog.py', '--heartbeat', {REMOTE_DIR:?} + '/heartbeat.json', '--timeout', '{timeout_secs}', '--check', '{check_secs}'],
+        stdout=logf,
+        stderr=subprocess.STDOUT,
+        stdin=subprocess.DEVNULL,
+        start_new_session=True,
+    )
+    print('watchdog pid', p.pid)
 "#
     )
 }

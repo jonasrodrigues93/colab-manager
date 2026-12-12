@@ -2,7 +2,8 @@ use std::sync::Arc;
 
 use chrono::Utc;
 use cm_core::budget::{check_start_allowed, format_duration_secs, format_rate};
-use cm_core::{EventKind, SessionState, SetupPhase, TemplateView};
+use cm_core::templates::gpu_is_eligible;
+use cm_core::{EventKind, GpuTier, SessionState, SetupPhase, Template, TemplateView};
 use topcoat::Result;
 use topcoat::context::{Cx, context};
 use topcoat::router::href;
@@ -20,15 +21,30 @@ struct HomeViewArgs {
     open: String,
     tech: String,
     dialog_open: bool,
-    picked: String,
+    picked: StartPick,
+}
+
+/// Template and GPU chosen in the start dialog. Empty strings mean "default".
+#[record]
+#[derive(Clone)]
+struct StartPick {
+    template: String,
+    gpu: String,
 }
 
 #[component]
-pub async fn home_page(cx: &Cx, initial_start_open: bool) -> Result<impl View> {
+pub async fn home_page(
+    cx: &Cx,
+    initial_start_open: bool,
+    initial_pick: String,
+) -> Result<impl View> {
     let open_card = signal(cx, String::new);
     let tech_card = signal(cx, String::new);
     let dialog_open = signal(cx, || initial_start_open);
-    let picked = signal(cx, String::new);
+    let picked = signal(cx, || StartPick {
+        template: initial_pick,
+        gpu: String::new(),
+    });
     let toast = signal(cx, || None::<String>);
 
     let cur_toast = toast.get();
@@ -67,19 +83,21 @@ pub async fn home_page(cx: &Cx, initial_start_open: bool) -> Result<impl View> {
 }
 
 #[shard]
+#[allow(clippy::too_many_arguments)]
 async fn home_live(
     cx: &Cx,
     args: HomeViewArgs,
     open_card: Signal<String>,
     tech_card: Signal<String>,
     dialog_open: Signal<bool>,
-    picked: Signal<String>,
+    picked: Signal<StartPick>,
     toast: Signal<Option<String>>,
 ) -> Result<impl View> {
     let cur_open = args.open;
     let cur_tech = args.tech;
     let is_dialog_open = args.dialog_open;
-    let cur_picked = args.picked;
+    let cur_picked = args.picked.template;
+    let cur_picked_gpu = args.picked.gpu;
     let mgr = context::<Arc<ManagerState>>(cx).clone();
     let mut rx = mgr.subscribe_ui();
 
@@ -91,6 +109,7 @@ async fn home_live(
             let picked = picked.clone();
             let toast = toast.clone();
             let snap = mgr.snapshot()?;
+            let eligible = snap.eligible_gpus.clone();
             let hist = mgr.history_snapshot()?;
 
             let month_name = Utc::now().format("%B").to_string();
@@ -140,6 +159,17 @@ async fn home_live(
                 .iter()
                 .find(|tv| tv.template.id == default_pick)
                 .cloned();
+            // GPUs the picked template supports, each with whether this
+            // Colab account can get it. Unavailable ones are shown greyed out.
+            let gpu_choices: Vec<(GpuTier, bool)> = picked_tv
+                .as_ref()
+                .map(|tv| gpu_options(&tv.template, eligible.as_deref()))
+                .unwrap_or_default();
+            let chosen_gpu: Option<GpuTier> = gpu_choices
+                .iter()
+                .find(|(g, ok)| *ok && g.as_str() == cur_picked_gpu)
+                .or_else(|| gpu_choices.iter().find(|(_, ok)| *ok))
+                .map(|(g, _)| *g);
             let start_allowed = check_start_allowed(
                 snap.balance_cu,
                 snap.today_spent_cu,
@@ -355,7 +385,7 @@ async fn home_live(
                                             type="button"
                                             class="btn small"
                                             @click=$(|_e| {
-                                                picked.set("".to_owned());
+                                                picked.set(StartPick { template: "".to_owned(), gpu: "".to_owned() });
                                                 dialog_open.set(true);
                                             })
                                         >
@@ -409,7 +439,17 @@ async fn home_live(
                                         #[key(tv.template.id)]
                                         for tv in &off_views {
                                             let tid = tv.template.id.clone();
-                                            let gpu = tv.template.primary_hardware();
+                                            let opts = gpu_options(&tv.template, eligible.as_deref());
+                                            let startable = opts.iter().any(|(_, ok)| *ok);
+                                            let gpu_label = opts
+                                                .iter()
+                                                .map(|(g, _)| g.display_name())
+                                                .collect::<Vec<_>>()
+                                                .join(" / ");
+                                            let rate_label = match opts.as_slice() {
+                                                [(g, _)] => format!(" · {} cr/h", format_rate(g.rate_cu_per_hour())),
+                                                _ => String::new(),
+                                            };
                                             let ready_m = tv.template.typical_ready_minutes();
                                             <div class="card off-card">
                                                 <div class="off-card-top">
@@ -421,8 +461,10 @@ async fn home_live(
                                                     <button
                                                         type="button"
                                                         class="btn soft small"
+                                                        disabled=(!startable)
+                                                        title=(if startable { "" } else { "No supported GPU is available on your Colab account" })
                                                         @click=$(|_e| {
-                                                            picked.set(tid.clone());
+                                                            picked.set(StartPick { template: tid.clone(), gpu: "".to_owned() });
                                                             dialog_open.set(true);
                                                         })
                                                     >
@@ -431,7 +473,7 @@ async fn home_live(
                                                 </div>
                                                 <div class="off-meta">
                                                     <span>
-                                                        (gpu.display_name()) " · " (format_rate(gpu.rate_cu_per_hour())) " cr/h · ~" (ready_m) "m"
+                                                        (gpu_label) (rate_label) " · ~" (ready_m) "m"
                                                     </span>
                                                     if tv.last_outcome == Some(SessionState::Lost) {
                                                         <span class="pill err">"Ended by Colab"</span>
@@ -542,7 +584,9 @@ async fn home_live(
                                                 name="pick"
                                                 disabled=(busy)
                                                 checked=(is_selected)
-                                                @change=$(|_e| picked.set(tid.clone()))
+                                                @change=$(|_e| {
+                                                    picked.set(StartPick { template: tid.clone(), gpu: "".to_owned() });
+                                                })
                                             >
                                             template_icon_sm(icon: tv.template.icon.clone(), tint: tv.template.tint.clone())
                                             <span class="t">
@@ -551,10 +595,52 @@ async fn home_live(
                                                     if busy { "Already active" } else { (tv.template.description.clone()) }
                                                 </small>
                                             </span>
-                                            <small>(format_rate(tv.template.primary_hardware().rate_cu_per_hour())) " cr/h"</small>
+                                            <small>
+                                                (tv.template.hardware.iter().map(|g| g.display_name()).collect::<Vec<_>>().join(" / "))
+                                            </small>
                                         </label>
                                     }
                                 </div>
+
+                                if !gpu_choices.is_empty() {
+                                    <div class="choose-label">"GPU"</div>
+                                    <div class="choose gpus">
+                                        #[key(g.as_str())]
+                                        for (g, ok) in &gpu_choices {
+                                            let g = *g;
+                                            let ok = *ok;
+                                            let is_selected = chosen_gpu == Some(g);
+                                            let cls = if !ok {
+                                                "disabled"
+                                            } else if is_selected {
+                                                "picked"
+                                            } else {
+                                                ""
+                                            };
+                                            let gid = g.as_str().to_owned();
+                                            let pick_tid = default_pick.clone();
+                                            <label class=(cls) title=(if ok { "" } else { "Not available on your Colab account" })>
+                                                <input
+                                                    type="radio"
+                                                    name="gpu"
+                                                    disabled=(!ok)
+                                                    checked=(is_selected)
+                                                    @change=$(|_e| picked.set(StartPick { template: pick_tid.clone(), gpu: gid.clone() }))
+                                                >
+                                                <span class="t">
+                                                    <b>(g.display_name())</b>
+                                                    <small>
+                                                        if ok {
+                                                            (format_rate(g.rate_cu_per_hour())) " cr/h"
+                                                        } else {
+                                                            "Not on your plan"
+                                                        }
+                                                    </small>
+                                                </span>
+                                            </label>
+                                        }
+                                    </div>
+                                }
 
                                 match (&picked_tv, &start_allowed) {
                                     (None, _) => {
@@ -565,8 +651,13 @@ async fn home_live(
                                             "Starting is blocked: " (err.to_string()) ". Adjust limits in Settings."
                                         </div>
                                     }
+                                    (Some(_), Ok(())) if chosen_gpu.is_none() => {
+                                        <div class="estimate warn">
+                                            "None of this template's GPUs are available on your Colab account."
+                                        </div>
+                                    }
                                     (Some(tv), Ok(())) => {
-                                        let r = tv.template.primary_hardware().rate_cu_per_hour();
+                                        let r = chosen_gpu.map(|g| g.rate_cu_per_hour()).unwrap_or(0.0);
                                         let total_rate = snap.live_rate_cu_h + r;
                                         let ready_min = tv.template.typical_ready_minutes();
                                         <div class="estimate">
@@ -599,14 +690,15 @@ async fn home_live(
                                         "Cancel"
                                     </button>
                                     let chosen_id = default_pick.clone();
-                                    let can_start = picked_tv.is_some() && start_allowed.is_ok();
+                                    let chosen_gpu_id = chosen_gpu.map(|g| g.as_str().to_owned()).unwrap_or_default();
+                                    let can_start = picked_tv.is_some() && start_allowed.is_ok() && chosen_gpu.is_some();
                                     <button
                                         type="button"
                                         class="btn"
                                         disabled=(!can_start)
                                         @click=$(async |_e| {
                                             dialog_open.set(false);
-                                            let res = start_machine_proc(chosen_id.clone()).await;
+                                            let res = start_machine_proc(chosen_id.clone(), chosen_gpu_id.clone()).await;
                                             if res.is_ok() {
                                                 open_card.set(chosen_id.clone());
                                                 toast.set(Some(res.unwrap()));
@@ -759,7 +851,11 @@ async fn active_machine_card(
     let tid = tv.template.id.clone();
     let now = Utc::now();
     let up_secs = (now - sess.started_at).num_seconds();
-    let card_cls = if is_open { "card m-card open" } else { "card m-card" };
+    let card_cls = if is_open {
+        "card m-card open"
+    } else {
+        "card m-card"
+    };
 
     let current_phase = sess.current_phase.unwrap_or(SetupPhase::Allocation);
     let current_step_idx = current_phase.index();
@@ -1156,9 +1252,17 @@ pub fn format_backup_label(
 }
 
 #[procedure]
-pub async fn start_machine_proc(cx: &Cx, template_id: String) -> Result<Result<String, String>> {
+pub async fn start_machine_proc(
+    cx: &Cx,
+    template_id: String,
+    gpu: String,
+) -> Result<Result<String, String>> {
     let mgr = context::<Arc<ManagerState>>(cx);
-    match mgr.start_template(&template_id, "You", None, 3600, false).await {
+    let gpu = GpuTier::parse(&gpu);
+    match mgr
+        .start_template(&template_id, "You", gpu, None, 3600, false)
+        .await
+    {
         Ok(_) => {
             let t = mgr.get_template(&template_id);
             let name = t.map(|x| x.name).unwrap_or(template_id);
@@ -1184,7 +1288,9 @@ pub async fn stop_machine_proc(cx: &Cx, template_id: String) -> Result<String> {
 pub async fn extend_machine_proc(cx: &Cx, template_id: String) -> Result<String> {
     let mgr = context::<Arc<ManagerState>>(cx);
     match mgr.extend_session(&template_id, 60) {
-        Ok(_) => Ok(format!("{template_id} stays on for at least one more hour.")),
+        Ok(_) => Ok(format!(
+            "{template_id} stays on for at least one more hour."
+        )),
         Err(e) => Ok(format!("Could not extend {template_id}: {e}")),
     }
 }
@@ -1226,4 +1332,14 @@ pub async fn logout_proc(cx: &Cx) -> Result<String> {
         Ok(()) => Ok("Signed out from colab-manager.".to_owned()),
         Err(e) => Ok(format!("Error signing out: {e}")),
     }
+}
+
+/// The template's supported GPUs, each paired with whether the Colab account
+/// can allocate it (unknown eligibility counts as available).
+fn gpu_options(template: &Template, eligible: Option<&[GpuTier]>) -> Vec<(GpuTier, bool)> {
+    template
+        .hardware
+        .iter()
+        .map(|g| (*g, gpu_is_eligible(*g, eligible)))
+        .collect()
 }

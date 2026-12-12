@@ -16,7 +16,9 @@ use crate::auth::{
     AuthMode, AuthStatus, CompletedOAuthLogin, PendingOAuthLogin, clear_managed_adc,
     finish_oauth_login, import_adc_json, probe_auth_status, start_oauth_login,
 };
-use crate::parser::{ColabAssignment, ColabUsage, parse_sessions_output, parse_usage_output};
+use crate::parser::{
+    ColabAssignment, ColabUsage, parse_eligible_gpus, parse_sessions_output, parse_usage_output,
+};
 use crate::token::TokenSource;
 use crate::watchdog::{
     REMOTE_DIR, REMOTE_HEARTBEAT_REL, bootstrap_python_code, write_temp_heartbeat,
@@ -106,6 +108,45 @@ pub trait ColabClient: Send + Sync {
     ) -> BoxFuture<'a, Result<Option<RuntimeProxyInfo>>>;
 }
 
+/// Per-attempt limit for each watchdog bootstrap step.
+const BOOTSTRAP_STEP_TIMEOUT: Duration = Duration::from_secs(60);
+/// Attempts per watchdog bootstrap step.
+const BOOTSTRAP_STEP_ATTEMPTS: u32 = 3;
+
+/// Run `step` up to `BOOTSTRAP_STEP_ATTEMPTS` times, 2 s apart, returning the
+/// last error if every attempt fails.
+async fn retry_step<F, Fut>(name: &str, step: F) -> Result<()>
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = Result<()>>,
+{
+    retry_step_with(name, Duration::from_secs(2), step).await
+}
+
+async fn retry_step_with<F, Fut>(name: &str, delay: Duration, mut step: F) -> Result<()>
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = Result<()>>,
+{
+    let mut last_err = None;
+    for attempt in 1..=BOOTSTRAP_STEP_ATTEMPTS {
+        match step().await {
+            Ok(()) => return Ok(()),
+            Err(e) => {
+                tracing::warn!(step = name, attempt, "watchdog bootstrap step failed: {e}");
+                last_err = Some(e);
+                if attempt < BOOTSTRAP_STEP_ATTEMPTS {
+                    tokio::time::sleep(delay).await;
+                }
+            }
+        }
+    }
+    let e = last_err.expect("at least one attempt");
+    Err(CmError::Colab(format!(
+        "{name} failed after {BOOTSTRAP_STEP_ATTEMPTS} attempts: {e}"
+    )))
+}
+
 /// Production Colab client backed by `google-colab-cli`.
 pub struct CliColabClient {
     colab_bin: PathBuf,
@@ -136,6 +177,27 @@ impl CliColabClient {
         stdin_data: Option<&str>,
         cmd_timeout: Duration,
     ) -> Result<String> {
+        let output = self.run_colab_output(args, stdin_data, cmd_timeout).await?;
+        let stdout = String::from_utf8_lossy(&output.stdout).to_string();
+        let stderr = String::from_utf8_lossy(&output.stderr).to_string();
+        if !output.status.success() {
+            let combined = format!("{stdout}\n{stderr}").trim().to_owned();
+            return Err(CmError::Colab(format!(
+                "colab {} failed ({}): {}",
+                args.join(" "),
+                output.status,
+                combined
+            )));
+        }
+        Ok(stdout)
+    }
+
+    async fn run_colab_output(
+        &self,
+        args: &[&str],
+        stdin_data: Option<&str>,
+        cmd_timeout: Duration,
+    ) -> Result<std::process::Output> {
         let mut cmd = Command::new(&self.colab_bin);
         let (auth_flags, env_vars) = self.colab_cli_auth_env();
         for f in &auth_flags {
@@ -144,6 +206,9 @@ impl CliColabClient {
         for (k, v) in &env_vars {
             cmd.env(k, v);
         }
+        // A `colab` call can hang (e.g. a stuck kernel websocket). When the
+        // timeout below fires the future is dropped; kill the child with it.
+        cmd.kill_on_drop(true);
         cmd.args(args)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -167,19 +232,17 @@ impl CliColabClient {
         let output = timeout(cmd_timeout, child.wait_with_output())
             .await
             .map_err(|_| CmError::Colab(format!("colab {} timed out", args.join(" "))))??;
+        Ok(output)
+    }
 
-        let stdout = String::from_utf8_lossy(&output.stdout).to_string();
-        let stderr = String::from_utf8_lossy(&output.stderr).to_string();
-        if !output.status.success() {
-            let combined = format!("{stdout}\n{stderr}").trim().to_owned();
-            return Err(CmError::Colab(format!(
-                "colab {} failed ({}): {}",
-                args.join(" "),
-                output.status,
-                combined
-            )));
-        }
-        Ok(stdout)
+    async fn exec_python_timeout(
+        &self,
+        session_name: &str,
+        code: &str,
+        cmd_timeout: Duration,
+    ) -> Result<String> {
+        self.run_colab(&["exec", "-s", session_name], Some(code), cmd_timeout)
+            .await
     }
 
     fn read_endpoint_from_sessions_json(&self, session_name: &str) -> Result<String> {
@@ -306,7 +369,7 @@ impl ColabClient for CliColabClient {
         code: &'a str,
     ) -> BoxFuture<'a, Result<String>> {
         Box::pin(async move {
-            self.run_colab(&["exec", "-s", session_name], Some(code), self.cmd_timeout)
+            self.exec_python_timeout(session_name, code, self.cmd_timeout)
                 .await
         })
     }
@@ -378,7 +441,8 @@ impl ColabClient for CliColabClient {
                 self.run_colab(&["--auth=adc", "sessions"], None, self.cmd_timeout)
                     .await?
             } else {
-                self.run_colab(&["sessions"], None, self.cmd_timeout).await?
+                self.run_colab(&["sessions"], None, self.cmd_timeout)
+                    .await?
             };
             Ok(parse_sessions_output(&out))
         })
@@ -390,13 +454,26 @@ impl ColabClient for CliColabClient {
             if !status.authenticated {
                 return Err(CmError::Colab("Not signed in to Google Colab".to_owned()));
             }
-            let out = if status.mode == AuthMode::GcloudAdc {
-                self.run_colab(&["--auth=adc", "usage"], None, self.cmd_timeout)
-                    .await?
+            // `--logtostderr` makes the CLI log the raw `ccu-info` body, which
+            // carries `eligibleGpus`. The debug log also holds request headers
+            // (bearer token), so stderr is never put into errors or logs.
+            let args: &[&str] = if status.mode == AuthMode::GcloudAdc {
+                &["--auth=adc", "--logtostderr", "usage"]
             } else {
-                self.run_colab(&["usage"], None, self.cmd_timeout).await?
+                &["--logtostderr", "usage"]
             };
-            parse_usage_output(&out)
+            let output = self.run_colab_output(args, None, self.cmd_timeout).await?;
+            let stdout = String::from_utf8_lossy(&output.stdout).to_string();
+            if !output.status.success() {
+                return Err(CmError::Colab(format!(
+                    "colab usage failed ({}): {}",
+                    output.status,
+                    stdout.trim()
+                )));
+            }
+            let mut usage = parse_usage_output(&stdout)?;
+            usage.eligible_gpus = parse_eligible_gpus(&String::from_utf8_lossy(&output.stderr));
+            Ok(usage)
         })
     }
 
@@ -408,20 +485,47 @@ impl ColabClient for CliColabClient {
         check_secs: u64,
     ) -> BoxFuture<'a, Result<()>> {
         Box::pin(async move {
+            // Each step is idempotent and retried: a single hung `colab exec`
+            // must not fail a session whose VM is already allocated.
             let mkdir_py = format!("import os; os.makedirs({REMOTE_DIR:?}, exist_ok=True)");
-            self.exec_python(session_name, &mkdir_py).await?;
-            self.send_keepalive(session_name, endpoint).await?;
+            retry_step("create remote dir", || async {
+                self.exec_python_timeout(session_name, &mkdir_py, BOOTSTRAP_STEP_TIMEOUT)
+                    .await
+                    .map(|_| ())
+            })
+            .await?;
+            retry_step("upload heartbeat", || async {
+                timeout(
+                    BOOTSTRAP_STEP_TIMEOUT,
+                    self.send_keepalive(session_name, endpoint),
+                )
+                .await
+                .map_err(|_| CmError::Colab("heartbeat upload timed out".to_owned()))?
+            })
+            .await?;
             let verify_py = format!(
                 "import os; print('heartbeat_ok:', os.path.exists('{REMOTE_DIR}/heartbeat.json'))"
             );
-            let check = self.exec_python(session_name, &verify_py).await?;
-            if !check.contains("True") {
-                return Err(CmError::Colab(
-                    "heartbeat file did not land on VM where watchdog expects it".to_owned(),
-                ));
-            }
+            retry_step("verify heartbeat", || async {
+                let check = self
+                    .exec_python_timeout(session_name, &verify_py, BOOTSTRAP_STEP_TIMEOUT)
+                    .await?;
+                if check.contains("True") {
+                    Ok(())
+                } else {
+                    Err(CmError::Colab(
+                        "heartbeat file did not land on VM where watchdog expects it".to_owned(),
+                    ))
+                }
+            })
+            .await?;
             let boot = bootstrap_python_code(timeout_secs, check_secs);
-            self.exec_python(session_name, &boot).await?;
+            retry_step("start watchdog", || async {
+                self.exec_python_timeout(session_name, &boot, BOOTSTRAP_STEP_TIMEOUT)
+                    .await
+                    .map(|_| ())
+            })
+            .await?;
             Ok(())
         })
     }
@@ -494,6 +598,8 @@ pub struct MockState {
     pub active: HashMap<String, ColabAssignment>,
     pub heartbeats: HashMap<String, usize>,
     pub fail_gpu: Vec<GpuTier>,
+    /// Reported by `get_usage`; `None` means Colab did not say.
+    pub eligible_gpus: Option<Vec<GpuTier>>,
     pub step_delay: Duration,
     pub bash_outputs: std::collections::VecDeque<Result<String>>,
     pub recorded_bash: Vec<(String, Option<Duration>)>,
@@ -514,6 +620,7 @@ impl Default for MockState {
             active: HashMap::new(),
             heartbeats: HashMap::new(),
             fail_gpu: Vec::new(),
+            eligible_gpus: None,
             step_delay: Duration::from_millis(10),
             bash_outputs: std::collections::VecDeque::new(),
             recorded_bash: Vec::new(),
@@ -635,6 +742,8 @@ impl ColabClient for MockColabClient {
             let delay = self.state.lock().unwrap().step_delay;
             tokio::time::sleep(delay).await;
             let mut st = self.state.lock().unwrap();
+            st.call_log
+                .push(format!("new_session:{}", gpu.display_name()));
             if st.fail_gpu.contains(&gpu) {
                 return Err(CmError::Colab(format!(
                     "no capacity for {}",
@@ -756,7 +865,8 @@ impl ColabClient for MockColabClient {
             if let Some(parent) = local_path.parent() {
                 std::fs::create_dir_all(parent)?;
             }
-            let data = bytes.unwrap_or_else(|| vec![0x1f, 0x8b, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00]);
+            let data =
+                bytes.unwrap_or_else(|| vec![0x1f, 0x8b, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00]);
             std::fs::write(local_path, data)?;
             Ok(())
         })
@@ -779,6 +889,7 @@ impl ColabClient for MockColabClient {
                 balance_cu: st.balance_cu,
                 rate_cu_h: 0.0,
                 assignments_count: st.active.len() as u32,
+                eligible_gpus: st.eligible_gpus.clone(),
             })
         })
     }
@@ -817,5 +928,43 @@ impl ColabClient for MockColabClient {
         _session_name: &'a str,
     ) -> BoxFuture<'a, Result<Option<RuntimeProxyInfo>>> {
         Box::pin(async move { Ok(None) })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    #[tokio::test]
+    async fn retry_step_recovers_after_transient_failures() {
+        let calls = AtomicU32::new(0);
+        let res = retry_step_with("demo", Duration::ZERO, || async {
+            if calls.fetch_add(1, Ordering::SeqCst) < 2 {
+                Err(CmError::Colab("colab exec timed out".to_owned()))
+            } else {
+                Ok(())
+            }
+        })
+        .await;
+        assert!(res.is_ok());
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+    }
+
+    #[tokio::test]
+    async fn retry_step_gives_up_after_all_attempts() {
+        let calls = AtomicU32::new(0);
+        let err = retry_step_with("verify heartbeat", Duration::ZERO, || async {
+            calls.fetch_add(1, Ordering::SeqCst);
+            Err(CmError::Colab("colab exec timed out".to_owned()))
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(calls.load(Ordering::SeqCst), BOOTSTRAP_STEP_ATTEMPTS);
+        let msg = err.to_string();
+        assert!(
+            msg.contains("verify heartbeat failed after 3 attempts"),
+            "{msg}"
+        );
     }
 }

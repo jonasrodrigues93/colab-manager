@@ -14,8 +14,8 @@ use topcoat::asset::{AssetBundle, RouterBuilderAssetExt};
 use topcoat::context::{Cx, context};
 use topcoat::router::response::{IntoResponse, Response};
 use topcoat::router::{
-    Body, Router, RouterBuilderDiscoverExt, Slot, href, layout, module_router, page,
-    query_params, route,
+    Body, Router, RouterBuilderDiscoverExt, Slot, href, layout, module_router, page, query_params,
+    route,
 };
 use topcoat::runtime::{RuntimeLayer, link_attrs, prefetch_mode};
 use topcoat::view::{View, view};
@@ -166,15 +166,19 @@ async fn root_layout(cx: &Cx, slot: Slot<'_>) -> Result<impl View> {
 #[topcoat::router::query_params(error = bad_request)]
 pub struct HomeQuery {
     pub start: Option<String>,
+    /// Template to preselect in the start dialog.
+    pub pick: Option<String>,
 }
 
 #[page]
 pub async fn page(cx: &Cx) -> Result<impl View> {
-    let start_open = query_params::<HomeQuery>(cx)
-        .ok()
+    let query = query_params::<HomeQuery>(cx).ok();
+    let start_open = query
+        .as_ref()
         .and_then(|q| q.start.as_deref().map(|v| v == "1" || v == "true"))
         .unwrap_or(false);
-    Ok(view! { home_page(initial_start_open: start_open) })
+    let pick = query.and_then(|q| q.pick.clone()).unwrap_or_default();
+    Ok(view! { home_page(initial_start_open: start_open, initial_pick: pick) })
 }
 
 struct CssResponse(&'static str);
