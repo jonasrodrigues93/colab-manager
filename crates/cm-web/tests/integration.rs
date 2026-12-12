@@ -14,6 +14,7 @@ fn temp_paths() -> (std::path::PathBuf, AppPaths) {
         config_dir: root.join("config"),
         templates_dir: root.join("config/templates"),
         data_dir: root.join("data"),
+        userdata_dir: root.join("data/userdata"),
         db_path: root.join("data/state.db"),
         logs_dir: root.join("data/logs"),
         colab_adc_file: root.join("config/colab-adc.json"),
@@ -463,6 +464,176 @@ async fn install_script_nonzero_exit_fails_session() {
             .any(|l| l.as_str().is_some_and(|s| s.contains("install: boom line"))),
         "expected install tail output in logs, got: {lines:?}"
     );
+
+    handle.abort();
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[tokio::test]
+async fn user_folder_backup_restore_and_periodic_lock() {
+    let mock = MockColabClient::default();
+    let mock_state = mock.state.clone();
+    let (root, base_url, state, handle) = spawn_test_server(mock).await;
+    let client = reqwest::Client::new();
+
+    // Create template with user_folders and start.sh
+    let tpl = serde_json::json!({
+        "id": "work-bk",
+        "name": "Work Backup",
+        "description": "Test user folders",
+        "hardware": ["cpu"],
+        "user_folders": ["/content/work"],
+        "contract": { "service": "shell", "local_port": null, "vm_port": null, "health": null },
+        "idle_minutes": 10,
+        "budget_per_session": 5.0
+    });
+    assert_eq!(
+        client
+            .post(format!("{base_url}/api/v1/templates"))
+            .json(&tpl)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    assert_eq!(
+        client
+            .put(format!("{base_url}/api/v1/templates/work-bk/scripts/start"))
+            .json(&serde_json::json!({ "content": "#!/usr/bin/env bash\necho started\n" }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+
+    // Backup when not running returns 409
+    assert_eq!(
+        client
+            .post(format!("{base_url}/api/v1/sessions/work-bk/backup"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        409
+    );
+
+    // 1. Start session
+    assert_eq!(
+        client
+            .post(format!("{base_url}/api/v1/sessions/work-bk/up"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    for _ in 0..40 {
+        if state
+            .db
+            .active_sessions()
+            .unwrap()
+            .iter()
+            .any(|s| s.template_id == "work-bk" && s.state == SessionState::Ready)
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    // Periodic backup skipped when per-template lock is held
+    {
+        let lock = state.template_lock("work-bk");
+        let _guard = lock.lock().await;
+        state.periodic_backup_tick().await;
+        assert!(mock_state.lock().unwrap().recorded_downloads.is_empty());
+    }
+
+    // 2. Stop session -> backup runs -> download_file called & latest.tar.gz exists
+    mock_state
+        .lock()
+        .unwrap()
+        .bash_outputs
+        .push_back(Ok("__CM_BACKUP=128\n".to_owned()));
+    assert_eq!(
+        client
+            .post(format!("{base_url}/api/v1/sessions/work-bk/down"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+
+    let latest = state.paths.userdata_dir.join("work-bk/latest.tar.gz");
+    assert!(latest.exists(), "latest.tar.gz should exist after down");
+    assert!(
+        mock_state
+            .lock()
+            .unwrap()
+            .recorded_downloads
+            .iter()
+            .any(|(rel, _)| rel == "content/cm/userdata.tar.gz")
+    );
+
+    // 3. Start again -> upload_file called with content/cm/userdata.tar.gz before start script runs
+    mock_state.lock().unwrap().call_log.clear();
+    assert_eq!(
+        client
+            .post(format!("{base_url}/api/v1/sessions/work-bk/up"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    for _ in 0..40 {
+        if state
+            .db
+            .active_sessions()
+            .unwrap()
+            .iter()
+            .any(|s| s.template_id == "work-bk" && s.state == SessionState::Ready)
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    let call_log = mock_state.lock().unwrap().call_log.clone();
+    let upload_idx = call_log
+        .iter()
+        .position(|c| c == "upload:content/cm/userdata.tar.gz")
+        .expect("upload_file should be called for restore");
+    let start_idx = call_log
+        .iter()
+        .position(|c| c == "bash:start")
+        .expect("start script should run");
+    assert!(
+        upload_idx < start_idx,
+        "restore upload must precede start.sh: {call_log:?}"
+    );
+
+    // 4. Oversized backup on stop still stops VM and records "Backup failed" event
+    let huge = 250_u64 * 1024 * 1024;
+    mock_state
+        .lock()
+        .unwrap()
+        .bash_outputs
+        .push_back(Ok(format!("__CM_BACKUP={huge}\n")));
+    assert_eq!(
+        client
+            .post(format!("{base_url}/api/v1/sessions/work-bk/down"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    assert!(state.db.active_sessions().unwrap().is_empty());
+    let events = state.db.recent_events(10).unwrap();
+    assert!(events.iter().any(|e| e.title == "Backup failed"));
 
     handle.abort();
     let _ = std::fs::remove_dir_all(root);

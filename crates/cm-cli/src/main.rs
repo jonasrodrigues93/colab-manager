@@ -58,12 +58,19 @@ enum Commands {
         /// Caller identity shown in history
         #[arg(long, default_value = "cli")]
         initiator: String,
+        /// Skip restoring user_folders backup on start
+        #[arg(long)]
+        no_restore: bool,
     },
     /// Stop a running template VM
     Down {
         template: String,
         #[arg(long, default_value = "Stopped via cm down")]
         reason: String,
+    },
+    /// Back up a running template's user folders
+    Backup {
+        template: String,
     },
     /// Keep an active machine running longer
     Extend {
@@ -375,6 +382,7 @@ async fn run(cli: Cli) -> Result<u8, CliFailure> {
             lease,
             ttl,
             initiator,
+            no_restore,
         } => {
             ensure_daemon_running(&http, &base_url, &paths).await?;
             let resp = http
@@ -383,6 +391,7 @@ async fn run(cli: Cli) -> Result<u8, CliFailure> {
                     "initiator": initiator,
                     "lease_owner": lease,
                     "lease_ttl_secs": ttl,
+                    "no_restore": no_restore,
                 }))
                 .send()
                 .await
@@ -422,6 +431,24 @@ async fn run(cli: Cli) -> Result<u8, CliFailure> {
                     "stopped {} ({:.1} credits spent)",
                     sess.template_id, sess.spent_cu
                 );
+            }
+            Ok(EXIT_OK)
+        }
+
+        Commands::Backup { template } => {
+            let resp = http
+                .post(format!("{base_url}/api/v1/sessions/{template}/backup"))
+                .send()
+                .await
+                .map_err(|e| CliFailure::runtime(e.to_string()))?;
+            let val: serde_json::Value = decode_response(resp).await?;
+            if cli.json {
+                print_json(&val);
+            } else if val.get("saved").and_then(|v| v.as_bool()).unwrap_or(false) {
+                let sz = val.get("size_bytes").and_then(|v| v.as_u64()).unwrap_or(0);
+                println!("backup saved for {template} ({sz} bytes)");
+            } else {
+                println!("no user folders to back up for {template}");
             }
             Ok(EXIT_OK)
         }

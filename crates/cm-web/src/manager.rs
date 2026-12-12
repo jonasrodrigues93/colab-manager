@@ -1,4 +1,6 @@
 use std::collections::HashMap;
+use std::io::Read;
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -25,6 +27,27 @@ const WATCHDOG_CHECK_SECS: u64 = 15;
 const KEEPALIVE_INTERVAL_SECS: u64 = 60;
 const USAGE_SAMPLE_INTERVAL_SECS: u64 = 180;
 const SUPERVISOR_TICK_SECS: u64 = 5;
+const USERDATA_BACKUP_INTERVAL_SECS: u64 = 600;
+const USERDATA_MAX_BYTES: u64 = 200 * 1024 * 1024;
+const USERDATA_REMOTE_ARCHIVE: &str = "/content/cm/userdata.tar.gz";
+const USERDATA_REMOTE_REL: &str = "content/cm/userdata.tar.gz";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BackupTrigger {
+    Stop,
+    Periodic,
+    Manual,
+}
+
+impl BackupTrigger {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Stop => "stop",
+            Self::Periodic => "periodic",
+            Self::Manual => "manual",
+        }
+    }
+}
 
 #[derive(Debug, Clone)]
 struct LogChannel {
@@ -48,6 +71,7 @@ pub struct ManagerState {
     pub bridges: BridgeManager,
     tunnels: Mutex<HashMap<String, SshTunnel>>,
     logs: Mutex<HashMap<String, LogChannel>>,
+    backup_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     watchdog: Mutex<WatchdogStatus>,
     auth_status: Mutex<AuthStatus>,
     pending_login: Mutex<Option<PendingOAuthLogin>>,
@@ -74,6 +98,7 @@ impl ManagerState {
             bridges: BridgeManager::new(),
             tunnels: Mutex::new(HashMap::new()),
             logs: Mutex::new(HashMap::new()),
+            backup_locks: Mutex::new(HashMap::new()),
             watchdog: Mutex::new(WatchdogStatus {
                 connected: true,
                 last_heartbeat_at: None,
@@ -232,6 +257,7 @@ impl ManagerState {
 
             let typical_phases_secs = self.db.typical_phases_for_template(&t)?;
             let recent_logs = self.recent_logs(&t.id, 12);
+            let (last_backup_at, last_backup_bytes) = self.backup_metadata(&t.id);
 
             template_views.push(TemplateView {
                 template: t,
@@ -240,6 +266,8 @@ impl ManagerState {
                 last_used_label,
                 recent_logs,
                 typical_phases_secs,
+                last_backup_at,
+                last_backup_bytes,
             });
         }
 
@@ -293,6 +321,7 @@ impl ManagerState {
         initiator: &str,
         lease_owner: Option<String>,
         lease_ttl_secs: u64,
+        no_restore: bool,
     ) -> Result<SessionRecord> {
         validate_template_id(template_id)?;
         let template = self.get_template(template_id)?;
@@ -381,13 +410,20 @@ impl ManagerState {
         let tpl_clone = template.clone();
         let sess_clone = session.clone();
         tokio::spawn(async move {
-            state.run_setup_pipeline(tpl_clone, sess_clone).await;
+            state
+                .run_setup_pipeline(tpl_clone, sess_clone, no_restore)
+                .await;
         });
 
         Ok(session)
     }
 
-    async fn run_setup_pipeline(self: Arc<Self>, template: Template, mut session: SessionRecord) {
+    async fn run_setup_pipeline(
+        self: Arc<Self>,
+        template: Template,
+        mut session: SessionRecord,
+        no_restore: bool,
+    ) {
         // Phase 0: Allocation with GPU fallback list
         let p0_start = Utc::now();
         let mut allocated: Option<(GpuTier, String)> = None;
@@ -531,7 +567,10 @@ impl ManagerState {
         self.notify_ui();
 
         let p2_start = Utc::now();
-        if let Err(e) = self.restore_user_folders(&template, &session).await {
+        if let Err(e) = self
+            .restore_user_folders(&template, &session, no_restore)
+            .await
+        {
             self.fail_session(&mut session, &template, e.to_string())
                 .await;
             return;
@@ -717,12 +756,183 @@ impl ManagerState {
         res
     }
 
+    pub fn template_lock(&self, template_id: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let mut locks = self.backup_locks.lock().unwrap();
+        locks
+            .entry(template_id.to_owned())
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .clone()
+    }
+
+    fn backup_metadata(&self, template_id: &str) -> (Option<DateTime<Utc>>, Option<u64>) {
+        let latest = self
+            .paths
+            .userdata_dir
+            .join(template_id)
+            .join("latest.tar.gz");
+        let Ok(meta) = std::fs::metadata(latest) else {
+            return (None, None);
+        };
+        let modified = meta.modified().ok().map(DateTime::<Utc>::from);
+        (modified, Some(meta.len()))
+    }
+
+    pub async fn backup_user_folders(
+        &self,
+        template: &Template,
+        session: &SessionRecord,
+        trigger: BackupTrigger,
+    ) -> Result<Option<u64>> {
+        if template.user_folders.is_empty() {
+            return Ok(None);
+        }
+
+        let lock = self.template_lock(&template.id);
+        let _guard = if trigger == BackupTrigger::Periodic {
+            match lock.try_lock() {
+                Ok(g) => g,
+                Err(_) => return Ok(None),
+            }
+        } else {
+            lock.lock().await
+        };
+
+        let joined = template.user_folders.join(" ");
+        let script = format!(
+            "set -e\npaths=()\nfor p in {joined}; do [ -e \"$p\" ] && paths+=(\"${{p#/}}\"); done\nif [ ${{#paths[@]}} -eq 0 ]; then echo \"__CM_BACKUP=empty\"; exit 0; fi\ntar -czf {USERDATA_REMOTE_ARCHIVE} -C / \"${{paths[@]}}\"\necho \"__CM_BACKUP=$(stat -c %s {USERDATA_REMOTE_ARCHIVE})\""
+        );
+        let raw = self
+            .colab
+            .exec_bash(&session.colab_session_name, &script)
+            .await?;
+
+        let Some(size) = parse_backup_marker(&raw)? else {
+            self.append_log(
+                &template.id,
+                "backup: no user folders exist yet; skipping",
+            );
+            return Ok(None);
+        };
+
+        if size > USERDATA_MAX_BYTES {
+            return Err(CmError::Colab(format!(
+                "backup too large: {size} bytes (limit 200 MiB)"
+            )));
+        }
+
+        let dir = self.paths.userdata_dir.join(&template.id);
+        std::fs::create_dir_all(&dir)?;
+        let tmp_path = dir.join("latest.tar.gz.tmp");
+
+        if let Err(e) = self
+            .colab
+            .download_file(&session.colab_session_name, USERDATA_REMOTE_REL, &tmp_path)
+            .await
+        {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(e);
+        }
+
+        let actual_size = finalize_backup_archive(&dir, &tmp_path)?;
+        self.append_log(
+            &template.id,
+            format!("backup saved ({}, {actual_size} bytes)", trigger.as_str()),
+        );
+        self.notify_ui();
+        Ok(Some(actual_size))
+    }
+
+    pub async fn manual_backup(&self, template_id: &str) -> Result<Option<u64>> {
+        let template = self.get_template(template_id)?;
+        let session = self
+            .db
+            .active_sessions()?
+            .into_iter()
+            .find(|s| s.template_id == template_id && s.state.is_running_or_ready())
+            .ok_or_else(|| {
+                CmError::Conflict(format!(
+                    "template '{template_id}' has no active session in ready or idle state"
+                ))
+            })?;
+        self.backup_user_folders(&template, &session, BackupTrigger::Manual)
+            .await
+    }
+
+    pub async fn periodic_backup_tick(&self) {
+        let Ok(sessions) = self.db.active_sessions() else {
+            return;
+        };
+        for sess in sessions {
+            if !sess.state.is_running_or_ready() {
+                continue;
+            }
+            let Ok(template) = self.get_template(&sess.template_id) else {
+                continue;
+            };
+            if template.user_folders.is_empty() {
+                continue;
+            }
+            if let Err(e) = self
+                .backup_user_folders(&template, &sess, BackupTrigger::Periodic)
+                .await
+            {
+                warn!(template = %template.id, "periodic backup failed: {e}");
+                self.append_log(&template.id, format!("periodic backup failed: {e}"));
+            }
+        }
+    }
+
     async fn restore_user_folders(
         &self,
-        _template: &Template,
-        _session: &SessionRecord,
+        template: &Template,
+        session: &SessionRecord,
+        no_restore: bool,
     ) -> Result<()> {
-        Ok(())
+        if template.user_folders.is_empty() {
+            return Ok(());
+        }
+        let latest = self
+            .paths
+            .userdata_dir
+            .join(&template.id)
+            .join("latest.tar.gz");
+        if !latest.exists() {
+            return Ok(());
+        }
+        if no_restore {
+            self.append_log(&template.id, "restore skipped by request");
+            return Ok(());
+        }
+
+        let res = async {
+            self.colab
+                .upload_file(&session.colab_session_name, &latest, USERDATA_REMOTE_REL)
+                .await?;
+            let out = self
+                .colab
+                .exec_bash(
+                    &session.colab_session_name,
+                    "tar -xzf /content/cm/userdata.tar.gz -C / && rm -f /content/cm/userdata.tar.gz && echo __CM_RESTORE=ok",
+                )
+                .await?;
+            let ok = out
+                .lines()
+                .map(|l| strip_ansi(l).trim_end_matches('\r').to_owned())
+                .any(|l| l == "__CM_RESTORE=ok");
+            if !ok {
+                return Err(CmError::Colab(
+                    "restore command did not emit __CM_RESTORE=ok".to_owned(),
+                ));
+            }
+            Ok::<(), CmError>(())
+        }
+        .await;
+
+        res.map_err(|e| {
+            CmError::Colab(format!(
+                "restore failed: {e}. Retry with --no-restore to start without your files."
+            ))
+        })
     }
 
     async fn fail_session(&self, session: &mut SessionRecord, template: &Template, reason: String) {
@@ -767,6 +977,20 @@ impl ManagerState {
         self.db.update_session(&session)?;
         self.append_log(&template.id, format!("stopping ({reason})"));
         self.notify_ui();
+
+        if let Err(e) = self
+            .backup_user_folders(&template, &session, BackupTrigger::Stop)
+            .await
+        {
+            warn!(template = %template.id, "stop backup failed: {e}");
+            self.append_log(&template.id, format!("backup failed: {e}"));
+            let _ = self.db.record_event(
+                EventKind::Err,
+                Some(&template.id),
+                "Backup failed",
+                &e.to_string(),
+            );
+        }
 
         self.bridges.stop_bridge(&template.id);
         let tunnel = { self.tunnels.lock().unwrap().remove(&template.id) };
@@ -1153,6 +1377,16 @@ pub fn spawn_background_loops(state: Arc<ManagerState>) {
             s4.reconcile_sessions().await;
         }
     });
+
+    let s5 = Arc::clone(&state);
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(Duration::from_secs(USERDATA_BACKUP_INTERVAL_SECS));
+        interval.tick().await;
+        loop {
+            interval.tick().await;
+            s5.periodic_backup_tick().await;
+        }
+    });
 }
 
 fn strip_ansi(input: &str) -> String {
@@ -1216,6 +1450,63 @@ fn parse_script_output(name: &str, output: &str) -> (Result<()>, Vec<String>) {
     (res, tail_lines)
 }
 
+fn parse_backup_marker(output: &str) -> Result<Option<u64>> {
+    for raw_line in output.lines() {
+        let cleaned = strip_ansi(raw_line).trim_end_matches('\r').to_owned();
+        if let Some(rest) = cleaned.strip_prefix("__CM_BACKUP=") {
+            if rest == "empty" {
+                return Ok(None);
+            }
+            if !rest.is_empty()
+                && rest.chars().all(|c| c.is_ascii_digit())
+                && let Ok(size) = rest.parse::<u64>()
+            {
+                return Ok(Some(size));
+            }
+        }
+    }
+    Err(CmError::Colab("backup produced no status marker".to_owned()))
+}
+
+fn finalize_backup_archive(dir: &Path, tmp_path: &Path) -> Result<u64> {
+    let verify = (|| -> Result<u64> {
+        let meta = std::fs::metadata(tmp_path)?;
+        let len = meta.len();
+        if len == 0 || len > USERDATA_MAX_BYTES {
+            return Err(CmError::Colab(format!(
+                "invalid backup archive size: {len} bytes"
+            )));
+        }
+        let mut f = std::fs::File::open(tmp_path)?;
+        let mut magic = [0u8; 2];
+        f.read_exact(&mut magic).map_err(|_| {
+            CmError::Colab("backup archive is shorter than 2 bytes".to_owned())
+        })?;
+        if magic != [0x1f, 0x8b] {
+            return Err(CmError::Colab(
+                "downloaded backup is not a valid gzip archive".to_owned(),
+            ));
+        }
+        Ok(len)
+    })();
+
+    let len = match verify {
+        Ok(n) => n,
+        Err(e) => {
+            let _ = std::fs::remove_file(tmp_path);
+            return Err(e);
+        }
+    };
+
+    let latest = dir.join("latest.tar.gz");
+    let previous = dir.join("previous.tar.gz");
+    if latest.exists() {
+        std::fs::rename(&latest, &previous)?;
+    }
+    std::fs::rename(tmp_path, &latest)?;
+    Ok(len)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1241,6 +1532,38 @@ mod tests {
         assert!(lines.is_empty());
     }
 
+    #[test]
+    fn parses_backup_markers_and_finalizes_archive() {
+        assert_eq!(parse_backup_marker("__CM_BACKUP=empty\n").unwrap(), None);
+        assert_eq!(parse_backup_marker("log\n__CM_BACKUP=1234\n").unwrap(), Some(1234));
+        assert!(parse_backup_marker("no marker").is_err());
+
+        let dir = std::env::temp_dir().join(format!("cm-bk-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Bad magic cleans up tmp and leaves latest untouched
+        let bad_tmp = dir.join("latest.tar.gz.tmp");
+        std::fs::write(&bad_tmp, b"not-gzip").unwrap();
+        assert!(finalize_backup_archive(&dir, &bad_tmp).is_err());
+        assert!(!bad_tmp.exists());
+
+        // First valid archive -> latest.tar.gz
+        let tmp1 = dir.join("latest.tar.gz.tmp");
+        std::fs::write(&tmp1, [0x1f, 0x8b, 0x08, 0x00, 0x01]).unwrap();
+        assert_eq!(finalize_backup_archive(&dir, &tmp1).unwrap(), 5);
+        assert!(dir.join("latest.tar.gz").exists());
+        assert!(!dir.join("previous.tar.gz").exists());
+
+        // Second valid archive rotates first to previous.tar.gz
+        let tmp2 = dir.join("latest.tar.gz.tmp");
+        std::fs::write(&tmp2, [0x1f, 0x8b, 0x08, 0x00, 0x02, 0x03]).unwrap();
+        assert_eq!(finalize_backup_archive(&dir, &tmp2).unwrap(), 6);
+        assert_eq!(std::fs::read(dir.join("previous.tar.gz")).unwrap().len(), 5);
+        assert_eq!(std::fs::read(dir.join("latest.tar.gz")).unwrap().len(), 6);
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     #[tokio::test]
     async fn run_script_rejects_heredoc_marker_in_body() {
         let root = std::env::temp_dir().join(format!("cm-mgr-test-{}", uuid::Uuid::new_v4()));
@@ -1248,6 +1571,7 @@ mod tests {
             config_dir: root.join("config"),
             templates_dir: root.join("config/templates"),
             data_dir: root.join("data"),
+            userdata_dir: root.join("data/userdata"),
             db_path: root.join("data/state.db"),
             logs_dir: root.join("data/logs"),
             colab_adc_file: root.join("config/colab-adc.json"),

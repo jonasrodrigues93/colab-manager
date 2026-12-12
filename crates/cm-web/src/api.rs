@@ -59,6 +59,8 @@ pub struct StartRequest {
     pub lease_owner: Option<String>,
     #[serde(default = "default_lease_ttl")]
     pub lease_ttl_secs: u64,
+    #[serde(default)]
+    pub no_restore: bool,
 }
 
 fn default_initiator() -> String {
@@ -229,9 +231,16 @@ pub async fn session_up(cx: &Cx, body: Option<Json<StartRequest>>) -> Result<Res
         initiator: "cli".to_owned(),
         lease_owner: None,
         lease_ttl_secs: 3600,
+        no_restore: false,
     });
     match mgr
-        .start_template(tid, &req.initiator, req.lease_owner, req.lease_ttl_secs)
+        .start_template(
+            tid,
+            &req.initiator,
+            req.lease_owner,
+            req.lease_ttl_secs,
+            req.no_restore,
+        )
         .await
     {
         Ok(sess) => Json(sess).into_response(cx),
@@ -240,6 +249,29 @@ pub async fn session_up(cx: &Cx, body: Option<Json<StartRequest>>) -> Result<Res
         }
         Err(CmError::SessionAlreadyActive(msg)) => {
             json_error_response(StatusCode::CONFLICT, "ALREADY_ACTIVE", msg)
+        }
+        Err(e) => Err(api_err(e)),
+    }
+}
+
+#[derive(Debug, Serialize)]
+pub struct BackupResponse {
+    pub saved: bool,
+    pub size_bytes: Option<u64>,
+}
+
+#[route(POST "/api/v1/sessions/{id}/backup")]
+pub async fn session_backup(cx: &Cx) -> Result<Response> {
+    let mgr = context::<Arc<ManagerState>>(cx);
+    let tid = id(cx);
+    match mgr.manual_backup(tid).await {
+        Ok(size_bytes) => Json(BackupResponse {
+            saved: size_bytes.is_some(),
+            size_bytes,
+        })
+        .into_response(cx),
+        Err(CmError::Conflict(msg)) => {
+            json_error_response(StatusCode::CONFLICT, "NO_ACTIVE_SESSION", msg)
         }
         Err(e) => Err(api_err(e)),
     }

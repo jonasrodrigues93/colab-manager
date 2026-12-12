@@ -17,6 +17,9 @@ pub enum CmError {
     #[error("no active session for template '{0}'")]
     SessionNotActive(String),
 
+    #[error("conflict: {0}")]
+    Conflict(String),
+
     #[error("budget guard blocked start: {0}")]
     BudgetBlocked(String),
 

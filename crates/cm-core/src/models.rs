@@ -426,6 +426,10 @@ pub struct TemplateView {
     pub last_used_label: Option<String>,
     pub recent_logs: Vec<String>,
     pub typical_phases_secs: [u64; 4],
+    #[serde(default)]
+    pub last_backup_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub last_backup_bytes: Option<u64>,
 }
 
 /// Unified daemon state returned by `/api/v1/status` and consumed by UI + CLI.

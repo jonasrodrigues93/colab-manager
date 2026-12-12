@@ -10,7 +10,7 @@ use topcoat::runtime::{Event, Signal, procedure, record, shard, signal};
 use topcoat::view::{View, ViewExt, view};
 
 use crate::manager::ManagerState;
-use crate::ui_home::{start_machine_proc, stop_machine_proc};
+use crate::ui_home::{format_backup_label, start_machine_proc, stop_machine_proc};
 use crate::ui_icons::{chevron, template_icon};
 
 #[topcoat::router::query_params(error = bad_request)]
@@ -406,6 +406,11 @@ pub async fn page(cx: &Cx) -> Result<impl View> {
                 <div class="group">
                     <h3>"User folders"</h3>
                     <p>"Small config/workflow folders under /content/ backed up locally between sessions (one path per line)."</p>
+                    if !tv.template.user_folders.is_empty() {
+                        <p class="hint" style="margin-bottom:8px">
+                            (format_backup_label(tv.last_backup_at, tv.last_backup_bytes))
+                        </p>
+                    }
                     <div class="f">
                         <label for="e-folders">"User folders"</label>
                         <textarea
@@ -682,6 +687,29 @@ pub async fn page(cx: &Cx) -> Result<impl View> {
                         "Save"
                     </button>
                     if tv.active_session.is_some() {
+                        let can_backup = !tv.template.user_folders.is_empty()
+                            && tv
+                                .active_session
+                                .as_ref()
+                                .is_some_and(|s| s.state.is_running_or_ready());
+                        if !tv.template.user_folders.is_empty() {
+                            let tid_bk = tv.template.id.clone();
+                            <button
+                                type="button"
+                                class="btn soft"
+                                disabled=(!can_backup)
+                                @click=$(async |_e| {
+                                    let res = backup_now_proc(tid_bk.clone()).await;
+                                    if res.is_ok() {
+                                        toast.set(Some(res.unwrap()));
+                                    } else {
+                                        toast.set(Some(res.unwrap_err()));
+                                    }
+                                })
+                            >
+                                "Back up now"
+                            </button>
+                        }
                         <a class="btn soft" href=(href!(crate::page))>"View on Home"</a>
                         let tid_stop = tv.template.id.clone();
                         <button
@@ -1016,4 +1044,14 @@ pub async fn save_template_proc(cx: &Cx, draft: TemplateDraft) -> Result<Result<
     }
 
     Ok(Ok(format!("{} saved. The next start uses it.", saved.name)))
+}
+
+#[procedure]
+pub async fn backup_now_proc(cx: &Cx, template_id: String) -> Result<Result<String, String>> {
+    let mgr = context::<Arc<ManagerState>>(cx);
+    match mgr.manual_backup(&template_id).await {
+        Ok(Some(bytes)) => Ok(Ok(format!("Backup saved ({bytes} bytes)."))),
+        Ok(None) => Ok(Ok("No user folders exist on the VM yet.".to_owned())),
+        Err(e) => Ok(Err(e.to_string())),
+    }
 }

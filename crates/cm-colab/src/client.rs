@@ -80,6 +80,12 @@ pub trait ColabClient: Send + Sync {
         local_path: &'a Path,
         remote_rel_path: &'a str,
     ) -> BoxFuture<'a, Result<()>>;
+    fn download_file<'a>(
+        &'a self,
+        session_name: &'a str,
+        remote_rel_path: &'a str,
+        local_path: &'a Path,
+    ) -> BoxFuture<'a, Result<()>>;
     fn list_sessions<'a>(&'a self) -> BoxFuture<'a, Result<Vec<ColabAssignment>>>;
     fn get_usage<'a>(&'a self) -> BoxFuture<'a, Result<ColabUsage>>;
     fn bootstrap_watchdog<'a>(
@@ -344,6 +350,24 @@ impl ColabClient for CliColabClient {
         })
     }
 
+    fn download_file<'a>(
+        &'a self,
+        session_name: &'a str,
+        remote_rel_path: &'a str,
+        local_path: &'a Path,
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            let local_str = local_path.to_string_lossy().to_string();
+            self.run_colab(
+                &["download", "-s", session_name, remote_rel_path, &local_str],
+                None,
+                Duration::from_secs(600),
+            )
+            .await?;
+            Ok(())
+        })
+    }
+
     fn list_sessions<'a>(&'a self) -> BoxFuture<'a, Result<Vec<ColabAssignment>>> {
         Box::pin(async move {
             let status = self.auth_status().await;
@@ -473,6 +497,11 @@ pub struct MockState {
     pub step_delay: Duration,
     pub bash_outputs: std::collections::VecDeque<Result<String>>,
     pub recorded_bash: Vec<(String, Option<Duration>)>,
+    pub recorded_uploads: Vec<(PathBuf, String)>,
+    pub recorded_downloads: Vec<(String, PathBuf)>,
+    pub call_log: Vec<String>,
+    pub download_fixtures: HashMap<String, Vec<u8>>,
+    pub download_error: Option<String>,
 }
 
 impl Default for MockState {
@@ -487,6 +516,11 @@ impl Default for MockState {
             step_delay: Duration::from_millis(10),
             bash_outputs: std::collections::VecDeque::new(),
             recorded_bash: Vec::new(),
+            recorded_uploads: Vec::new(),
+            recorded_downloads: Vec::new(),
+            call_log: Vec::new(),
+            download_fixtures: HashMap::new(),
+            download_error: None,
         }
     }
 }
@@ -658,11 +692,24 @@ impl ColabClient for MockColabClient {
         Box::pin(async move {
             let mut st = self.state.lock().unwrap();
             st.recorded_bash.push((script.to_owned(), Some(timeout)));
+            if script.contains("/content/cm/start.sh") {
+                st.call_log.push("bash:start".to_owned());
+            } else if script.contains("/content/cm/install.sh") {
+                st.call_log.push("bash:install".to_owned());
+            } else if script.contains("userdata.tar.gz") {
+                st.call_log.push("bash:userdata".to_owned());
+            } else {
+                st.call_log.push("bash:other".to_owned());
+            }
             if let Some(next) = st.bash_outputs.pop_front() {
                 return next;
             }
             if script.contains("__CM_EXIT=") {
                 Ok("__CM_EXIT=0\n".to_owned())
+            } else if script.contains("__CM_RESTORE=ok") {
+                Ok("__CM_RESTORE=ok\n".to_owned())
+            } else if script.contains("__CM_BACKUP=") {
+                Ok("__CM_BACKUP=empty\n".to_owned())
             } else {
                 Ok("ok\n".to_owned())
             }
@@ -672,10 +719,45 @@ impl ColabClient for MockColabClient {
     fn upload_file<'a>(
         &'a self,
         _session_name: &'a str,
-        _local_path: &'a Path,
-        _remote_rel_path: &'a str,
+        local_path: &'a Path,
+        remote_rel_path: &'a str,
     ) -> BoxFuture<'a, Result<()>> {
-        Box::pin(async move { Ok(()) })
+        Box::pin(async move {
+            let mut st = self.state.lock().unwrap();
+            st.recorded_uploads
+                .push((local_path.to_path_buf(), remote_rel_path.to_owned()));
+            st.call_log.push(format!("upload:{remote_rel_path}"));
+            Ok(())
+        })
+    }
+
+    fn download_file<'a>(
+        &'a self,
+        _session_name: &'a str,
+        remote_rel_path: &'a str,
+        local_path: &'a Path,
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            let (bytes, err) = {
+                let mut st = self.state.lock().unwrap();
+                st.recorded_downloads
+                    .push((remote_rel_path.to_owned(), local_path.to_path_buf()));
+                st.call_log.push(format!("download:{remote_rel_path}"));
+                (
+                    st.download_fixtures.get(remote_rel_path).cloned(),
+                    st.download_error.clone(),
+                )
+            };
+            if let Some(msg) = err {
+                return Err(CmError::Colab(msg));
+            }
+            if let Some(parent) = local_path.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            let data = bytes.unwrap_or_else(|| vec![0x1f, 0x8b, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00]);
+            std::fs::write(local_path, data)?;
+            Ok(())
+        })
     }
 
     fn list_sessions<'a>(&'a self) -> BoxFuture<'a, Result<Vec<ColabAssignment>>> {

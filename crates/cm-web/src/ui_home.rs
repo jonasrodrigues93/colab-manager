@@ -258,6 +258,11 @@ async fn home_live(
                                     if let Some(ref last) = tv.last_used_label {
                                         "Last used " (last.clone()) "."
                                     }
+                                    if !tv.template.user_folders.is_empty() {
+                                        " "
+                                        (format_backup_label(tv.last_backup_at, tv.last_backup_bytes))
+                                        "."
+                                    }
                                 </span>
                                 <button
                                     type="button"
@@ -635,6 +640,12 @@ async fn active_machine_card(
                                 <span>"Turns itself off"</span>
                                 <span>(rule_label)</span>
                             </div>
+                            if !tv.template.user_folders.is_empty() {
+                                <div class="line">
+                                    <span>"Backup"</span>
+                                    <span>(format_backup_label(tv.last_backup_at, tv.last_backup_bytes))</span>
+                                </div>
+                            }
                             <div class="acts">
                                 if let Some(port) = tv.template.contract.local_port
                                     && tv.template.contract.service.as_str() == "comfyui"
@@ -766,10 +777,35 @@ async fn active_machine_card(
     })
 }
 
+pub fn format_backup_label(
+    last_backup_at: Option<chrono::DateTime<Utc>>,
+    last_backup_bytes: Option<u64>,
+) -> String {
+    match (last_backup_at, last_backup_bytes) {
+        (Some(at), Some(bytes)) => {
+            let secs = (Utc::now() - at).num_seconds().max(0);
+            let rel = if secs < 60 {
+                "just now".to_owned()
+            } else {
+                format!("{} ago", format_duration_secs(secs))
+            };
+            let size = if bytes >= 1024 * 1024 {
+                format!("{:.1} MiB", bytes as f64 / (1024.0 * 1024.0))
+            } else if bytes >= 1024 {
+                format!("{:.1} KiB", bytes as f64 / 1024.0)
+            } else {
+                format!("{bytes} B")
+            };
+            format!("Last backup: {rel} ({size})")
+        }
+        _ => "No backup yet".to_owned(),
+    }
+}
+
 #[procedure]
 pub async fn start_machine_proc(cx: &Cx, template_id: String) -> Result<Result<String, String>> {
     let mgr = context::<Arc<ManagerState>>(cx);
-    match mgr.start_template(&template_id, "You", None, 3600).await {
+    match mgr.start_template(&template_id, "You", None, 3600, false).await {
         Ok(_) => {
             let t = mgr.get_template(&template_id);
             let name = t.map(|x| x.name).unwrap_or(template_id);

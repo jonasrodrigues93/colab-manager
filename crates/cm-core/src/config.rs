@@ -6,6 +6,7 @@ pub struct AppPaths {
     pub config_dir: PathBuf,
     pub templates_dir: PathBuf,
     pub data_dir: PathBuf,
+    pub userdata_dir: PathBuf,
     pub db_path: PathBuf,
     pub logs_dir: PathBuf,
     pub colab_adc_file: PathBuf,
@@ -45,6 +46,7 @@ impl AppPaths {
 
         Self {
             templates_dir: config_dir.join("templates"),
+            userdata_dir: data_dir.join("userdata"),
             db_path: data_dir.join("state.db"),
             logs_dir: data_dir.join("logs"),
             colab_adc_file: config_dir.join("colab-adc.json"),
@@ -61,6 +63,7 @@ impl AppPaths {
         std::fs::create_dir_all(&self.config_dir)?;
         std::fs::create_dir_all(&self.templates_dir)?;
         std::fs::create_dir_all(&self.data_dir)?;
+        std::fs::create_dir_all(&self.userdata_dir)?;
         std::fs::create_dir_all(&self.logs_dir)?;
         Ok(())
     }
