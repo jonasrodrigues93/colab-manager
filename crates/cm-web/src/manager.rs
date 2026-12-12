@@ -8,7 +8,8 @@ use chrono::{DateTime, Utc};
 use cm_bridge::{BridgeManager, SshTunnel, check_http_health};
 use cm_colab::{AuthMode, AuthStatus, ColabClient, PendingOAuthLogin};
 use cm_core::budget::{
-    accrue_cost, check_start_allowed, forecast_hours, format_duration_secs, session_budget_exceeded,
+    accrue_cost, check_start_allowed, current_month_window, forecast_hours, format_duration_secs,
+    session_budget_exceeded,
 };
 use cm_core::secrets::{
     SecretInfo, delete_secret, format_secrets_env, get_secret, list_secrets, redact, set_secret,
@@ -210,6 +211,18 @@ impl ManagerState {
                 "min_balance_cu must be >= 0 and daily_limit_cu must be > 0".to_owned(),
             ));
         }
+        if let Some(m) = limits.monthly_limit_cu
+            && (!m.is_finite() || m <= 0.0)
+        {
+            return Err(CmError::Validation(
+                "monthly_limit_cu must be greater than 0".to_owned(),
+            ));
+        }
+        if !(1..=28).contains(&limits.month_start_day) {
+            return Err(CmError::Validation(
+                "month_start_day must be between 1 and 28".to_owned(),
+            ));
+        }
         self.db.set_spending_limits(limits)?;
         self.notify_ui();
         Ok(limits)
@@ -240,7 +253,8 @@ impl ManagerState {
         let limits = self.db.spending_limits()?;
         let latest_usage = self.db.latest_usage_sample()?;
         let today_spent_cu = self.db.spend_today_cu()?;
-        let month_spent_cu = self.db.spend_month_cu()?;
+        let (win_start, win_end) = current_month_window(now, limits.month_start_day);
+        let month_spent_cu = self.db.spend_between_cu(win_start, win_end)?;
 
         let mut live_rate_cu_h = 0.0;
         let mut template_views = Vec::with_capacity(templates.len());
@@ -315,6 +329,7 @@ impl ManagerState {
             live_rate_cu_h,
             today_spent_cu,
             month_spent_cu,
+            monthly_limit_cu: limits.monthly_limit_cu,
             forecast_hours,
             limits,
             watchdog,
@@ -324,12 +339,15 @@ impl ManagerState {
 
     pub fn history_snapshot(&self) -> Result<HistorySnapshot> {
         let templates = self.list_templates()?;
-        let month_spent_cu = self.db.spend_month_cu()?;
+        let limits = self.db.spending_limits()?;
+        let (win_start, win_end) = current_month_window(Utc::now(), limits.month_start_day);
+        let month_spent_cu = self.db.spend_between_cu(win_start, win_end)?;
         let daily_by_template = self.db.daily_spend_last_30_days()?;
-        let template_summaries = self.db.month_spend_by_template(&templates)?;
+        let template_summaries = self
+            .db
+            .month_spend_by_template(&templates, win_start, win_end)?;
         let usage_samples = self.db.recent_usage_samples(30)?;
         let events = self.db.recent_events(60)?;
-        let limits = self.db.spending_limits()?;
 
         Ok(HistorySnapshot {
             month_spent_cu,
@@ -364,8 +382,10 @@ impl ManagerState {
 
         let limits = self.db.spending_limits()?;
         let today_spent = self.db.spend_today_cu()?;
+        let (win_start, win_end) = current_month_window(Utc::now(), limits.month_start_day);
+        let month_spent = self.db.spend_between_cu(win_start, win_end)?;
         let balance = self.db.latest_usage_sample()?.map(|u| u.balance_cu);
-        check_start_allowed(balance, today_spent, limits)?;
+        check_start_allowed(balance, today_spent, month_spent, limits)?;
 
         let mut resolved_secrets: Vec<(String, String)> =
             Vec::with_capacity(template.secrets.len());
@@ -1312,6 +1332,8 @@ impl ManagerState {
             return;
         };
         let mut today_spent = self.db.spend_today_cu().unwrap_or(0.0);
+        let (win_start, win_end) = current_month_window(now, limits.month_start_day);
+        let mut month_spent = self.db.spend_between_cu(win_start, win_end).unwrap_or(0.0);
 
         for mut sess in sessions {
             if sess.state == SessionState::Stopping {
@@ -1320,13 +1342,16 @@ impl ManagerState {
             let delta_cu = accrue_cost(sess.gpu, elapsed_secs);
             sess.spent_cu += delta_cu;
             today_spent += delta_cu;
+            month_spent += delta_cu;
             let _ = self.db.update_session(&sess);
 
             let Ok(template) = self.get_template(&sess.template_id) else {
                 continue;
             };
 
-            if let Some(reason) = session_budget_exceeded(&sess, &template, today_spent, limits) {
+            if let Some(reason) =
+                session_budget_exceeded(&sess, &template, today_spent, month_spent, limits)
+            {
                 let _ = self
                     .stop_template(&template.id, &reason, EventKind::Auto)
                     .await;

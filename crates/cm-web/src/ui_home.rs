@@ -131,6 +131,7 @@ async fn home_live(
             let start_allowed = check_start_allowed(
                 snap.balance_cu,
                 snap.today_spent_cu,
+                snap.month_spent_cu,
                 snap.limits,
             );
 
@@ -199,6 +200,12 @@ async fn home_live(
                             " of your "
                             (format!("{:.0}", snap.limits.daily_limit_cu))
                             "-credit daily limit"
+                            " · "
+                            if let Some(m_lim) = snap.monthly_limit_cu {
+                                "This month: " (format!("{:.1}", snap.month_spent_cu)) " / " (format!("{m_lim:.0}")) " credits"
+                            } else {
+                                "This month: " (format!("{:.1}", snap.month_spent_cu)) " credits"
+                            }
                         </span>
                     </div>
 

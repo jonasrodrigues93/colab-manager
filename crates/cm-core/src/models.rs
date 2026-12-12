@@ -384,6 +384,14 @@ pub struct EventRecord {
 pub struct SpendingLimits {
     pub min_balance_cu: f64,
     pub daily_limit_cu: f64,
+    #[serde(default)]
+    pub monthly_limit_cu: Option<f64>,
+    #[serde(default = "default_month_start_day")]
+    pub month_start_day: u8,
+}
+
+fn default_month_start_day() -> u8 {
+    1
 }
 
 impl Default for SpendingLimits {
@@ -391,6 +399,8 @@ impl Default for SpendingLimits {
         Self {
             min_balance_cu: 20.0,
             daily_limit_cu: 15.0,
+            monthly_limit_cu: None,
+            month_start_day: 1,
         }
     }
 }
@@ -446,6 +456,8 @@ pub struct StatusSnapshot {
     pub live_rate_cu_h: f64,
     pub today_spent_cu: f64,
     pub month_spent_cu: f64,
+    #[serde(default)]
+    pub monthly_limit_cu: Option<f64>,
     pub forecast_hours: Option<f64>,
     pub limits: SpendingLimits,
     pub watchdog: WatchdogStatus,

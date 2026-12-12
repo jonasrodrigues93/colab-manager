@@ -115,12 +115,29 @@ impl Database {
             CREATE TABLE IF NOT EXISTS settings (
                 id INTEGER PRIMARY KEY CHECK (id = 1),
                 min_balance_cu REAL NOT NULL,
-                daily_limit_cu REAL NOT NULL
+                daily_limit_cu REAL NOT NULL,
+                monthly_limit_cu REAL NULL,
+                month_start_day INTEGER NOT NULL DEFAULT 1
             );
             INSERT OR IGNORE INTO settings (id, min_balance_cu, daily_limit_cu)
             VALUES (1, 20.0, 15.0);
             ",
         )?;
+
+        {
+            let mut stmt = conn.prepare("PRAGMA table_info(settings)")?;
+            let cols: Vec<String> = stmt
+                .query_map([], |row| row.get::<_, String>(1))?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            if !cols.iter().any(|c| c == "monthly_limit_cu") {
+                conn.execute_batch("ALTER TABLE settings ADD COLUMN monthly_limit_cu REAL NULL;")?;
+            }
+            if !cols.iter().any(|c| c == "month_start_day") {
+                conn.execute_batch(
+                    "ALTER TABLE settings ADD COLUMN month_start_day INTEGER NOT NULL DEFAULT 1;",
+                )?;
+            }
+        }
 
         for table in ["sessions", "setup_phases", "leases", "events"] {
             let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
@@ -481,12 +498,15 @@ impl Database {
         let conn = self.conn.lock().unwrap();
         let limits = conn
             .query_row(
-                "SELECT min_balance_cu, daily_limit_cu FROM settings WHERE id = 1",
+                "SELECT min_balance_cu, daily_limit_cu, monthly_limit_cu, month_start_day FROM settings WHERE id = 1",
                 [],
                 |row| {
+                    let day: i64 = row.get(3)?;
                     Ok(SpendingLimits {
                         min_balance_cu: row.get(0)?,
                         daily_limit_cu: row.get(1)?,
+                        monthly_limit_cu: row.get(2)?,
+                        month_start_day: day.clamp(1, 28) as u8,
                     })
                 },
             )
@@ -498,12 +518,19 @@ impl Database {
     pub fn set_spending_limits(&self, limits: SpendingLimits) -> Result<()> {
         let conn = self.conn.lock().unwrap();
         conn.execute(
-            "INSERT INTO settings (id, min_balance_cu, daily_limit_cu)
-             VALUES (1, ?1, ?2)
+            "INSERT INTO settings (id, min_balance_cu, daily_limit_cu, monthly_limit_cu, month_start_day)
+             VALUES (1, ?1, ?2, ?3, ?4)
              ON CONFLICT(id) DO UPDATE SET
                min_balance_cu = excluded.min_balance_cu,
-               daily_limit_cu = excluded.daily_limit_cu",
-            params![limits.min_balance_cu, limits.daily_limit_cu],
+               daily_limit_cu = excluded.daily_limit_cu,
+               monthly_limit_cu = excluded.monthly_limit_cu,
+               month_start_day = excluded.month_start_day",
+            params![
+                limits.min_balance_cu,
+                limits.daily_limit_cu,
+                limits.monthly_limit_cu,
+                i64::from(limits.month_start_day),
+            ],
         )?;
         Ok(())
     }
@@ -521,16 +548,22 @@ impl Database {
         Ok(total)
     }
 
-    pub fn spend_month_cu(&self) -> Result<f64> {
-        let month_prefix = Utc::now().format("%Y-%m").to_string();
+    pub fn spend_between_cu(&self, start: DateTime<Utc>, end: DateTime<Utc>) -> Result<f64> {
         let conn = self.conn.lock().unwrap();
-        let total: f64 = conn.query_row(
-            "SELECT COALESCE(SUM(spent_cu), 0.0)
-             FROM sessions
-             WHERE substr(started_at, 1, 7) = ?1",
-            params![month_prefix],
-            |row| row.get(0),
-        )?;
+        let mut stmt = conn.prepare("SELECT started_at, spent_cu FROM sessions")?;
+        let rows = stmt.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, f64>(1)?))
+        })?;
+        let mut total = 0.0;
+        for r in rows {
+            let (started_s, spent) = r?;
+            if let Ok(dt) = DateTime::parse_from_rfc3339(&started_s) {
+                let utc = dt.with_timezone(&Utc);
+                if utc >= start && utc < end {
+                    total += spent;
+                }
+            }
+        }
         Ok(total)
     }
 
@@ -563,26 +596,29 @@ impl Database {
     pub fn month_spend_by_template(
         &self,
         templates: &[Template],
+        start: DateTime<Utc>,
+        end: DateTime<Utc>,
     ) -> Result<Vec<TemplateSpendSummary>> {
-        let month_prefix = Utc::now().format("%Y-%m").to_string();
         let conn = self.conn.lock().unwrap();
-        let mut stmt = conn.prepare(
-            "SELECT template_id, COUNT(*), COALESCE(SUM(spent_cu), 0.0)
-             FROM sessions
-             WHERE substr(started_at, 1, 7) = ?1
-             GROUP BY template_id",
-        )?;
-        let rows = stmt.query_map(params![month_prefix], |row| {
+        let mut stmt = conn.prepare("SELECT template_id, started_at, spent_cu FROM sessions")?;
+        let rows = stmt.query_map([], |row| {
             Ok((
                 row.get::<_, String>(0)?,
-                row.get::<_, i64>(1)?.max(0) as u64,
+                row.get::<_, String>(1)?,
                 row.get::<_, f64>(2)?,
             ))
         })?;
         let mut map: HashMap<String, (u64, f64)> = HashMap::new();
         for r in rows {
-            let (id, count, spent) = r?;
-            map.insert(id, (count, spent));
+            let (id, started_s, spent) = r?;
+            if let Ok(dt) = DateTime::parse_from_rfc3339(&started_s) {
+                let utc = dt.with_timezone(&Utc);
+                if utc >= start && utc < end {
+                    let entry = map.entry(id).or_insert((0, 0.0));
+                    entry.0 += 1;
+                    entry.1 += spent;
+                }
+            }
         }
         let mut out: Vec<TemplateSpendSummary> = templates
             .iter()
@@ -655,11 +691,42 @@ mod tests {
         let limits = SpendingLimits {
             min_balance_cu: 25.0,
             daily_limit_cu: 18.0,
+            monthly_limit_cu: Some(120.0),
+            month_start_day: 15,
         };
         db.set_spending_limits(limits).unwrap();
         let loaded = db.spending_limits().unwrap();
         assert_eq!(loaded.min_balance_cu, 25.0);
         assert_eq!(loaded.daily_limit_cu, 18.0);
+        assert_eq!(loaded.monthly_limit_cu, Some(120.0));
+        assert_eq!(loaded.month_start_day, 15);
+    }
+
+    #[test]
+    fn migrates_settings_table_monthly_columns() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "
+            CREATE TABLE settings (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                min_balance_cu REAL NOT NULL,
+                daily_limit_cu REAL NOT NULL
+            );
+            INSERT INTO settings (id, min_balance_cu, daily_limit_cu) VALUES (1, 30.0, 12.0);
+            ",
+        )
+        .unwrap();
+
+        let db = Database {
+            conn: Arc::new(Mutex::new(conn)),
+        };
+        db.migrate().unwrap();
+
+        let loaded = db.spending_limits().unwrap();
+        assert_eq!(loaded.min_balance_cu, 30.0);
+        assert_eq!(loaded.daily_limit_cu, 12.0);
+        assert_eq!(loaded.monthly_limit_cu, None);
+        assert_eq!(loaded.month_start_day, 1);
     }
 
     #[test]

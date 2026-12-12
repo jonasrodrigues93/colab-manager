@@ -146,6 +146,8 @@ async fn web_pages_and_api_lifecycle() {
         .json(&SpendingLimits {
             min_balance_cu: 500.0,
             daily_limit_cu: 15.0,
+            monthly_limit_cu: None,
+            month_start_day: 1,
         })
         .send()
         .await
@@ -903,6 +905,76 @@ async fn secrets_validation_injection_and_redaction() {
         .await
         .unwrap();
     assert_eq!(del_resp.status(), 204);
+
+    handle.abort();
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[tokio::test]
+async fn monthly_budget_blocks_start_and_stops_running_session() {
+    let mock = MockColabClient::default();
+    let (root, base_url, state, handle) = spawn_test_server(mock).await;
+    let client = reqwest::Client::new();
+
+    // Start workbench and let it become Ready
+    assert_eq!(
+        client
+            .post(format!("{base_url}/api/v1/sessions/workbench/up"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    for _ in 0..40 {
+        if state
+            .db
+            .active_sessions()
+            .unwrap()
+            .iter()
+            .any(|s| s.template_id == "workbench" && s.state == SessionState::Ready)
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    // Set monthly limit = 1.0, and simulate session spending 1.0 CU (below workbench's 2.0 session limit)
+    let lim_resp = client
+        .put(format!("{base_url}/api/v1/limits"))
+        .json(&SpendingLimits {
+            min_balance_cu: 10.0,
+            daily_limit_cu: 500.0,
+            monthly_limit_cu: Some(1.0),
+            month_start_day: 1,
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(lim_resp.status(), 200);
+
+    let mut sess = state.db.active_sessions().unwrap().into_iter().next().unwrap();
+    sess.spent_cu = 1.0;
+    state.db.update_session(&sess).unwrap();
+
+    // Supervisor tick stops it with monthly limit message
+    state.supervisor_tick().await;
+    assert!(state.db.active_sessions().unwrap().is_empty());
+    let events = state.db.recent_events(10).unwrap();
+    assert!(
+        events
+            .iter()
+            .any(|e| e.detail.contains("Reached your 1-credit monthly limit")),
+        "expected monthly stop event, got: {events:?}"
+    );
+
+    // Subsequent start is blocked with 402
+    let blocked = client
+        .post(format!("{base_url}/api/v1/sessions/workbench/up"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(blocked.status(), 402);
 
     handle.abort();
     let _ = std::fs::remove_dir_all(root);

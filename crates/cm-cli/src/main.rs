@@ -282,6 +282,12 @@ enum LimitsAction {
         min_balance: Option<f64>,
         #[arg(long)]
         daily_limit: Option<f64>,
+        /// Monthly credit limit (e.g. 100 or "off")
+        #[arg(long)]
+        monthly: Option<String>,
+        /// Day of month when billing cycle starts (1..=28)
+        #[arg(long)]
+        month_start_day: Option<u8>,
     },
 }
 
@@ -1154,9 +1160,13 @@ async fn run(cli: Cli) -> Result<u8, CliFailure> {
                 if cli.json {
                     print_json(&lim);
                 } else {
+                    let monthly_str = lim
+                        .monthly_limit_cu
+                        .map(|m| format!("{m:.1}"))
+                        .unwrap_or_else(|| "off".to_owned());
                     println!(
-                        "min_balance_cu={:.1}, daily_limit_cu={:.1}",
-                        lim.min_balance_cu, lim.daily_limit_cu
+                        "min_balance_cu={:.1}, daily_limit_cu={:.1}, monthly_limit_cu={}, month_start_day={}",
+                        lim.min_balance_cu, lim.daily_limit_cu, monthly_str, lim.month_start_day
                     );
                 }
                 Ok(EXIT_OK)
@@ -1164,6 +1174,8 @@ async fn run(cli: Cli) -> Result<u8, CliFailure> {
             LimitsAction::Set {
                 min_balance,
                 daily_limit,
+                monthly,
+                month_start_day,
             } => {
                 let cur: SpendingLimits = decode_response(
                     http.get(format!("{base_url}/api/v1/limits"))
@@ -1172,9 +1184,31 @@ async fn run(cli: Cli) -> Result<u8, CliFailure> {
                         .map_err(|e| CliFailure::runtime(e.to_string()))?,
                 )
                 .await?;
+                let monthly_limit_cu = match monthly {
+                    None => cur.monthly_limit_cu,
+                    Some(ref s) if s.trim().eq_ignore_ascii_case("off") => None,
+                    Some(ref s) => {
+                        let val: f64 = s.trim().parse().map_err(|_| {
+                            CliFailure::usage(format!(
+                                "invalid --monthly value '{s}': expected a positive number or 'off'"
+                            ))
+                        })?;
+                        if val <= 0.0 {
+                            return Err(CliFailure::usage("--monthly must be greater than 0"));
+                        }
+                        Some(val)
+                    }
+                };
+                if let Some(d) = month_start_day
+                    && !(1..=28).contains(&d)
+                {
+                    return Err(CliFailure::usage("--month-start-day must be between 1 and 28"));
+                }
                 let updated = SpendingLimits {
                     min_balance_cu: min_balance.unwrap_or(cur.min_balance_cu),
                     daily_limit_cu: daily_limit.unwrap_or(cur.daily_limit_cu),
+                    monthly_limit_cu,
+                    month_start_day: month_start_day.unwrap_or(cur.month_start_day),
                 };
                 let resp = http
                     .put(format!("{base_url}/api/v1/limits"))
@@ -1186,9 +1220,16 @@ async fn run(cli: Cli) -> Result<u8, CliFailure> {
                 if cli.json {
                     print_json(&saved);
                 } else {
+                    let monthly_str = saved
+                        .monthly_limit_cu
+                        .map(|m| format!("{m:.1}"))
+                        .unwrap_or_else(|| "off".to_owned());
                     println!(
-                        "saved limits: min_balance_cu={:.1}, daily_limit_cu={:.1}",
-                        saved.min_balance_cu, saved.daily_limit_cu
+                        "saved limits: min_balance_cu={:.1}, daily_limit_cu={:.1}, monthly_limit_cu={}, month_start_day={}",
+                        saved.min_balance_cu,
+                        saved.daily_limit_cu,
+                        monthly_str,
+                        saved.month_start_day
                     );
                 }
                 Ok(EXIT_OK)
