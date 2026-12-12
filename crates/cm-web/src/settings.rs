@@ -15,9 +15,9 @@ fn format_secrets_rows(mgr: &ManagerState) -> Vec<(String, String)> {
         .into_iter()
         .map(|sec| {
             let used_label = if sec.used_by.is_empty() {
-                "unused".to_owned()
+                "Not assigned to any template".to_owned()
             } else {
-                format!("used by: {}", sec.used_by.join(", "))
+                format!("Used by {}", sec.used_by.join(", "))
             };
             (sec.name, used_label)
         })
@@ -58,6 +58,7 @@ pub async fn page(cx: &Cx) -> Result<impl View> {
 
             <div class="sec" style="margin-top:34px"><h2>"Spending limits"</h2></div>
             <div class="card limits">
+                <p class="sec-sub">"Guardrails applied globally before starting or continuing any Colab runtime."</p>
                 <label class="lim">
                     "Don't start anything when fewer than "
                     <input
@@ -104,10 +105,10 @@ pub async fn page(cx: &Cx) -> Result<impl View> {
                     >
                     " of the month (1..28)"
                 </label>
-                <div style="padding-top:12px">
+                <div class="save">
                     <button
                         type="button"
-                        class="btn soft small"
+                        class="btn"
                         @click=$(async |_e| {
                             let res = save_limits_proc(
                                 min_bal_str.get(),
@@ -124,28 +125,28 @@ pub async fn page(cx: &Cx) -> Result<impl View> {
                     >
                         "Save limits"
                     </button>
+                    <span class="state">"Applies immediately to dashboard and CLI."</span>
                 </div>
             </div>
 
             <div class="sec"><h2>"Secrets"</h2></div>
             <div class="card limits">
-                <p class="muted" style="margin-bottom:12px">
-                    "Stored in your OS keyring, injected into install.sh and start.sh via /content/cm/secrets.env (mode 0600), and redacted from logs. Select which secrets each template receives in Templates."
+                <p class="sec-sub">
+                    "Stored in your OS keyring, injected into install.sh and start.sh via /content/cm/secrets.env (mode 0600), and redacted from logs."
                 </p>
                 if current_secrets.is_empty() {
-                    <p class="muted" style="margin-bottom:12px">"No secrets stored in the OS keyring yet."</p>
+                    <div class="empty" style="padding:14px 0 18px">"No secrets stored in the OS keyring yet."</div>
                 } else {
-                    <div style="display:grid;gap:8px;margin-bottom:14px">
+                    <div class="secrets-list">
                         #[key(sec.0)]
                         for sec in &current_secrets {
                             let sname = sec.0.clone();
                             let used_label = sec.1.clone();
-                            <div style="display:flex;align-items:center;justify-content:space-between;gap:12px">
-                                <span>
-                                    <code>(sname.clone())</code>
-                                    " "
+                            <div class="secret-row">
+                                <div class="secret-meta">
+                                    <span class="secret-key">(sname.clone())</span>
                                     <small class="muted">(used_label)</small>
-                                </span>
+                                </div>
                                 <button
                                     type="button"
                                     class="btn quiet-danger small"
@@ -159,36 +160,44 @@ pub async fn page(cx: &Cx) -> Result<impl View> {
                                         }
                                     })
                                 >
-                                    "Delete"
+                                    "Remove"
                                 </button>
                             </div>
                         }
                     </div>
                 }
-                <div class="row" style="align-items:flex-end;gap:10px">
-                    <div class="f">
-                        <label for="sec-name">"Secret name"</label>
-                        <input
-                            class="input"
-                            id="sec-name"
-                            placeholder="HF_TOKEN"
-                            :value=$(sec_name_str.get())
-                            @input=$(|e: Event| sec_name_str.set(e.target.value))
-                        >
+
+                <div class="group" style="margin-top:8px">
+                    <h3>"Add or update secret"</h3>
+                    <p>"Names must use uppercase letters, digits, and underscores (for example HF_TOKEN)."</p>
+                    <div class="row">
+                        <div class="f">
+                            <label for="sec-name">"Secret name"</label>
+                            <input
+                                class="input"
+                                id="sec-name"
+                                placeholder="HF_TOKEN"
+                                :value=$(sec_name_str.get())
+                                @input=$(|e: Event| sec_name_str.set(e.target.value))
+                            >
+                        </div>
+                        <div class="f">
+                            <label for="sec-val">"Value"</label>
+                            <input
+                                class="input"
+                                id="sec-val"
+                                type="password"
+                                placeholder="Paste secret value"
+                                :value=$(sec_val_str.get())
+                                @input=$(|e: Event| sec_val_str.set(e.target.value))
+                            >
+                        </div>
                     </div>
-                    <div class="f">
-                        <label for="sec-val">"Value"</label>
-                        <input
-                            class="input"
-                            id="sec-val"
-                            type="password"
-                            :value=$(sec_val_str.get())
-                            @input=$(|e: Event| sec_val_str.set(e.target.value))
-                        >
-                    </div>
+                </div>
+                <div class="save" style="margin-top:4px">
                     <button
                         type="button"
-                        class="btn soft small"
+                        class="btn"
                         @click=$(async |_e| {
                             let res = save_secret_proc(sec_name_str.get(), sec_val_str.get()).await;
                             if res.is_ok() {
@@ -203,6 +212,7 @@ pub async fn page(cx: &Cx) -> Result<impl View> {
                     >
                         "Save secret"
                     </button>
+                    <span class="state">"Assign secrets to templates on the Templates tab."</span>
                 </div>
             </div>
         </section>

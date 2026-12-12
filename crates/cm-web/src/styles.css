@@ -152,6 +152,7 @@ main { max-width: 860px; margin: 0 auto; padding: 18px 24px 80px; }
 .input { width: 100%; max-width: 420px; padding: 10px 14px; border: 1.5px solid var(--line-2); border-radius: 12px; background: var(--surface); }
 .input:focus { outline: none; border-color: var(--ink-2); }
 .input.short { width: 110px; }
+select.input { appearance: none; padding-right: 36px; background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='16' height='16' viewBox='0 0 24 24' fill='none' stroke='%238A8077' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M6 9l6 6 6-6'/%3E%3C/svg%3E"); background-repeat: no-repeat; background-position: right 12px center; }
 .row { display: flex; flex-wrap: wrap; gap: 12px 16px; }
 .row .f { flex: 1 1 180px; }
 .power { display: grid; grid-template-columns: repeat(auto-fill, minmax(140px, 1fr)); gap: 8px; }
@@ -214,9 +215,15 @@ input[type="checkbox"], input[type="radio"] { accent-color: var(--ink); width: 1
 .ev .who.auto { background: var(--warm-bg); color: var(--warm-text); }
 .ev .who.err { background: #F6DEDA; color: var(--red); }
 .ev-day { color: var(--muted); font-size: 13px; font-weight: 600; padding: 14px 0 2px; }
-.limits { padding: 22px 24px; }
-.limits .lim { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; padding: 10px 0; color: var(--ink-2); }
+.limits { padding: 24px 28px; }
+.limits .lim { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; padding: 12px 0; color: var(--ink-2); }
 .limits .lim + .lim { border-top: 1px solid var(--line); }
+.limits .sec-sub { color: var(--muted); font-size: 14px; margin-bottom: 16px; }
+.secrets-list { margin-bottom: 18px; }
+.secret-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 12px 0; border-top: 1px solid var(--line); }
+.secret-row:first-child { border-top: 0; }
+.secret-meta { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; min-width: 0; }
+.secret-key { font: 600 13.5px/1.4 ui-monospace, Menlo, monospace; background: var(--bg); color: var(--ink); padding: 4px 10px; border-radius: 9px; }
 
 /* ---------- Modal & toast ---------- */
 .modal-backdrop { position: fixed; inset: 0; background: rgba(42, 38, 34, .3); backdrop-filter: blur(2px); display: grid; place-items: center; padding: 1rem; z-index: 40; }

@@ -94,7 +94,7 @@ async fn root_layout(cx: &Cx, slot: Slot<'_>) -> Result<impl View> {
                     href="https://fonts.googleapis.com/css2?family=Figtree:wght@400..700&display=swap"
                     rel="stylesheet"
                 >
-                <link rel="stylesheet" href=(href!(app_css))>
+                <link rel="stylesheet" href="/app.css?v=2">
                 <script defer="" src=(href!(app_js))></script>
                 topcoat::runtime::script()
             </head>

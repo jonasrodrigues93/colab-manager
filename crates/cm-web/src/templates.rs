@@ -939,7 +939,7 @@ async fn secrets_picker(
 
     Ok(view! {
         if available.is_empty() {
-            <p class="hint">"No secrets configured yet. Add secrets in History -> Secrets or via `cm secret set NAME`."</p>
+            <p class="hint">"No secrets configured yet. Add secrets in Settings or via `cm secret set NAME`."</p>
         } else {
             <div class="checks">
                 #[key(sec)]
