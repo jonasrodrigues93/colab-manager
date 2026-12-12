@@ -37,6 +37,17 @@ struct HomeViewArgs {
     tech: String,
     modal: PodModal,
     delete_pod: String,
+    /// Host for links to pod ports (see `pod_link_host`).
+    pod_host: String,
+}
+
+/// Per-card UI state of an active pod card.
+#[record]
+#[derive(Clone)]
+struct CardState {
+    open: bool,
+    tech_open: bool,
+    pod_host: String,
 }
 
 #[component]
@@ -45,7 +56,9 @@ pub async fn home_page(
     initial_deploy_open: bool,
     initial_pick: String,
     initial_open_pod: String,
+    pod_host: String,
 ) -> Result<impl View> {
+    let pod_host = signal(cx, || pod_host);
     let open_card = signal(cx, || initial_open_pod);
     let tech_card = signal(cx, String::new);
     let modal = signal(cx, || PodModal {
@@ -70,6 +83,7 @@ pub async fn home_page(
                 tech: tech_card.get(),
                 modal: modal.get(),
                 delete_pod: delete_pod.get(),
+                pod_host: pod_host.get(),
             }),
             open_card: open_card,
             tech_card: tech_card,
@@ -130,6 +144,7 @@ async fn home_live(
 ) -> Result<impl View> {
     let cur_open = args.open;
     let cur_tech = args.tech;
+    let args_pod_host = args.pod_host;
     let cur_modal = args.modal;
     let del_pod_id = args.delete_pod;
     let mgr = context::<Arc<ManagerState>>(cx).clone();
@@ -520,8 +535,11 @@ async fn home_live(
                                         for pv in &active_pods {
                                             active_pod_card(
                                                 pv: pv.clone(),
-                                                is_open: cur_open == pv.pod.id,
-                                                is_tech_open: cur_tech == pv.pod.id,
+                                                card: CardState {
+                                                    open: cur_open == pv.pod.id,
+                                                    tech_open: cur_tech == pv.pod.id,
+                                                    pod_host: args_pod_host.clone(),
+                                                },
                                                 open_card: open_card.clone(),
                                                 tech_card: tech_card.clone(),
                                                 toast: toast.clone(),
@@ -1173,12 +1191,14 @@ async fn auth_card(cx: &Cx, toast: Signal<Option<String>>) -> Result<impl View> 
 async fn active_pod_card(
     cx: &Cx,
     pv: PodView,
-    is_open: bool,
-    is_tech_open: bool,
+    card: CardState,
     open_card: Signal<String>,
     tech_card: Signal<String>,
     toast: Signal<Option<String>>,
 ) -> Result<impl View> {
+    let is_open = card.open;
+    let is_tech_open = card.tech_open;
+    let pod_host = card.pod_host;
     let sess = pv.active_session.clone().unwrap();
     let pid = pv.pod.id.clone();
     let tid = pv.template.id.clone();
@@ -1296,8 +1316,8 @@ async fn active_pod_card(
                         <div class="m-kv">
                             <span>"Open at"</span>
                             if let Some(port) = local_port {
-                                let addr = format!("localhost:{port}");
-                                let copied_msg = format!("Copied localhost:{port}");
+                                let addr = format!("{pod_host}:{port}");
+                                let copied_msg = format!("Copied {pod_host}:{port}");
                                 <span class="inline-act">
                                     <button
                                         type="button"
@@ -1307,7 +1327,7 @@ async fn active_pod_card(
                                             toast.set(Some(copied_msg.clone()));
                                         })
                                     >
-                                        "localhost:" (port)
+                                        (pod_host.clone()) ":" (port)
                                     </button>
                                 </span>
                             } else {
@@ -1327,7 +1347,7 @@ async fn active_pod_card(
                         if let Some(port) = local_port
                             && pv.template.contract.service.as_str() == "comfyui"
                         {
-                            let url = format!("http://localhost:{port}");
+                            let url = format!("http://{pod_host}:{port}");
                             <a class="btn small" href=(url) target="_blank" rel="noreferrer">
                                 "Open"
                             </a>
@@ -1434,7 +1454,7 @@ async fn active_pod_card(
                         if let Some(port) = local_port {
                             <span class="muted" style="font-size:13px">
                                 "Will be at "
-                                <span class="mini-copy">"localhost:" (port)</span>
+                                <span class="mini-copy">(pod_host.clone()) ":" (port)</span>
                             </span>
                         }
                         let pid_cancel = pid.clone();

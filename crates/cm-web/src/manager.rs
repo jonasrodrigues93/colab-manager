@@ -1073,55 +1073,26 @@ impl ManagerState {
                     &pod_id,
                     format!("opening tunnel localhost:{local_port} -> VM :{vm_port}"),
                 );
-                let (auth_flags, env_vars) = self.colab.colab_cli_auth_env();
-                let tunnel = match self
+                let opened = match self
                     .paths
                     .create_session_ssh_key(&session.colab_session_name)
                 {
                     Ok(key) => {
-                        SshTunnel::start(
-                            self.colab.colab_bin(),
-                            &auth_flags,
-                            &env_vars,
+                        self.open_tunnel_and_bridge(
+                            &pod_id,
                             &session.colab_session_name,
+                            local_port,
                             vm_port,
                             &key,
-                            &self.paths.ssh_control_path(&session.colab_session_name),
                         )
                         .await
                     }
                     Err(e) => Err(e),
                 };
-                match tunnel {
-                    Ok(tunnel) => {
-                        let upstream = tunnel.upstream_addr();
-                        self.tunnels
-                            .lock()
-                            .unwrap()
-                            .insert(pod_id.clone(), tunnel);
-                        let state_cb = Arc::clone(&self);
-                        let cb = Arc::new(move |pid: &str, note: &str| {
-                            state_cb.record_bridge_activity(pid, note);
-                        });
-                        if let Err(e) = self
-                            .bridges
-                            .start_bridge(pod_id.clone(), local_port, upstream, cb)
-                            .await
-                        {
-                            self.fail_session(
-                                &mut session,
-                                &template,
-                                format!("bridge error: {e}"),
-                            )
-                            .await;
-                            return;
-                        }
-                    }
-                    Err(e) => {
-                        self.fail_session(&mut session, &template, format!("tunnel failed: {e}"))
-                            .await;
-                        return;
-                    }
+                if let Err(e) = opened {
+                    self.fail_session(&mut session, &template, format!("tunnel failed: {e}"))
+                        .await;
+                    return;
                 }
             }
 
@@ -1167,7 +1138,7 @@ impl ManagerState {
 
         let ready_secs = (now - session.started_at).num_seconds();
         let detail = effective_local_port
-            .map(|p| format!("Open it at localhost:{p}."))
+            .map(|p| format!("Open it at 127.0.0.1:{p}."))
             .unwrap_or_else(|| format!("Took {}.", format_duration_secs(ready_secs)));
         let _ = self.db.record_event(
             EventKind::System,
@@ -1550,6 +1521,94 @@ impl ManagerState {
                 "restore failed: {e}. Retry with --no-restore to start without your files."
             ))
         })
+    }
+
+    /// Open the SSH tunnel to the VM port and the local bridge on
+    /// `local_port` for a pod, using the session's key.
+    async fn open_tunnel_and_bridge(
+        self: &Arc<Self>,
+        pod_id: &str,
+        colab_session_name: &str,
+        local_port: u16,
+        vm_port: u16,
+        key: &Path,
+    ) -> Result<()> {
+        let (auth_flags, env_vars) = self.colab.colab_cli_auth_env();
+        let tunnel = SshTunnel::start(
+            self.colab.colab_bin(),
+            &auth_flags,
+            &env_vars,
+            colab_session_name,
+            vm_port,
+            key,
+            &self.paths.ssh_control_path(colab_session_name),
+        )
+        .await?;
+        let upstream = tunnel.upstream_addr();
+        self.tunnels
+            .lock()
+            .unwrap()
+            .insert(pod_id.to_owned(), tunnel);
+        let state_cb = Arc::clone(self);
+        let cb = Arc::new(move |pid: &str, note: &str| {
+            state_cb.record_bridge_activity(pid, note);
+        });
+        self.bridges
+            .start_bridge(pod_id.to_owned(), local_port, upstream, cb)
+            .await
+            .map_err(|e| CmError::Bridge(format!("bridge error: {e}")))
+    }
+
+    /// After a daemon restart, reopen tunnels and bridges of pods that are
+    /// still ready on Colab (they were children of the previous daemon).
+    pub async fn reattach_active_tunnels(self: &Arc<Self>) {
+        if !self.enable_tunnels {
+            return;
+        }
+        let Ok(sessions) = self.db.active_sessions() else {
+            return;
+        };
+        for sess in sessions {
+            if !matches!(sess.state, SessionState::Ready | SessionState::Idle) {
+                continue;
+            }
+            let (Ok(pod), Ok(template)) =
+                (self.get_pod(&sess.pod_id), self.get_template(&sess.template_id))
+            else {
+                continue;
+            };
+            let (Some(local_port), Some(vm_port)) = (
+                pod.local_port.or(template.contract.local_port),
+                template.contract.vm_port,
+            ) else {
+                continue;
+            };
+            let key = self.paths.ssh_key_path(&sess.colab_session_name);
+            if !key.exists() {
+                self.append_log(
+                    &sess.pod_id,
+                    "cannot reopen tunnel after restart: session SSH key is missing",
+                );
+                continue;
+            }
+            self.append_log(
+                &sess.pod_id,
+                format!("reopening tunnel 127.0.0.1:{local_port} -> VM :{vm_port} after restart"),
+            );
+            if let Err(e) = self
+                .open_tunnel_and_bridge(
+                    &sess.pod_id,
+                    &sess.colab_session_name,
+                    local_port,
+                    vm_port,
+                    &key,
+                )
+                .await
+            {
+                self.append_log(&sess.pod_id, format!("ERROR: could not reopen tunnel: {e}"));
+            }
+        }
+        self.notify_ui();
     }
 
     async fn fail_session(&self, session: &mut SessionRecord, template: &Template, reason: String) {
@@ -2094,6 +2153,11 @@ fn remove_stale_ssh_keys(paths: &AppPaths, db: &Database) {
 }
 
 pub fn spawn_background_loops(state: Arc<ManagerState>) {
+    let s0 = Arc::clone(&state);
+    tokio::spawn(async move {
+        s0.reattach_active_tunnels().await;
+    });
+
     let s1 = Arc::clone(&state);
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(Duration::from_secs(SUPERVISOR_TICK_SECS));

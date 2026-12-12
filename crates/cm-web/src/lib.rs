@@ -207,13 +207,59 @@ pub async fn page(cx: &Cx) -> Result<impl View> {
         .and_then(|q| q.pick.clone())
         .unwrap_or_default();
     let open_pod = query.and_then(|q| q.pod.clone()).unwrap_or_default();
+    let host = pod_link_host(
+        topcoat::router::request::headers(cx)
+            .get("host")
+            .and_then(|v| v.to_str().ok()),
+    );
     Ok(view! {
         home_page(
             initial_deploy_open: deploy_open,
             initial_pick: pick,
             initial_open_pod: open_pod,
+            pod_host: host,
         )
     })
+}
+
+/// Host for links to pod ports: the one the browser used to reach this page
+/// (so it also works when the manager runs on another machine, e.g. a NAS),
+/// without its port. `localhost` becomes `127.0.0.1` because bridges listen
+/// on IPv4 and browsers may resolve `localhost` to `::1`.
+pub fn pod_link_host(host_header: Option<&str>) -> String {
+    let raw = host_header.map(str::trim).unwrap_or_default();
+    let host = if let Some(rest) = raw.strip_prefix('[') {
+        // IPv6 literal: "[addr]:port"
+        rest.split(']')
+            .next()
+            .map(|a| format!("[{a}]"))
+            .unwrap_or_default()
+    } else {
+        match raw.rsplit_once(':') {
+            Some((h, port)) if port.chars().all(|c| c.is_ascii_digit()) => h.to_owned(),
+            _ => raw.to_owned(),
+        }
+    };
+    match host.as_str() {
+        "" | "localhost" | "[::1]" => "127.0.0.1".to_owned(),
+        _ => host,
+    }
+}
+
+#[cfg(test)]
+mod pod_link_host_tests {
+    use super::pod_link_host;
+
+    #[test]
+    fn derives_link_host_from_request_host() {
+        assert_eq!(pod_link_host(Some("127.0.0.1:3840")), "127.0.0.1");
+        assert_eq!(pod_link_host(Some("localhost:3840")), "127.0.0.1");
+        assert_eq!(pod_link_host(Some("[::1]:3840")), "127.0.0.1");
+        assert_eq!(pod_link_host(Some("nas.lan:3840")), "nas.lan");
+        assert_eq!(pod_link_host(Some("192.168.1.20")), "192.168.1.20");
+        assert_eq!(pod_link_host(Some("[fd00::5]:3840")), "[fd00::5]");
+        assert_eq!(pod_link_host(None), "127.0.0.1");
+    }
 }
 
 struct CssResponse(&'static str);

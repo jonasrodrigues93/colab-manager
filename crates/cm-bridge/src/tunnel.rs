@@ -36,6 +36,10 @@ impl SshTunnel {
         }
         parts.push("ssh".to_owned());
         parts.push("--proxy-mode".to_owned());
+        // The tunnel is the only SSH client of the runtime (`cm ssh` goes
+        // through its control socket): drop any stale session Colab still
+        // holds, e.g. from a daemon that was restarted.
+        parts.push("--force".to_owned());
         parts.push("-i".to_owned());
         parts.push(shell_quote(&identity_pub.to_string_lossy()));
         parts.push("-s".to_owned());
@@ -85,6 +89,19 @@ impl SshTunnel {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
+        // kill_on_drop does not run when the daemon process exits: have the
+        // kernel stop ssh when its parent dies, so no orphan keeps the
+        // runtime's single SSH slot.
+        #[cfg(target_os = "linux")]
+        // SAFETY: prctl is async-signal-safe and touches no Rust state.
+        unsafe {
+            cmd.pre_exec(|| {
+                if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM) == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
 
         let mut child = cmd
             .spawn()

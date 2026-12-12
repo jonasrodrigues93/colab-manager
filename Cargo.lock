@@ -518,6 +518,7 @@ name = "cm-bridge"
 version = "0.1.0"
 dependencies = [
  "cm-core",
+ "libc",
  "reqwest",
  "tokio",
  "tracing",
