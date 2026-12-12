@@ -1,4 +1,4 @@
-use std::io::{IsTerminal, Read};
+use std::io::{IsTerminal, Read, Write};
 use std::process::{ExitCode, Stdio};
 use std::time::{Duration, Instant};
 
@@ -73,6 +73,16 @@ enum Commands {
     /// Back up a running template's user folders
     Backup {
         template: String,
+    },
+    /// Attach to a template for external supervisors (e.g. llama-swap)
+    Attach {
+        template: String,
+        /// Stop the VM on exit if no other leases remain
+        #[arg(long)]
+        down_on_exit: bool,
+        /// Lease TTL in seconds (renewed every ttl/3 seconds)
+        #[arg(long, default_value_t = 120)]
+        ttl: u64,
     },
     /// Download a file or directory from a running template VM
     Pull {
@@ -493,6 +503,12 @@ async fn run(cli: Cli) -> Result<u8, CliFailure> {
             }
             Ok(EXIT_OK)
         }
+
+        Commands::Attach {
+            template,
+            down_on_exit,
+            ttl,
+        } => run_attach(&http, &base_url, &paths, &template, down_on_exit, ttl).await,
 
         Commands::Pull {
             template,
@@ -1560,4 +1576,231 @@ fn print_template_status(tv: &TemplateView) {
 
 fn print_json<T: serde::Serialize>(v: &T) {
     println!("{}", serde_json::to_string_pretty(v).unwrap_or_default());
+}
+
+struct TermSignals {
+    #[cfg(unix)]
+    sigterm: tokio::signal::unix::Signal,
+    #[cfg(unix)]
+    sigint: tokio::signal::unix::Signal,
+}
+
+impl TermSignals {
+    fn new() -> Result<Self, CliFailure> {
+        #[cfg(unix)]
+        {
+            let sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+                .map_err(|e| CliFailure::runtime(e.to_string()))?;
+            let sigint = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())
+                .map_err(|e| CliFailure::runtime(e.to_string()))?;
+            Ok(Self { sigterm, sigint })
+        }
+        #[cfg(not(unix))]
+        Ok(Self {})
+    }
+
+    async fn wait(&mut self) {
+        #[cfg(unix)]
+        {
+            tokio::select! {
+                _ = self.sigterm.recv() => {}
+                _ = self.sigint.recv() => {}
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = tokio::signal::ctrl_c().await;
+        }
+    }
+}
+
+async fn run_attach(
+    http: &Client,
+    base_url: &str,
+    paths: &AppPaths,
+    template: &str,
+    down_on_exit: bool,
+    ttl: u64,
+) -> Result<u8, CliFailure> {
+    if ttl == 0 {
+        return Err(CliFailure::usage("--ttl must be at least 1 second"));
+    }
+    ensure_daemon_running(http, base_url, paths).await?;
+    let mut signals = TermSignals::new()?;
+
+    let up_resp = http
+        .post(format!("{base_url}/api/v1/sessions/{template}/up"))
+        .json(&json!({ "initiator": "attach" }))
+        .send()
+        .await
+        .map_err(|e| CliFailure::runtime(e.to_string()))?;
+    if up_resp.status() != StatusCode::CONFLICT {
+        let _: SessionRecord = decode_response(up_resp).await?;
+    }
+
+    let (session_id, endpoint_opt) = loop {
+        let snap = fetch_status(http, base_url).await?;
+        let tv = snap
+            .templates
+            .into_iter()
+            .find(|t| t.template.id == template)
+            .ok_or_else(|| CliFailure::usage(format!("template '{template}' not found")))?;
+
+        match tv.active_session.as_ref() {
+            Some(sess) if sess.state.is_running_or_ready() => {
+                break (sess.id.clone(), tv.template.endpoint_url());
+            }
+            Some(sess) if sess.state == SessionState::Failed => {
+                return Err(CliFailure::runtime(
+                    sess.error_message
+                        .clone()
+                        .unwrap_or_else(|| "session failed".to_owned()),
+                ));
+            }
+            Some(sess) if sess.state == SessionState::Lost => {
+                return Err(CliFailure::runtime("session lost: ended by Colab"));
+            }
+            Some(_) => {}
+            None => {
+                return match tv.last_outcome {
+                    Some(SessionState::Lost) => {
+                        Err(CliFailure::runtime("session lost: ended by Colab"))
+                    }
+                    Some(SessionState::Failed) => Err(CliFailure::runtime(
+                        tv.last_stop_reason
+                            .clone()
+                            .unwrap_or_else(|| "session failed".to_owned()),
+                    )),
+                    _ => Err(CliFailure::runtime(format!(
+                        "no active session for '{template}'"
+                    ))),
+                };
+            }
+        }
+
+        tokio::select! {
+            _ = tokio::time::sleep(Duration::from_secs(1)) => {}
+            _ = signals.wait() => return Ok(EXIT_OK),
+        }
+    };
+
+    let endpoint = endpoint_opt.ok_or_else(|| {
+        CliFailure::usage(format!(
+            "template '{template}' does not declare contract.local_port"
+        ))
+    })?;
+
+    let owner = format!("attach:{}", std::process::id());
+    let lease_resp = http
+        .post(format!("{base_url}/api/v1/leases"))
+        .json(&json!({
+            "template_id": template,
+            "owner": owner,
+            "ttl_secs": ttl,
+        }))
+        .send()
+        .await
+        .map_err(|e| CliFailure::runtime(e.to_string()))?;
+    let lease: Lease = decode_response(lease_resp).await?;
+
+    println!("{endpoint}");
+    let _ = std::io::stdout().flush();
+
+    let renew_interval = Duration::from_secs((ttl / 3).max(1));
+    loop {
+        let signalled = tokio::select! {
+            _ = tokio::time::sleep(renew_interval) => false,
+            _ = signals.wait() => true,
+        };
+        if signalled {
+            break;
+        }
+
+        let renew_resp = http
+            .post(format!("{base_url}/api/v1/leases/{}/renew", lease.id))
+            .json(&json!({ "ttl_secs": ttl }))
+            .send()
+            .await;
+        let renew_ok = match renew_resp {
+            Ok(r) if r.status().is_success() => true,
+            Ok(r) if r.status() == StatusCode::NOT_FOUND => {
+                eprintln!("session lease '{}' ended or expired", lease.id);
+                return Ok(1);
+            }
+            Ok(r) => {
+                let status = r.status();
+                let body = r.text().await.unwrap_or_default();
+                eprintln!("lease renewal warning (HTTP {status}): {body}");
+                false
+            }
+            Err(e) => {
+                eprintln!("lease renewal warning: {e}");
+                false
+            }
+        };
+
+        let snap = match fetch_status(http, base_url).await {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("status check failed: {}", e.message);
+                if !renew_ok {
+                    return Ok(1);
+                }
+                continue;
+            }
+        };
+        let tv = snap.templates.into_iter().find(|t| t.template.id == template);
+        let active_matches = match tv.as_ref().and_then(|t| t.active_session.as_ref()) {
+            Some(sess) => {
+                sess.id == session_id
+                    && !matches!(
+                        sess.state,
+                        SessionState::Stopped | SessionState::Failed | SessionState::Lost
+                    )
+            }
+            None => false,
+        };
+        if !active_matches {
+            let reason = tv
+                .as_ref()
+                .and_then(|t| t.last_stop_reason.clone())
+                .or_else(|| {
+                    tv.as_ref()
+                        .and_then(|t| t.last_outcome)
+                        .map(|s| s.as_str().to_owned())
+                })
+                .unwrap_or_else(|| "session stopped".to_owned());
+            eprintln!("session '{template}' is no longer active: {reason}");
+            return Ok(1);
+        }
+    }
+
+    let shutdown_http = Client::builder()
+        .timeout(Duration::from_secs(5))
+        .build()
+        .unwrap_or_else(|_| http.clone());
+    let _ = shutdown_http
+        .delete(format!("{base_url}/api/v1/leases/{}", lease.id))
+        .send()
+        .await;
+
+    if down_on_exit
+        && let Ok(snap) = fetch_status(&shutdown_http, base_url).await
+        && let Some(tv) = snap.templates.into_iter().find(|t| t.template.id == template)
+        && let Some(sess) = tv.active_session
+    {
+        let has_other_lease = tv
+            .leases
+            .iter()
+            .any(|l| l.session_id == sess.id && l.id != lease.id);
+        if !has_other_lease {
+            let _ = shutdown_http
+                .post(format!("{base_url}/api/v1/sessions/{template}/down"))
+                .json(&json!({ "reason": "attach ended" }))
+                .send()
+                .await;
+        }
+    }
+
+    Ok(EXIT_OK)
 }

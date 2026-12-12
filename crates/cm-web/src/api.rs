@@ -103,6 +103,12 @@ pub struct AcquireLeaseRequest {
     pub ttl_secs: u64,
 }
 
+#[derive(Debug, Deserialize)]
+pub struct RenewLeaseRequest {
+    #[serde(default = "default_lease_ttl")]
+    pub ttl_secs: u64,
+}
+
 #[derive(Debug, Serialize)]
 pub struct LogsResponse {
     pub template_id: String,
@@ -440,6 +446,14 @@ pub async fn acquire_lease(cx: &Cx, Json(req): Json<AcquireLeaseRequest>) -> Res
     let lease = mgr
         .acquire_lease(&req.template_id, req.owner, req.ttl_secs)
         .map_err(api_err)?;
+    Ok(Json(lease))
+}
+
+#[route(POST "/api/v1/leases/{id}/renew")]
+pub async fn renew_lease(cx: &Cx, Json(req): Json<RenewLeaseRequest>) -> Result<Json<Lease>> {
+    let mgr = context::<Arc<ManagerState>>(cx);
+    let lid = id(cx);
+    let lease = mgr.renew_lease(lid, req.ttl_secs).map_err(api_err)?;
     Ok(Json(lease))
 }
 

@@ -142,9 +142,21 @@ cm template delete image-studio --json
 
 ## Scale-to-zero integration (`llama-swap`)
 
+`cm attach <template> [--down-on-exit] [--ttl 120]` turns a template into a supervised foreground process suitable for `llama-swap`:
+
+1. Starts the VM (or reuses an existing active session), waits until `contract.health` passes, acquires a renewable lease (`attach:<pid>`), and prints the local endpoint URL to stdout.
+2. Renews the lease in a loop every `ttl / 3` seconds so the VM will not idle-shutdown while `llama-swap` keeps the model loaded. If the VM stops or is lost on Colab, `cm attach` exits with code `1`.
+3. On `SIGTERM` / `SIGINT` (when `llama-swap` unloads the model after its own `ttl` expires), releases the lease and—with `--down-on-exit`—stops the VM immediately if no other leases remain.
+
+Example `llama-swap` `config.yaml`:
+
 ```yaml
+healthCheckTimeout: 600
+
 models:
   "colab/qwen-72b":
     proxy: "http://127.0.0.1:18080"
-    cmd: "cm up chat-brain --wait --timeout 600 --initiator llama-swap"
+    cmd: "cm attach chat-brain --down-on-exit --ttl 120"
+    checkEndpoint: "/health"
+    ttl: 900
 ```

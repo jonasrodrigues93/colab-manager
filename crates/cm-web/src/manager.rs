@@ -1303,6 +1303,19 @@ impl ManagerState {
         Ok(removed)
     }
 
+    pub fn renew_lease(&self, lease_id: &str, ttl_secs: u64) -> Result<Lease> {
+        if ttl_secs == 0 {
+            return Err(CmError::Validation("ttl_secs must be positive".to_owned()));
+        }
+        let expires_at = Utc::now() + chrono::Duration::seconds(ttl_secs as i64);
+        let lease = self
+            .db
+            .renew_lease(lease_id, expires_at)?
+            .ok_or_else(|| CmError::NotFound(format!("lease '{lease_id}' not found or expired")))?;
+        self.notify_ui();
+        Ok(lease)
+    }
+
     pub fn record_bridge_activity(&self, template_id: &str, note: &str) {
         if let Ok(active) = self.db.active_sessions()
             && let Some(mut session) = active.into_iter().find(|s| s.template_id == template_id)

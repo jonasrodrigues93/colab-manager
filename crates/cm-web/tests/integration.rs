@@ -1129,3 +1129,167 @@ async fn session_loss_detection_outage_guard_and_bounded_recreate() {
     handle.abort();
     let _ = std::fs::remove_dir_all(root);
 }
+
+fn find_or_build_cm_bin() -> std::path::PathBuf {
+    let exe = std::env::current_exe().unwrap();
+    for ancestor in exe.ancestors() {
+        let candidate = ancestor.join("cm");
+        if candidate.is_file() {
+            return candidate;
+        }
+    }
+    let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let workspace_root = manifest_dir.parent().unwrap().parent().unwrap();
+    let status = std::process::Command::new("cargo")
+        .current_dir(workspace_root)
+        .args(["build", "-p", "cm-cli"])
+        .status()
+        .expect("cargo build -p cm-cli should run");
+    assert!(status.success(), "cargo build -p cm-cli failed");
+    workspace_root.join("target/debug/cm")
+}
+
+#[tokio::test]
+async fn lease_renew_api_and_cm_attach_down_on_exit() {
+    use tokio::io::{AsyncBufReadExt, BufReader};
+
+    let mock = MockColabClient::default();
+    let (root, base_url, state, handle) = spawn_test_server(mock).await;
+    let client = reqwest::Client::new();
+    let port: u16 = base_url
+        .rsplit(':')
+        .next()
+        .unwrap()
+        .parse()
+        .unwrap();
+
+    // Unknown lease renewal returns 404
+    let missing = client
+        .post(format!("{base_url}/api/v1/leases/nonexistent/renew"))
+        .json(&serde_json::json!({ "ttl_secs": 120 }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(missing.status(), 404);
+
+    // Build / locate `cm` binary and spawn `cm attach chat-brain --down-on-exit --ttl 3`
+    let cm_bin = find_or_build_cm_bin();
+    let mut child = tokio::process::Command::new(&cm_bin)
+        .args(["attach", "chat-brain", "--down-on-exit", "--ttl", "3"])
+        .env("CM_HOST", "127.0.0.1")
+        .env("CM_PORT", port.to_string())
+        .env("CM_CONFIG_DIR", &state.paths.config_dir)
+        .env("CM_DATA_DIR", &state.paths.data_dir)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn cm attach");
+
+    let child_pid = child.id().expect("child pid");
+    let stdout = child.stdout.take().unwrap();
+    let mut reader = BufReader::new(stdout).lines();
+    let first_line = tokio::time::timeout(Duration::from_secs(10), reader.next_line())
+        .await
+        .expect("cm attach should print endpoint line")
+        .unwrap()
+        .expect("stdout line");
+    assert_eq!(first_line.trim(), "http://127.0.0.1:18080");
+
+    // Verify attach:<pid> lease exists and renews
+    let leases = state.db.active_leases().unwrap();
+    let attach_lease = leases
+        .iter()
+        .find(|l| l.owner == format!("attach:{child_pid}"))
+        .expect("attach lease should exist")
+        .clone();
+    tokio::time::sleep(Duration::from_millis(1300)).await;
+    let renewed_leases = state.db.active_leases().unwrap();
+    let renewed_lease = renewed_leases
+        .iter()
+        .find(|l| l.id == attach_lease.id)
+        .expect("attach lease should still exist");
+    assert!(
+        renewed_lease.expires_at > attach_lease.expires_at,
+        "expected lease expires_at to advance on renewal"
+    );
+
+    // Send SIGTERM -> releases lease and stops VM since no other lease remains
+    #[cfg(unix)]
+    {
+        let kill_ok = std::process::Command::new("kill")
+            .args(["-TERM", &child_pid.to_string()])
+            .status()
+            .unwrap()
+            .success();
+        assert!(kill_ok, "kill -TERM should succeed");
+    }
+    let exit = tokio::time::timeout(Duration::from_secs(10), child.wait())
+        .await
+        .expect("cm attach should exit promptly on SIGTERM")
+        .unwrap();
+    assert!(exit.success(), "expected exit code 0, got {exit:?}");
+
+    assert!(state.db.active_leases().unwrap().is_empty());
+    assert!(state.db.active_sessions().unwrap().is_empty());
+    let last = state
+        .db
+        .last_finished_session("chat-brain")
+        .unwrap()
+        .unwrap();
+    assert_eq!(last.stop_reason.as_deref(), Some("attach ended"));
+
+    // Start again and attach while another lease is held -> SIGTERM should keep VM up
+    assert_eq!(
+        client
+            .post(format!("{base_url}/api/v1/sessions/chat-brain/up"))
+            .json(&serde_json::json!({
+                "initiator": "cli",
+                "lease_owner": "other-agent",
+                "lease_ttl_secs": 300
+            }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    let mut child2 = tokio::process::Command::new(&cm_bin)
+        .args(["attach", "chat-brain", "--down-on-exit", "--ttl", "30"])
+        .env("CM_HOST", "127.0.0.1")
+        .env("CM_PORT", port.to_string())
+        .env("CM_CONFIG_DIR", &state.paths.config_dir)
+        .env("CM_DATA_DIR", &state.paths.data_dir)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn second cm attach");
+    let pid2 = child2.id().unwrap();
+    let mut r2 = BufReader::new(child2.stdout.take().unwrap()).lines();
+    let line2 = tokio::time::timeout(Duration::from_secs(10), r2.next_line())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(line2.trim(), "http://127.0.0.1:18080");
+    #[cfg(unix)]
+    {
+        assert!(
+            std::process::Command::new("kill")
+                .args(["-TERM", &pid2.to_string()])
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+    let exit2 = tokio::time::timeout(Duration::from_secs(10), child2.wait())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(exit2.success());
+    assert_eq!(state.db.active_sessions().unwrap().len(), 1);
+    assert_eq!(state.db.active_leases().unwrap().len(), 1);
+    assert_eq!(state.db.active_leases().unwrap()[0].owner, "other-agent");
+
+    handle.abort();
+    let _ = std::fs::remove_dir_all(root);
+}

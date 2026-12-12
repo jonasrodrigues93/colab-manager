@@ -425,6 +425,43 @@ impl Database {
         Ok(affected > 0)
     }
 
+    pub fn renew_lease(
+        &self,
+        lease_id: &str,
+        expires_at: DateTime<Utc>,
+    ) -> Result<Option<Lease>> {
+        let now = Utc::now().to_rfc3339();
+        let conn = self.conn.lock().unwrap();
+        conn.execute("DELETE FROM leases WHERE expires_at <= ?1", params![now])?;
+        let affected = conn.execute(
+            "UPDATE leases SET expires_at = ?2 WHERE id = ?1",
+            params![lease_id, expires_at.to_rfc3339()],
+        )?;
+        if affected == 0 {
+            return Ok(None);
+        }
+        conn.query_row(
+            "SELECT id, session_id, template_id, owner, acquired_at, expires_at
+             FROM leases
+             WHERE id = ?1",
+            params![lease_id],
+            |row| {
+                let acq: String = row.get(4)?;
+                let exp: String = row.get(5)?;
+                Ok(Lease {
+                    id: row.get(0)?,
+                    session_id: row.get(1)?,
+                    template_id: row.get(2)?,
+                    owner: row.get(3)?,
+                    acquired_at: parse_dt(&acq),
+                    expires_at: parse_dt(&exp),
+                })
+            },
+        )
+        .optional()
+        .map_err(Into::into)
+    }
+
     pub fn release_session_leases(&self, session_id: &str) -> Result<()> {
         let conn = self.conn.lock().unwrap();
         conn.execute(
@@ -811,5 +848,44 @@ mod tests {
         let active = db.active_sessions().unwrap();
         assert_eq!(active.len(), 1);
         assert_eq!(active[0].template_id, "workbench");
+    }
+
+    #[test]
+    fn renews_active_lease_and_rejects_expired_or_missing() {
+        let db = Database::open_in_memory().unwrap();
+        assert!(db.renew_lease("missing", Utc::now()).unwrap().is_none());
+
+        let now = Utc::now();
+        let lease = Lease {
+            id: "l-active".to_owned(),
+            session_id: "s1".to_owned(),
+            template_id: "chat-brain".to_owned(),
+            owner: "attach:1".to_owned(),
+            acquired_at: now,
+            expires_at: now + chrono::Duration::seconds(60),
+        };
+        db.acquire_lease(&lease).unwrap();
+        let new_exp = now + chrono::Duration::seconds(300);
+        let renewed = db
+            .renew_lease("l-active", new_exp)
+            .unwrap()
+            .expect("active lease should renew");
+        assert!(renewed.expires_at > lease.expires_at);
+
+        let expired_lease = Lease {
+            id: "l-expired".to_owned(),
+            session_id: "s1".to_owned(),
+            template_id: "chat-brain".to_owned(),
+            owner: "attach:2".to_owned(),
+            acquired_at: now - chrono::Duration::seconds(120),
+            expires_at: now - chrono::Duration::seconds(5),
+        };
+        db.acquire_lease(&expired_lease).unwrap();
+        assert!(
+            db.renew_lease("l-expired", new_exp)
+                .unwrap()
+                .is_none(),
+            "expired lease must return None"
+        );
     }
 }
