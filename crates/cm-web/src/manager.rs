@@ -30,6 +30,8 @@ use tracing::{error, info, warn};
 const WATCHDOG_TIMEOUT_SECS: u64 = 300;
 const WATCHDOG_CHECK_SECS: u64 = 15;
 const KEEPALIVE_INTERVAL_SECS: u64 = 60;
+/// Attempts to reopen a ready pod's tunnel after a daemon restart.
+const REATTACH_ATTEMPTS: u32 = 5;
 const USAGE_SAMPLE_INTERVAL_SECS: u64 = 180;
 const SUPERVISOR_TICK_SECS: u64 = 5;
 const USERDATA_BACKUP_INTERVAL_SECS: u64 = 600;
@@ -1595,17 +1597,37 @@ impl ManagerState {
                 &sess.pod_id,
                 format!("reopening tunnel 127.0.0.1:{local_port} -> VM :{vm_port} after restart"),
             );
-            if let Err(e) = self
-                .open_tunnel_and_bridge(
-                    &sess.pod_id,
-                    &sess.colab_session_name,
-                    local_port,
-                    vm_port,
-                    &key,
-                )
-                .await
-            {
+            // Colab takes a few seconds to free the SSH slot of the previous
+            // daemon's tunnel (HTTP 429 until then): retry.
+            let mut last_err = None;
+            for attempt in 1..=REATTACH_ATTEMPTS {
+                match self
+                    .open_tunnel_and_bridge(
+                        &sess.pod_id,
+                        &sess.colab_session_name,
+                        local_port,
+                        vm_port,
+                        &key,
+                    )
+                    .await
+                {
+                    Ok(()) => {
+                        last_err = None;
+                        break;
+                    }
+                    Err(e) => {
+                        warn!(pod = %sess.pod_id, attempt, "reopening tunnel failed: {e}");
+                        last_err = Some(e);
+                        if attempt < REATTACH_ATTEMPTS {
+                            tokio::time::sleep(Duration::from_secs(3)).await;
+                        }
+                    }
+                }
+            }
+            if let Some(e) = last_err {
                 self.append_log(&sess.pod_id, format!("ERROR: could not reopen tunnel: {e}"));
+            } else {
+                self.append_log(&sess.pod_id, "tunnel reopened");
             }
         }
         self.notify_ui();
