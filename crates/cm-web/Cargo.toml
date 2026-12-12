@@ -16,10 +16,12 @@ clap.workspace = true
 cm-bridge = { path = "../cm-bridge" }
 cm-colab = { path = "../cm-colab" }
 cm-core = { path = "../cm-core" }
+flate2.workspace = true
 futures-core.workspace = true
 futures-util.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+tar.workspace = true
 tokio.workspace = true
 topcoat.workspace = true
 topcoat-asset = { version = "0.12.1", features = ["bundler"] }

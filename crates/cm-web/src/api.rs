@@ -30,7 +30,9 @@ pub struct ApiErrorBody {
 
 fn api_err(err: CmError) -> topcoat::Error {
     match err {
-        CmError::TemplateNotFound(_) | CmError::SessionNotActive(_) => not_found().into(),
+        CmError::TemplateNotFound(_)
+        | CmError::SessionNotActive(_)
+        | CmError::NotFound(_) => not_found().into(),
         CmError::InvalidTemplateId(msg)
         | CmError::Validation(msg)
         | CmError::TemplateAlreadyExists(msg)
@@ -272,6 +274,41 @@ pub async fn session_backup(cx: &Cx) -> Result<Response> {
         .into_response(cx),
         Err(CmError::Conflict(msg)) => {
             json_error_response(StatusCode::CONFLICT, "NO_ACTIVE_SESSION", msg)
+        }
+        Err(e) => Err(api_err(e)),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+pub struct PullRequest {
+    pub remote_path: String,
+    pub local_path: String,
+}
+
+#[route(POST "/api/v1/sessions/{id}/pull")]
+pub async fn session_pull(cx: &Cx, Json(req): Json<PullRequest>) -> Result<Response> {
+    let mgr = context::<Arc<ManagerState>>(cx);
+    let tid = id(cx);
+    match mgr
+        .pull(
+            tid,
+            &req.remote_path,
+            std::path::Path::new(&req.local_path),
+        )
+        .await
+    {
+        Ok(res) => Json(res).into_response(cx),
+        Err(CmError::Conflict(msg)) => {
+            json_error_response(StatusCode::CONFLICT, "NO_ACTIVE_SESSION", msg)
+        }
+        Err(CmError::NotFound(msg)) => {
+            json_error_response(StatusCode::NOT_FOUND, "NOT_FOUND", msg)
+        }
+        Err(CmError::Validation(msg)) => {
+            json_error_response(StatusCode::BAD_REQUEST, "VALIDATION", msg)
+        }
+        Err(CmError::TemplateNotFound(msg)) => {
+            json_error_response(StatusCode::NOT_FOUND, "TEMPLATE_NOT_FOUND", msg)
         }
         Err(e) => Err(api_err(e)),
     }

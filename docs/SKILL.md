@@ -111,6 +111,13 @@ cm template delete image-studio --json
    cm down chat-brain --json
    ```
 
+## Artifacts
+
+- The Colab VM is destroyed on stop; **anything not downloaded is lost.**
+- **API services** (ComfyUI, OpenAI-compatible): fetch outputs through the service API on the local port (e.g. ComfyUI `/view`).
+- **Shell templates:** use `cm pull <template> <remote_path> [local_path] --json` to download generated files or directories before `cm down`.
+- Only `user_folders` declared in the template are preserved across sessions, and they are for configs/workflows, not large generated outputs.
+
 ## Exit codes
 
 | Code | Meaning |

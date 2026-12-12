@@ -20,6 +20,9 @@ pub enum CmError {
     #[error("conflict: {0}")]
     Conflict(String),
 
+    #[error("not found: {0}")]
+    NotFound(String),
+
     #[error("budget guard blocked start: {0}")]
     BudgetBlocked(String),
 

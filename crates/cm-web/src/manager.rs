@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::io::Read;
-use std::path::Path;
+use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -47,6 +47,13 @@ impl BackupTrigger {
             Self::Manual => "manual",
         }
     }
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct PullResult {
+    pub kind: &'static str,
+    pub local_path: String,
+    pub size_bytes: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -858,6 +865,104 @@ impl ManagerState {
             .await
     }
 
+    pub async fn pull(
+        &self,
+        template_id: &str,
+        remote_path: &str,
+        local_path: &Path,
+    ) -> Result<PullResult> {
+        let _template = self.get_template(template_id)?;
+        let remote = validate_pull_paths(remote_path, local_path)?;
+        let session = self
+            .db
+            .active_sessions()?
+            .into_iter()
+            .find(|s| s.template_id == template_id && s.state.is_running_or_ready())
+            .ok_or_else(|| {
+                CmError::Conflict(format!(
+                    "template '{template_id}' has no active session in ready or idle state"
+                ))
+            })?;
+
+        let lock = self.template_lock(template_id);
+        let _guard = lock.lock().await;
+
+        self.record_bridge_activity(template_id, "pull");
+
+        let probe_script = format!(
+            "p='{remote}'\nif [ -d \"$p\" ]; then\n  tar -czf /content/cm/pull.tar.gz -C \"$(dirname \"$p\")\" \"$(basename \"$p\")\"\n  echo \"__CM_PULL=dir $(stat -c %s /content/cm/pull.tar.gz)\"\nelif [ -f \"$p\" ]; then\n  echo \"__CM_PULL=file $(stat -c %s \"$p\")\"\nelse\n  echo \"__CM_PULL=missing\"\nfi"
+        );
+        let raw = self
+            .colab
+            .exec_bash(&session.colab_session_name, &probe_script)
+            .await?;
+
+        let result = match parse_pull_marker(&raw)? {
+            PullProbe::Missing => {
+                return Err(CmError::NotFound("remote path not found".to_owned()));
+            }
+            PullProbe::File(size_bytes) => {
+                self.append_log(
+                    template_id,
+                    format!("pulling file {remote} ({size_bytes} bytes)"),
+                );
+                if let Some(parent) = local_path.parent() {
+                    std::fs::create_dir_all(parent)?;
+                }
+                let rel = remote.trim_start_matches('/');
+                self.colab
+                    .download_file(&session.colab_session_name, rel, local_path)
+                    .await?;
+                PullResult {
+                    kind: "file",
+                    local_path: local_path.to_string_lossy().to_string(),
+                    size_bytes,
+                }
+            }
+            PullProbe::Dir(size_bytes) => {
+                self.append_log(
+                    template_id,
+                    format!("pulling directory {remote} ({size_bytes} bytes archive)"),
+                );
+                std::fs::create_dir_all(&self.paths.data_dir)?;
+                let tmp_tar = self
+                    .paths
+                    .data_dir
+                    .join(format!("pull-{}.tar.gz", uuid::Uuid::new_v4()));
+                let dl_res = self
+                    .colab
+                    .download_file(&session.colab_session_name, "content/cm/pull.tar.gz", &tmp_tar)
+                    .await;
+                let extract_res = match dl_res {
+                    Ok(()) => {
+                        let tar_clone = tmp_tar.clone();
+                        let dest_clone = local_path.to_path_buf();
+                        tokio::task::spawn_blocking(move || {
+                            extract_pull_archive(&tar_clone, &dest_clone)
+                        })
+                        .await
+                        .map_err(|e| CmError::Colab(format!("extract task failed: {e}")))?
+                    }
+                    Err(e) => Err(e),
+                };
+                let _ = std::fs::remove_file(&tmp_tar);
+                let _ = self
+                    .colab
+                    .exec_bash(&session.colab_session_name, "rm -f /content/cm/pull.tar.gz")
+                    .await;
+                extract_res?;
+                PullResult {
+                    kind: "dir",
+                    local_path: local_path.to_string_lossy().to_string(),
+                    size_bytes,
+                }
+            }
+        };
+
+        self.record_bridge_activity(template_id, "pull");
+        Ok(result)
+    }
+
     pub async fn periodic_backup_tick(&self) {
         let Ok(sessions) = self.db.active_sessions() else {
             return;
@@ -1507,6 +1612,120 @@ fn finalize_backup_archive(dir: &Path, tmp_path: &Path) -> Result<u64> {
     Ok(len)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PullProbe {
+    Missing,
+    File(u64),
+    Dir(u64),
+}
+
+fn validate_pull_paths(remote_path: &str, local_path: &Path) -> Result<String> {
+    if !remote_path.starts_with("/content/") || remote_path.contains("..") {
+        return Err(CmError::Validation(format!(
+            "remote_path '{remote_path}' must start with /content/ and contain no '..'"
+        )));
+    }
+    if remote_path.contains('\'') {
+        return Err(CmError::Validation(format!(
+            "remote_path '{remote_path}' must not contain single quotes"
+        )));
+    }
+    let normalized = remote_path.trim_end_matches('/');
+    if normalized == "/content" || normalized.is_empty() {
+        return Err(CmError::Validation(format!(
+            "remote_path '{remote_path}' must point to a file or directory inside /content/"
+        )));
+    }
+    if !local_path.is_absolute() {
+        return Err(CmError::Validation(format!(
+            "local_path '{}' must be absolute",
+            local_path.display()
+        )));
+    }
+    if local_path.exists() {
+        if local_path.is_dir() {
+            if std::fs::read_dir(local_path)?.next().is_some() {
+                return Err(CmError::Validation(format!(
+                    "local_path '{}' is a non-empty directory",
+                    local_path.display()
+                )));
+            }
+        } else {
+            return Err(CmError::Validation("local_path exists".to_owned()));
+        }
+    }
+    Ok(normalized.to_owned())
+}
+
+fn parse_pull_marker(output: &str) -> Result<PullProbe> {
+    for raw_line in output.lines() {
+        let cleaned = strip_ansi(raw_line).trim_end_matches('\r').to_owned();
+        if let Some(rest) = cleaned.strip_prefix("__CM_PULL=") {
+            if rest == "missing" {
+                return Ok(PullProbe::Missing);
+            }
+            if let Some(sz) = rest.strip_prefix("file ")
+                && let Ok(n) = sz.trim().parse::<u64>()
+            {
+                return Ok(PullProbe::File(n));
+            }
+            if let Some(sz) = rest.strip_prefix("dir ")
+                && let Ok(n) = sz.trim().parse::<u64>()
+            {
+                return Ok(PullProbe::Dir(n));
+            }
+        }
+    }
+    Err(CmError::Colab("pull produced no status marker".to_owned()))
+}
+
+fn extract_pull_archive(archive_path: &Path, dest_dir: &Path) -> Result<()> {
+    let file = std::fs::File::open(archive_path)?;
+    let dec = flate2::read::GzDecoder::new(file);
+    let mut archive = tar::Archive::new(dec);
+    std::fs::create_dir_all(dest_dir)?;
+
+    for entry_res in archive.entries()? {
+        let mut entry = entry_res?;
+        let raw_path = entry.path()?.into_owned();
+        if raw_path.is_absolute() {
+            return Err(CmError::Validation(format!(
+                "archive entry '{}' has an absolute path",
+                raw_path.display()
+            )));
+        }
+        let mut comps = raw_path.components();
+        for c in raw_path.components() {
+            if matches!(
+                c,
+                Component::ParentDir | Component::RootDir | Component::Prefix(_)
+            ) {
+                return Err(CmError::Validation(format!(
+                    "archive entry '{}' contains invalid path component",
+                    raw_path.display()
+                )));
+            }
+        }
+        // Strip top-level directory
+        let _first = comps.next();
+        let rel: PathBuf = comps.collect();
+        if rel.as_os_str().is_empty() {
+            continue;
+        }
+        let target = dest_dir.join(&rel);
+        let entry_type = entry.header().entry_type();
+        if entry_type.is_dir() {
+            std::fs::create_dir_all(&target)?;
+        } else if entry_type.is_file() {
+            if let Some(parent) = target.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            entry.unpack(&target)?;
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1562,6 +1781,72 @@ mod tests {
         assert_eq!(std::fs::read(dir.join("latest.tar.gz")).unwrap().len(), 6);
 
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn pull_path_validation_and_archive_safety() {
+        let tmp = std::env::temp_dir().join(format!("cm-pull-val-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        // Invalid remote paths
+        assert!(validate_pull_paths("/etc/passwd", &tmp.join("a")).is_err());
+        assert!(validate_pull_paths("/content/../etc/passwd", &tmp.join("a")).is_err());
+        assert!(validate_pull_paths("/content/a'b", &tmp.join("a")).is_err());
+        assert!(validate_pull_paths("/content/", &tmp.join("a")).is_err());
+
+        // Relative local path
+        assert!(validate_pull_paths("/content/work/a.txt", Path::new("rel/a.txt")).is_err());
+
+        // Existing file local path
+        let existing_file = tmp.join("existing.txt");
+        std::fs::write(&existing_file, b"hi").unwrap();
+        assert!(validate_pull_paths("/content/work/a.txt", &existing_file).is_err());
+
+        // Non-empty directory
+        assert!(validate_pull_paths("/content/work", &tmp).is_err());
+
+        // Empty directory is valid
+        let empty_dir = tmp.join("empty");
+        std::fs::create_dir_all(&empty_dir).unwrap();
+        assert_eq!(
+            validate_pull_paths("/content/work/", &empty_dir).unwrap(),
+            "/content/work"
+        );
+
+        // Archive with .. entry is rejected
+        let build_raw_tar_gz = |entry_name: &str, out_path: &Path| {
+            let mut header = tar::Header::new_gnu();
+            let raw = header.as_mut_bytes();
+            let name_bytes = entry_name.as_bytes();
+            raw[..100].fill(0);
+            raw[..name_bytes.len()].copy_from_slice(name_bytes);
+            header.set_size(2);
+            header.set_mode(0o644);
+            header.set_entry_type(tar::EntryType::Regular);
+            header.set_cksum();
+
+            let mut tar_buf = Vec::new();
+            tar_buf.extend_from_slice(header.as_bytes());
+            let mut data_block = [0u8; 512];
+            data_block[..2].copy_from_slice(b"hi");
+            tar_buf.extend_from_slice(&data_block);
+            tar_buf.extend_from_slice(&[0u8; 1024]);
+
+            let f = std::fs::File::create(out_path).unwrap();
+            let mut enc = flate2::write::GzEncoder::new(f, flate2::Compression::default());
+            std::io::Write::write_all(&mut enc, &tar_buf).unwrap();
+            enc.finish().unwrap();
+        };
+
+        let dotdot_tar = tmp.join("dotdot.tar.gz");
+        build_raw_tar_gz("work/../evil.txt", &dotdot_tar);
+        assert!(extract_pull_archive(&dotdot_tar, &tmp.join("out1")).is_err());
+
+        let abs_tar = tmp.join("abs.tar.gz");
+        build_raw_tar_gz("/etc/evil.txt", &abs_tar);
+        assert!(extract_pull_archive(&abs_tar, &tmp.join("out2")).is_err());
+
+        let _ = std::fs::remove_dir_all(tmp);
     }
 
     #[tokio::test]

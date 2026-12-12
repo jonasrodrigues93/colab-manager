@@ -72,6 +72,12 @@ enum Commands {
     Backup {
         template: String,
     },
+    /// Download a file or directory from a running template VM
+    Pull {
+        template: String,
+        remote_path: String,
+        local_path: Option<String>,
+    },
     /// Keep an active machine running longer
     Extend {
         template: String,
@@ -449,6 +455,67 @@ async fn run(cli: Cli) -> Result<u8, CliFailure> {
                 println!("backup saved for {template} ({sz} bytes)");
             } else {
                 println!("no user folders to back up for {template}");
+            }
+            Ok(EXIT_OK)
+        }
+
+        Commands::Pull {
+            template,
+            remote_path,
+            local_path,
+        } => {
+            let cwd = std::env::current_dir()
+                .map_err(|e| CliFailure::runtime(format!("failed getting cwd: {e}")))?;
+            let resolved_local = match local_path {
+                Some(lp) => {
+                    let p = std::path::PathBuf::from(&lp);
+                    if p.is_absolute() { p } else { cwd.join(p) }
+                }
+                None => {
+                    let base = std::path::Path::new(&remote_path)
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .filter(|n| !n.is_empty())
+                        .ok_or_else(|| {
+                            CliFailure::usage(format!(
+                                "cannot infer local filename from '{remote_path}'"
+                            ))
+                        })?;
+                    cwd.join(base)
+                }
+            };
+            let resp = http
+                .post(format!("{base_url}/api/v1/sessions/{template}/pull"))
+                .json(&json!({
+                    "remote_path": remote_path,
+                    "local_path": resolved_local.to_string_lossy(),
+                }))
+                .send()
+                .await
+                .map_err(|e| CliFailure::runtime(e.to_string()))?;
+            let status = resp.status();
+            let text = resp
+                .text()
+                .await
+                .map_err(|e| CliFailure::runtime(e.to_string()))?;
+            if !status.is_success() {
+                if status == StatusCode::BAD_REQUEST {
+                    return Err(CliFailure::usage(text));
+                }
+                return Err(CliFailure::runtime(format!("HTTP {status}: {text}")));
+            }
+            let val: serde_json::Value = serde_json::from_str(&text)
+                .map_err(|e| CliFailure::runtime(format!("invalid JSON from daemon: {e}")))?;
+            if cli.json {
+                print_json(&val);
+            } else {
+                let kind = val.get("kind").and_then(|v| v.as_str()).unwrap_or("file");
+                let lp = val
+                    .get("local_path")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or_default();
+                let sz = val.get("size_bytes").and_then(|v| v.as_u64()).unwrap_or(0);
+                println!("pulled {kind} -> {lp} ({sz} bytes)");
             }
             Ok(EXIT_OK)
         }

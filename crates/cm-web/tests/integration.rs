@@ -638,3 +638,143 @@ async fn user_folder_backup_restore_and_periodic_lock() {
     handle.abort();
     let _ = std::fs::remove_dir_all(root);
 }
+
+#[tokio::test]
+async fn pull_file_and_dir_and_updates_activity() {
+    let mock = MockColabClient::default();
+    let mock_state = mock.state.clone();
+    let (root, base_url, state, handle) = spawn_test_server(mock).await;
+    let client = reqwest::Client::new();
+
+    // Start workbench
+    assert_eq!(
+        client
+            .post(format!("{base_url}/api/v1/sessions/workbench/up"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    for _ in 0..40 {
+        if state
+            .db
+            .active_sessions()
+            .unwrap()
+            .iter()
+            .any(|s| s.template_id == "workbench" && s.state == SessionState::Ready)
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    // Set old last_use_at to verify pull updates activity
+    let mut sess = state.db.active_sessions().unwrap().into_iter().next().unwrap();
+    let old_use = Utc::now() - chrono::Duration::minutes(5);
+    sess.last_use_at = old_use;
+    state.db.update_session(&sess).unwrap();
+
+    // 1. Invalid remote path -> 400
+    let bad_resp = client
+        .post(format!("{base_url}/api/v1/sessions/workbench/pull"))
+        .json(&serde_json::json!({
+            "remote_path": "/etc/passwd",
+            "local_path": root.join("out.txt").to_string_lossy()
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_resp.status(), 400);
+
+    // 2. Missing remote path -> 404
+    mock_state
+        .lock()
+        .unwrap()
+        .bash_outputs
+        .push_back(Ok("__CM_PULL=missing\n".to_owned()));
+    let miss_resp = client
+        .post(format!("{base_url}/api/v1/sessions/workbench/pull"))
+        .json(&serde_json::json!({
+            "remote_path": "/content/nope",
+            "local_path": root.join("nope").to_string_lossy()
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(miss_resp.status(), 404);
+
+    // 3. File pull
+    {
+        let mut st = mock_state.lock().unwrap();
+        st.bash_outputs
+            .push_back(Ok("__CM_PULL=file 11\n".to_owned()));
+        st.download_fixtures
+            .insert("content/work/a.txt".to_owned(), b"hello world".to_vec());
+    }
+    let local_file = root.join("pulled/a.txt");
+    let file_resp: serde_json::Value = client
+        .post(format!("{base_url}/api/v1/sessions/workbench/pull"))
+        .json(&serde_json::json!({
+            "remote_path": "/content/work/a.txt",
+            "local_path": local_file.to_string_lossy()
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(file_resp["kind"], "file");
+    assert_eq!(file_resp["size_bytes"], 11);
+    assert_eq!(std::fs::read(&local_file).unwrap(), b"hello world");
+
+    // 4. Directory pull (tar.gz with top-level dir "out/sub/b.txt")
+    let mut tar_gz_bytes = Vec::new();
+    {
+        let enc = flate2::write::GzEncoder::new(&mut tar_gz_bytes, flate2::Compression::default());
+        let mut builder = tar::Builder::new(enc);
+        let content = b"nested file";
+        let mut header = tar::Header::new_gnu();
+        header.set_size(content.len() as u64);
+        header.set_mode(0o644);
+        header.set_cksum();
+        builder
+            .append_data(&mut header, "out/sub/b.txt", &content[..])
+            .unwrap();
+        let enc = builder.into_inner().unwrap();
+        enc.finish().unwrap();
+    }
+    {
+        let mut st = mock_state.lock().unwrap();
+        st.bash_outputs
+            .push_back(Ok(format!("__CM_PULL=dir {}\n", tar_gz_bytes.len())));
+        st.download_fixtures
+            .insert("content/cm/pull.tar.gz".to_owned(), tar_gz_bytes);
+    }
+    let local_dir = root.join("pulled_dir");
+    let dir_resp: serde_json::Value = client
+        .post(format!("{base_url}/api/v1/sessions/workbench/pull"))
+        .json(&serde_json::json!({
+            "remote_path": "/content/work/out",
+            "local_path": local_dir.to_string_lossy()
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(dir_resp["kind"], "dir");
+    assert_eq!(
+        std::fs::read(local_dir.join("sub/b.txt")).unwrap(),
+        b"nested file"
+    );
+
+    // Activity updated
+    let updated_sess = state.db.active_sessions().unwrap().into_iter().next().unwrap();
+    assert!(updated_sess.last_use_at > old_use);
+
+    handle.abort();
+    let _ = std::fs::remove_dir_all(root);
+}
