@@ -338,7 +338,7 @@ async fn home_live(
                                                     if busy { "Already on" } else { (tv.template.description.clone()) }
                                                 </small>
                                             </span>
-                                            <small>(format_rate(tv.template.primary_gpu().rate_cu_per_hour())) " / hour"</small>
+                                            <small>(format_rate(tv.template.primary_hardware().rate_cu_per_hour())) " / hour"</small>
                                         </label>
                                     }
                                 </div>
@@ -353,7 +353,7 @@ async fn home_live(
                                         </div>
                                     }
                                     (Some(tv), Ok(())) => {
-                                        let r = tv.template.primary_gpu().rate_cu_per_hour();
+                                        let r = tv.template.primary_hardware().rate_cu_per_hour();
                                         let total_rate = snap.live_rate_cu_h + r;
                                         let ready_min = tv.template.typical_ready_minutes();
                                         <div class="estimate">

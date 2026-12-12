@@ -594,7 +594,7 @@ impl Database {
                     tint: t.tint.clone(),
                     sessions_count,
                     spent_cu,
-                    rate_cu_h: t.primary_gpu().rate_cu_per_hour(),
+                    rate_cu_h: t.primary_hardware().rate_cu_per_hour(),
                 }
             })
             .collect();

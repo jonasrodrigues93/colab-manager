@@ -9,7 +9,8 @@ use cm_core::budget::{
     accrue_cost, check_start_allowed, forecast_hours, format_duration_secs, session_budget_exceeded,
 };
 use cm_core::templates::{
-    delete_template, load_all_templates, load_template, save_template, validate_template_id,
+    ScriptKind, delete_template, load_all_templates, load_template, read_script, save_template,
+    validate_template_id, write_script,
 };
 use cm_core::{
     AppPaths, CmError, Database, EventKind, GpuTier, HistorySnapshot, Lease, Result, SessionRecord,
@@ -153,37 +154,19 @@ impl ManagerState {
         Ok(())
     }
 
-    pub fn save_setup_script(&self, template_id: &str, content: &str) -> Result<std::path::PathBuf> {
-        let template = self.get_template(template_id)?;
-        let script_path = if std::path::Path::new(&template.setup).is_absolute() {
-            std::path::PathBuf::from(&template.setup)
-        } else {
-            self.paths.config_dir.join(&template.setup)
-        };
-        if let Some(parent) = script_path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        std::fs::write(&script_path, content)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o755));
-        }
+    pub fn write_script(
+        &self,
+        template_id: &str,
+        kind: ScriptKind,
+        content: &str,
+    ) -> Result<std::path::PathBuf> {
+        let path = write_script(&self.paths.templates_dir, template_id, kind, content)?;
         self.notify_ui();
-        Ok(script_path)
+        Ok(path)
     }
 
-    pub fn read_setup_script(&self, template_id: &str) -> Result<Option<String>> {
-        let template = self.get_template(template_id)?;
-        let script_path = if std::path::Path::new(&template.setup).is_absolute() {
-            std::path::PathBuf::from(&template.setup)
-        } else {
-            self.paths.config_dir.join(&template.setup)
-        };
-        if !script_path.exists() {
-            return Ok(None);
-        }
-        Ok(Some(std::fs::read_to_string(script_path)?))
+    pub fn read_script(&self, template_id: &str, kind: ScriptKind) -> Result<Option<String>> {
+        read_script(&self.paths.templates_dir, template_id, kind)
     }
 
     pub fn set_limits(&self, limits: SpendingLimits) -> Result<SpendingLimits> {
@@ -331,7 +314,7 @@ impl ManagerState {
         let now = Utc::now();
         let session_id = uuid::Uuid::new_v4().to_string();
         let colab_session_name = format!("cm-{template_id}");
-        let gpu = template.primary_gpu();
+        let gpu = template.primary_hardware();
 
         let session = SessionRecord {
             id: session_id.clone(),
@@ -410,7 +393,7 @@ impl ManagerState {
         let mut allocated: Option<(GpuTier, String)> = None;
         let mut last_err = String::new();
 
-        for (idx, gpu) in template.gpu.iter().copied().enumerate() {
+        for (idx, gpu) in template.hardware.iter().copied().enumerate() {
             self.append_log(
                 &template.id,
                 format!(
@@ -431,7 +414,7 @@ impl ManagerState {
                             Some(&template.id),
                             &format!(
                                 "No {} was free for {}.",
-                                template.gpu[0].friendly_label().to_lowercase(),
+                                template.hardware[0].friendly_label().to_lowercase(),
                                 template.name
                             ),
                             &format!(
@@ -503,50 +486,35 @@ impl ManagerState {
             return;
         }
 
-        let script_path = if std::path::Path::new(&template.setup).is_absolute() {
-            std::path::PathBuf::from(&template.setup)
-        } else {
-            self.paths.config_dir.join(&template.setup)
-        };
-        if script_path.exists() {
-            self.append_log(
-                &template.id,
-                format!("running setup script {}", template.setup),
-            );
-            match std::fs::read_to_string(&script_path) {
-                Ok(script) => {
-                    if let Err(e) = self
-                        .colab
-                        .exec_bash(&session.colab_session_name, &script)
-                        .await
-                    {
-                        self.fail_session(
-                            &mut session,
-                            &template,
-                            format!("setup script failed: {e}"),
-                        )
-                        .await;
-                        return;
-                    }
-                }
-                Err(e) => {
+        match self.read_script(&template.id, ScriptKind::Install) {
+            Ok(Some(script)) => {
+                self.append_log(&template.id, "running install.sh");
+                if let Err(e) = self
+                    .colab
+                    .exec_bash(&session.colab_session_name, &script)
+                    .await
+                {
                     self.fail_session(
                         &mut session,
                         &template,
-                        format!("failed reading setup script: {e}"),
+                        format!("install script failed: {e}"),
                     )
                     .await;
                     return;
                 }
             }
-        } else {
-            self.append_log(
-                &template.id,
-                format!(
-                    "setup script {} not found locally; skipping",
-                    script_path.display()
-                ),
-            );
+            Ok(None) => {
+                self.append_log(&template.id, "no install.sh; skipping");
+            }
+            Err(e) => {
+                self.fail_session(
+                    &mut session,
+                    &template,
+                    format!("failed reading install.sh: {e}"),
+                )
+                .await;
+                return;
+            }
         }
 
         let p1_secs = (Utc::now() - p1_start).num_seconds().max(1) as u64;
@@ -651,14 +619,6 @@ impl ManagerState {
             }
         }
 
-        if let Some(ref on_ready) = template.on_ready {
-            self.append_log(&template.id, format!("running on_ready hook: {on_ready}"));
-            let _ = self
-                .colab
-                .exec_bash(&session.colab_session_name, on_ready)
-                .await;
-        }
-
         let p3_secs = (Utc::now() - p3_start).num_seconds().max(1) as u64;
         let _ =
             self.db
@@ -733,14 +693,6 @@ impl ManagerState {
         self.db.update_session(&session)?;
         self.append_log(&template.id, format!("stopping ({reason})"));
         self.notify_ui();
-
-        if let Some(ref pre_stop) = template.pre_stop {
-            self.append_log(&template.id, "running pre_stop hook");
-            let _ = self
-                .colab
-                .exec_bash(&session.colab_session_name, pre_stop)
-                .await;
-        }
 
         self.bridges.stop_bridge(&template.id);
         let tunnel = { self.tunnels.lock().unwrap().remove(&template.id) };

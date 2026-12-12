@@ -13,7 +13,6 @@ fn temp_paths() -> (std::path::PathBuf, AppPaths) {
     let paths = AppPaths {
         config_dir: root.join("config"),
         templates_dir: root.join("config/templates"),
-        scripts_dir: root.join("config/setup"),
         data_dir: root.join("data"),
         db_path: root.join("data/state.db"),
         logs_dir: root.join("data/logs"),
@@ -34,7 +33,7 @@ async fn spawn_test_server(
     tokio::task::JoinHandle<()>,
 ) {
     let (root, paths) = temp_paths();
-    cm_core::templates::ensure_default_templates(&paths.templates_dir, &paths.scripts_dir).unwrap();
+    cm_core::templates::ensure_default_templates(&paths.templates_dir).unwrap();
     let db = Database::open(&paths.db_path).unwrap();
     let state = ManagerState::new(paths, db, Arc::new(mock), false).unwrap();
     let assets = cm_web::ensure_asset_bundle().ok();
@@ -320,6 +319,71 @@ async fn gpu_fallback_and_lease_idle_shutdown() {
     assert!(state.release_lease(&lid).unwrap());
     state.supervisor_tick().await;
     assert!(state.db.active_sessions().unwrap().is_empty());
+
+    handle.abort();
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[tokio::test]
+async fn template_scripts_api_roundtrip() {
+    let mock = MockColabClient::default();
+    let (root, base_url, _state, handle) = spawn_test_server(mock).await;
+    let client = reqwest::Client::new();
+
+    let tpl = serde_json::json!({
+        "id": "demo-tpl",
+        "name": "Demo Template",
+        "description": "Integration test template",
+        "hardware": ["cpu"],
+        "user_folders": ["/content/work"],
+        "contract": {
+            "service": "shell",
+            "local_port": null,
+            "vm_port": null,
+            "health": null
+        },
+        "idle_minutes": 10,
+        "budget_per_session": 5.0
+    });
+
+    let create_resp = client
+        .post(format!("{base_url}/api/v1/templates"))
+        .json(&tpl)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(create_resp.status(), 200);
+
+    for (kind, body) in [
+        ("install", "#!/usr/bin/env bash\necho install\n"),
+        ("start", "#!/usr/bin/env bash\necho start\n"),
+    ] {
+        let put_resp = client
+            .put(format!("{base_url}/api/v1/templates/demo-tpl/scripts/{kind}"))
+            .json(&serde_json::json!({ "content": body }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(put_resp.status(), 200);
+
+        let get_resp: serde_json::Value = client
+            .get(format!("{base_url}/api/v1/templates/demo-tpl/scripts/{kind}"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(get_resp["kind"], kind);
+        assert_eq!(get_resp["content"], body);
+    }
+
+    let bad_resp = client
+        .get(format!("{base_url}/api/v1/templates/demo-tpl/scripts/other"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_resp.status(), 400);
 
     handle.abort();
     let _ = std::fs::remove_dir_all(root);

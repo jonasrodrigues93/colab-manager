@@ -17,7 +17,16 @@ cm skill
 
 ## Creating templates (agent tools)
 
-### 1. Create a template + setup script in one command
+Templates live as self-contained directories under `~/.config/colab-manager/templates/<id>/`:
+
+```text
+~/.config/colab-manager/templates/<id>/
+  template.yaml
+  install.sh
+  start.sh
+```
+
+### 1. Create a template + scripts in one command
 
 Example — **ComfyUI** template on L4 (fallback T4), bridged to `http://127.0.0.1:18188`:
 
@@ -25,19 +34,21 @@ Example — **ComfyUI** template on L4 (fallback T4), bridged to `http://127.0.0
 cm template create image-studio \
   --name "Image studio" \
   --description "Makes images with ComfyUI" \
-  --gpu l4,t4 \
+  --hardware l4,t4 \
+  --user-folder /content/ComfyUI/user \
   --service comfyui \
   --local-port 18188 \
   --vm-port 8188 \
   --health /system_stats \
   --idle-minutes 10 \
   --budget 20 \
-  --sync "New images" --sync "Workflows" \
-  --setup-file ./comfyui-setup.sh \
+  --install-timeout 1800 \
+  --install-file ./comfyui-install.sh \
+  --start-file ./comfyui-start.sh \
   --json
 ```
 
-You can also pass inline script text with `--setup-script '#!/usr/bin/env bash\n...'` or import a full YAML file with `cm template create --from-yaml template.yaml --json`.
+You can also import a full YAML file with `cm template create --from-yaml template.yaml --json`.
 
 Example — **llama.cpp / OpenAI-compatible** template on A100 (fallback L4):
 
@@ -45,14 +56,15 @@ Example — **llama.cpp / OpenAI-compatible** template on A100 (fallback L4):
 cm template create chat-brain \
   --name "Chat brain" \
   --description "OpenAI-compatible llama.cpp server" \
-  --gpu a100,l4 \
+  --hardware a100,l4 \
   --service openai \
   --local-port 18080 \
   --vm-port 8080 \
   --health /health \
   --idle-minutes 15 \
   --budget 40 \
-  --setup-file ./llama-setup.sh \
+  --install-file ./llama-install.sh \
+  --start-file ./llama-start.sh \
   --json
 ```
 
@@ -61,8 +73,9 @@ cm template create chat-brain \
 ```bash
 cm template list --json
 cm template show image-studio --json
-cm template update image-studio --gpu l4,t4 --idle-minutes 5 --budget 15 --json
-cm template update image-studio --setup-file ./updated-setup.sh --json
+cm template script image-studio install
+cm template update image-studio --hardware l4,t4 --idle-minutes 5 --budget 15 --json
+cm template update image-studio --install-file ./updated-install.sh --json
 cm template delete image-studio --json
 ```
 

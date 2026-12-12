@@ -1,6 +1,5 @@
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
 
 /// Hardware tier supported by Colab CLI.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -130,7 +129,7 @@ pub struct ServiceContract {
     pub health: Option<String>,
 }
 
-/// Declarative machine recipe stored in `~/.config/colab-manager/templates/<id>.yaml`.
+/// Declarative machine recipe stored in `~/.config/colab-manager/templates/<id>/template.yaml`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Template {
     pub id: String,
@@ -140,19 +139,16 @@ pub struct Template {
     pub icon: String,
     #[serde(default = "default_tint")]
     pub tint: String,
-    pub gpu: Vec<GpuTier>,
+    pub hardware: Vec<GpuTier>,
     #[serde(default)]
     pub high_mem: bool,
-    pub setup: String,
+    #[serde(default)]
+    pub user_folders: Vec<String>,
     pub contract: ServiceContract,
     pub idle_minutes: u32,
     pub budget_per_session: f64,
-    #[serde(default)]
-    pub pre_stop_sync: BTreeMap<String, bool>,
-    #[serde(default)]
-    pub on_ready: Option<String>,
-    #[serde(default)]
-    pub pre_stop: Option<String>,
+    #[serde(default = "default_install_timeout")]
+    pub install_timeout_secs: u64,
     #[serde(default = "default_typical_phases")]
     pub typical_phases_secs: [u64; 4],
 }
@@ -165,13 +161,17 @@ fn default_tint() -> String {
     "sage".to_owned()
 }
 
+fn default_install_timeout() -> u64 {
+    1800
+}
+
 fn default_typical_phases() -> [u64; 4] {
     [10, 60, 0, 10]
 }
 
 impl Template {
-    pub fn primary_gpu(&self) -> GpuTier {
-        self.gpu.first().copied().unwrap_or(GpuTier::Cpu)
+    pub fn primary_hardware(&self) -> GpuTier {
+        self.hardware.first().copied().unwrap_or(GpuTier::Cpu)
     }
 
     pub fn typical_ready_minutes(&self) -> u64 {

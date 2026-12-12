@@ -5,7 +5,6 @@ use std::path::PathBuf;
 pub struct AppPaths {
     pub config_dir: PathBuf,
     pub templates_dir: PathBuf,
-    pub scripts_dir: PathBuf,
     pub data_dir: PathBuf,
     pub db_path: PathBuf,
     pub logs_dir: PathBuf,
@@ -46,7 +45,6 @@ impl AppPaths {
 
         Self {
             templates_dir: config_dir.join("templates"),
-            scripts_dir: config_dir.join("setup"),
             db_path: data_dir.join("state.db"),
             logs_dir: data_dir.join("logs"),
             colab_adc_file: config_dir.join("colab-adc.json"),
@@ -62,7 +60,6 @@ impl AppPaths {
     pub fn ensure_dirs(&self) -> std::io::Result<()> {
         std::fs::create_dir_all(&self.config_dir)?;
         std::fs::create_dir_all(&self.templates_dir)?;
-        std::fs::create_dir_all(&self.scripts_dir)?;
         std::fs::create_dir_all(&self.data_dir)?;
         std::fs::create_dir_all(&self.logs_dir)?;
         Ok(())

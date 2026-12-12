@@ -1,4 +1,3 @@
-use std::collections::BTreeMap;
 use std::process::{ExitCode, Stdio};
 use std::time::{Duration, Instant};
 
@@ -139,6 +138,11 @@ enum TemplateAction {
     Show {
         id: String,
     },
+    Script {
+        id: String,
+        /// Script kind: install or start
+        kind: String,
+    },
     Create {
         /// Template ID slug (required unless --from-yaml is used)
         id: Option<String>,
@@ -149,11 +153,14 @@ enum TemplateAction {
         name: Option<String>,
         #[arg(long, default_value = "Custom Colab template")]
         description: String,
-        /// Comma-separated fallback GPUs (e.g. l4,t4 or cpu)
+        /// Comma-separated fallback hardware tiers (e.g. l4,t4 or cpu)
         #[arg(long, default_value = "cpu")]
-        gpu: String,
+        hardware: String,
         #[arg(long)]
         high_mem: bool,
+        /// User folder under /content/ to back up between sessions (repeatable)
+        #[arg(long = "user-folder")]
+        user_folder: Vec<String>,
         #[arg(long, default_value = "shell")]
         service: String,
         #[arg(long)]
@@ -166,22 +173,15 @@ enum TemplateAction {
         idle_minutes: u32,
         #[arg(long, default_value_t = 10.0)]
         budget: f64,
-        /// Relative or absolute path for the setup script
+        /// Install script timeout in seconds (60..=7200)
+        #[arg(long, default_value_t = 1800)]
+        install_timeout: u64,
+        /// Local script file whose contents will be saved as install.sh
         #[arg(long)]
-        setup: Option<String>,
-        /// Inline bash script content to write to the template's setup script
+        install_file: Option<String>,
+        /// Local script file whose contents will be saved as start.sh
         #[arg(long)]
-        setup_script: Option<String>,
-        /// Local script file whose contents will be saved as the template's setup script
-        #[arg(long)]
-        setup_file: Option<String>,
-        #[arg(long)]
-        on_ready: Option<String>,
-        #[arg(long)]
-        pre_stop: Option<String>,
-        /// Drive sync items to enable before shutdown (repeatable)
-        #[arg(long)]
-        sync: Vec<String>,
+        start_file: Option<String>,
     },
     #[command(alias = "set")]
     Update {
@@ -191,9 +191,12 @@ enum TemplateAction {
         #[arg(long)]
         description: Option<String>,
         #[arg(long)]
-        gpu: Option<String>,
+        hardware: Option<String>,
         #[arg(long)]
         high_mem: Option<bool>,
+        /// Replace the user_folders list (repeatable)
+        #[arg(long = "user-folder")]
+        user_folder: Vec<String>,
         #[arg(long)]
         service: Option<String>,
         #[arg(long)]
@@ -207,15 +210,13 @@ enum TemplateAction {
         #[arg(long)]
         budget: Option<f64>,
         #[arg(long)]
-        setup: Option<String>,
+        install_timeout: Option<u64>,
+        /// Local script file whose contents will be saved as install.sh
         #[arg(long)]
-        setup_script: Option<String>,
+        install_file: Option<String>,
+        /// Local script file whose contents will be saved as start.sh
         #[arg(long)]
-        setup_file: Option<String>,
-        #[arg(long)]
-        on_ready: Option<String>,
-        #[arg(long)]
-        pre_stop: Option<String>,
+        start_file: Option<String>,
     },
     Delete {
         id: String,
@@ -554,10 +555,10 @@ async fn run(cli: Cli) -> Result<u8, CliFailure> {
                 } else {
                     for t in list {
                         println!(
-                            "{:<16} {:<16} gpu={} idle={}m cap={:.0}CU",
+                            "{:<16} {:<16} hardware={} idle={}m cap={:.0}CU",
                             t.id,
                             t.name,
-                            t.gpu
+                            t.hardware
                                 .iter()
                                 .map(|g| g.display_name())
                                 .collect::<Vec<_>>()
@@ -591,6 +592,31 @@ async fn run(cli: Cli) -> Result<u8, CliFailure> {
                     if let Some(h) = &t.contract.health {
                         println!("  health: {h}");
                     }
+                    if !t.user_folders.is_empty() {
+                        println!("  user_folders: {}", t.user_folders.join(", "));
+                    }
+                }
+                Ok(EXIT_OK)
+            }
+            TemplateAction::Script { id, kind } => {
+                let k = kind.trim().to_ascii_lowercase();
+                if k != "install" && k != "start" {
+                    return Err(CliFailure::usage(format!(
+                        "invalid script kind '{kind}': expected install or start"
+                    )));
+                }
+                let resp = http
+                    .get(format!("{base_url}/api/v1/templates/{id}/scripts/{k}"))
+                    .send()
+                    .await
+                    .map_err(|e| CliFailure::runtime(e.to_string()))?;
+                let val: serde_json::Value = decode_response(resp).await?;
+                if cli.json {
+                    print_json(&val);
+                } else if let Some(content) = val.get("content").and_then(|v| v.as_str()) {
+                    print!("{content}");
+                } else {
+                    println!("({k}.sh not present)");
                 }
                 Ok(EXIT_OK)
             }
@@ -599,20 +625,18 @@ async fn run(cli: Cli) -> Result<u8, CliFailure> {
                 from_yaml,
                 name,
                 description,
-                gpu,
+                hardware,
                 high_mem,
+                user_folder,
                 service,
                 local_port,
                 vm_port,
                 health,
                 idle_minutes,
                 budget,
-                setup,
-                setup_script,
-                setup_file,
-                on_ready,
-                pre_stop,
-                sync,
+                install_timeout,
+                install_file,
+                start_file,
             } => {
                 let tpl = if let Some(yaml_path) = from_yaml {
                     let raw = std::fs::read_to_string(&yaml_path).map_err(|e| {
@@ -629,9 +653,9 @@ async fn run(cli: Cli) -> Result<u8, CliFailure> {
                     let id = id.ok_or_else(|| {
                         CliFailure::usage("template <id> is required unless --from-yaml is provided")
                     })?;
-                    let gpus: Vec<GpuTier> = gpu.split(',').filter_map(GpuTier::parse).collect();
-                    if gpus.is_empty() {
-                        return Err(CliFailure::usage("invalid --gpu list"));
+                    let hw: Vec<GpuTier> = hardware.split(',').filter_map(GpuTier::parse).collect();
+                    if hw.is_empty() {
+                        return Err(CliFailure::usage("invalid --hardware list"));
                     }
                     let svc = ServiceKind::parse(&service)
                         .ok_or_else(|| CliFailure::usage("invalid --service"))?;
@@ -640,19 +664,15 @@ async fn run(cli: Cli) -> Result<u8, CliFailure> {
                         ServiceKind::Openai => ("chat", "blue"),
                         ServiceKind::Shell => ("term", "sage"),
                     };
-                    let mut pre_stop_sync = BTreeMap::new();
-                    for item in sync {
-                        pre_stop_sync.insert(item, true);
-                    }
                     Template {
                         id: id.clone(),
                         name: name.unwrap_or_else(|| id.clone()),
                         description,
                         icon: icon.into(),
                         tint: tint.into(),
-                        gpu: gpus,
+                        hardware: hw,
                         high_mem,
-                        setup: setup.unwrap_or_else(|| format!("setup/{id}.sh")),
+                        user_folders: user_folder,
                         contract: ServiceContract {
                             service: svc,
                             local_port,
@@ -661,12 +681,23 @@ async fn run(cli: Cli) -> Result<u8, CliFailure> {
                         },
                         idle_minutes,
                         budget_per_session: budget,
-                        pre_stop_sync,
-                        on_ready,
-                        pre_stop,
+                        install_timeout_secs: install_timeout,
                         typical_phases_secs: [10, 60, 0, 10],
                     }
                 };
+                let install_body = match install_file {
+                    Some(path) => Some(std::fs::read_to_string(&path).map_err(|e| {
+                        CliFailure::usage(format!("failed reading --install-file {path}: {e}"))
+                    })?),
+                    None => None,
+                };
+                let start_body = match start_file {
+                    Some(path) => Some(std::fs::read_to_string(&path).map_err(|e| {
+                        CliFailure::usage(format!("failed reading --start-file {path}: {e}"))
+                    })?),
+                    None => None,
+                };
+
                 let resp = http
                     .post(format!("{base_url}/api/v1/templates"))
                     .json(&tpl)
@@ -675,21 +706,19 @@ async fn run(cli: Cli) -> Result<u8, CliFailure> {
                     .map_err(|e| CliFailure::runtime(e.to_string()))?;
                 let saved: Template = decode_response(resp).await?;
 
-                let script_body = match (setup_script, setup_file) {
-                    (Some(s), _) => Some(s),
-                    (None, Some(path)) => Some(std::fs::read_to_string(&path).map_err(|e| {
-                        CliFailure::usage(format!("failed reading --setup-file {path}: {e}"))
-                    })?),
-                    (None, None) => None,
-                };
-                if let Some(content) = script_body {
-                    let sresp = http
-                        .put(format!("{base_url}/api/v1/templates/{}/setup", saved.id))
-                        .json(&json!({ "content": content }))
-                        .send()
-                        .await
-                        .map_err(|e| CliFailure::runtime(e.to_string()))?;
-                    let _: serde_json::Value = decode_response(sresp).await?;
+                for (kind, body) in [("install", install_body), ("start", start_body)] {
+                    if let Some(content) = body {
+                        let sresp = http
+                            .put(format!(
+                                "{base_url}/api/v1/templates/{}/scripts/{kind}",
+                                saved.id
+                            ))
+                            .json(&json!({ "content": content }))
+                            .send()
+                            .await
+                            .map_err(|e| CliFailure::runtime(e.to_string()))?;
+                        let _: serde_json::Value = decode_response(sresp).await?;
+                    }
                 }
 
                 if cli.json {
@@ -703,20 +732,32 @@ async fn run(cli: Cli) -> Result<u8, CliFailure> {
                 id,
                 name,
                 description,
-                gpu,
+                hardware,
                 high_mem,
+                user_folder,
                 service,
                 local_port,
                 vm_port,
                 health,
                 idle_minutes,
                 budget,
-                setup,
-                setup_script,
-                setup_file,
-                on_ready,
-                pre_stop,
+                install_timeout,
+                install_file,
+                start_file,
             } => {
+                let install_body = match install_file {
+                    Some(path) => Some(std::fs::read_to_string(&path).map_err(|e| {
+                        CliFailure::usage(format!("failed reading --install-file {path}: {e}"))
+                    })?),
+                    None => None,
+                };
+                let start_body = match start_file {
+                    Some(path) => Some(std::fs::read_to_string(&path).map_err(|e| {
+                        CliFailure::usage(format!("failed reading --start-file {path}: {e}"))
+                    })?),
+                    None => None,
+                };
+
                 let cur_resp = http
                     .get(format!("{base_url}/api/v1/templates/{id}"))
                     .send()
@@ -729,15 +770,18 @@ async fn run(cli: Cli) -> Result<u8, CliFailure> {
                 if let Some(v) = description {
                     tpl.description = v;
                 }
-                if let Some(v) = gpu {
-                    let gpus: Vec<GpuTier> = v.split(',').filter_map(GpuTier::parse).collect();
-                    if gpus.is_empty() {
-                        return Err(CliFailure::usage("invalid --gpu list"));
+                if let Some(v) = hardware {
+                    let hw: Vec<GpuTier> = v.split(',').filter_map(GpuTier::parse).collect();
+                    if hw.is_empty() {
+                        return Err(CliFailure::usage("invalid --hardware list"));
                     }
-                    tpl.gpu = gpus;
+                    tpl.hardware = hw;
                 }
                 if let Some(v) = high_mem {
                     tpl.high_mem = v;
+                }
+                if !user_folder.is_empty() {
+                    tpl.user_folders = user_folder;
                 }
                 if let Some(v) = service {
                     tpl.contract.service = ServiceKind::parse(&v)
@@ -758,14 +802,8 @@ async fn run(cli: Cli) -> Result<u8, CliFailure> {
                 if let Some(v) = budget {
                     tpl.budget_per_session = v;
                 }
-                if let Some(v) = setup {
-                    tpl.setup = v;
-                }
-                if let Some(v) = on_ready {
-                    tpl.on_ready = Some(v);
-                }
-                if let Some(v) = pre_stop {
-                    tpl.pre_stop = Some(v);
+                if let Some(v) = install_timeout {
+                    tpl.install_timeout_secs = v;
                 }
 
                 let resp = http
@@ -776,21 +814,19 @@ async fn run(cli: Cli) -> Result<u8, CliFailure> {
                     .map_err(|e| CliFailure::runtime(e.to_string()))?;
                 let saved: Template = decode_response(resp).await?;
 
-                let script_body = match (setup_script, setup_file) {
-                    (Some(s), _) => Some(s),
-                    (None, Some(path)) => Some(std::fs::read_to_string(&path).map_err(|e| {
-                        CliFailure::usage(format!("failed reading --setup-file {path}: {e}"))
-                    })?),
-                    (None, None) => None,
-                };
-                if let Some(content) = script_body {
-                    let sresp = http
-                        .put(format!("{base_url}/api/v1/templates/{}/setup", saved.id))
-                        .json(&json!({ "content": content }))
-                        .send()
-                        .await
-                        .map_err(|e| CliFailure::runtime(e.to_string()))?;
-                    let _: serde_json::Value = decode_response(sresp).await?;
+                for (kind, body) in [("install", install_body), ("start", start_body)] {
+                    if let Some(content) = body {
+                        let sresp = http
+                            .put(format!(
+                                "{base_url}/api/v1/templates/{}/scripts/{kind}",
+                                saved.id
+                            ))
+                            .json(&json!({ "content": content }))
+                            .send()
+                            .await
+                            .map_err(|e| CliFailure::runtime(e.to_string()))?;
+                        let _: serde_json::Value = decode_response(sresp).await?;
+                    }
                 }
 
                 if cli.json {

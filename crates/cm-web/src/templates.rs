@@ -1,8 +1,7 @@
-use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use cm_core::budget::{format_duration_secs, format_rate};
-use cm_core::templates::render_template_yaml_lines;
+use cm_core::templates::{ScriptKind, render_template_yaml_lines, validate_user_folders};
 use cm_core::{GpuTier, ServiceContract, ServiceKind, SessionState, Template};
 use topcoat::Result;
 use topcoat::context::{Cx, context};
@@ -25,41 +24,39 @@ pub struct TemplateDraft {
     pub id: String,
     pub name: String,
     pub description: String,
-    pub gpu_csv: String,
+    pub hardware_csv: String,
     pub idle_str: String,
     pub cap_str: String,
+    pub install_timeout_str: String,
+    pub user_folders_text: String,
+    pub install_sh: String,
+    pub start_sh: String,
     pub service: String,
-    pub setup: String,
     pub local_port: String,
     pub vm_port: String,
     pub health: String,
-    pub sync_csv: String,
 }
 
 impl TemplateDraft {
-    fn from_template(t: &Template) -> Self {
-        let gpu_csv = t
-            .gpu
+    fn from_template(t: &Template, install_sh: String, start_sh: String) -> Self {
+        let hardware_csv = t
+            .hardware
             .iter()
             .map(|g| g.as_str())
             .collect::<Vec<_>>()
             .join(",");
-        let sync_csv = t
-            .pre_stop_sync
-            .iter()
-            .filter(|(_, enabled)| **enabled)
-            .map(|(k, _)| k.as_str())
-            .collect::<Vec<_>>()
-            .join("|");
         Self {
             id: t.id.clone(),
             name: t.name.clone(),
             description: t.description.clone(),
-            gpu_csv,
+            hardware_csv,
             idle_str: t.idle_minutes.to_string(),
             cap_str: format!("{:.0}", t.budget_per_session),
+            install_timeout_str: t.install_timeout_secs.to_string(),
+            user_folders_text: t.user_folders.join("\n"),
+            install_sh,
+            start_sh,
             service: t.contract.service.as_str().to_owned(),
-            setup: t.setup.clone(),
             local_port: t
                 .contract
                 .local_port
@@ -71,19 +68,18 @@ impl TemplateDraft {
                 .map(|x| x.to_string())
                 .unwrap_or_default(),
             health: t.contract.health.clone().unwrap_or_default(),
-            sync_csv,
         }
     }
 
     fn to_template(&self, base: &Template) -> std::result::Result<Template, String> {
-        let gpu: Vec<GpuTier> = self
-            .gpu_csv
+        let hardware: Vec<GpuTier> = self
+            .hardware_csv
             .split(',')
             .filter(|s| !s.trim().is_empty())
             .filter_map(GpuTier::parse)
             .collect();
-        if gpu.is_empty() {
-            return Err("Pick at least one machine power tier.".to_owned());
+        if hardware.is_empty() {
+            return Err("Pick at least one hardware tier.".to_owned());
         }
         let idle_minutes = self
             .idle_str
@@ -99,6 +95,24 @@ impl TemplateDraft {
         if cap < 1.0 {
             return Err("Session credit limit must be at least 1.".to_owned());
         }
+        let install_timeout_secs: u64 = self
+            .install_timeout_str
+            .trim()
+            .parse::<u64>()
+            .map_err(|_| "Install timeout must be a number (60..7200 seconds).".to_owned())?;
+        if !(60..=7200).contains(&install_timeout_secs) {
+            return Err("Install timeout must be between 60 and 7200 seconds.".to_owned());
+        }
+
+        let user_folders: Vec<String> = self
+            .user_folders_text
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .map(ToOwned::to_owned)
+            .collect();
+        validate_user_folders(&user_folders).map_err(|e| e.to_string())?;
+
         let service = ServiceKind::parse(&self.service).unwrap_or(ServiceKind::Shell);
         let local_port = if self.local_port.trim().is_empty() {
             None
@@ -126,25 +140,15 @@ impl TemplateDraft {
             Some(self.health.trim().to_owned())
         };
 
-        let enabled_sync: Vec<&str> = self
-            .sync_csv
-            .split('|')
-            .filter(|s| !s.trim().is_empty())
-            .collect();
-        let mut pre_stop_sync = BTreeMap::new();
-        for k in base.pre_stop_sync.keys() {
-            pre_stop_sync.insert(k.clone(), enabled_sync.contains(&k.as_str()));
-        }
-
         Ok(Template {
             id: base.id.clone(),
             name: self.name.trim().to_owned(),
             description: self.description.trim().to_owned(),
             icon: base.icon.clone(),
             tint: base.tint.clone(),
-            gpu,
+            hardware,
             high_mem: base.high_mem,
-            setup: self.setup.trim().to_owned(),
+            user_folders,
             contract: ServiceContract {
                 service,
                 local_port,
@@ -153,9 +157,7 @@ impl TemplateDraft {
             },
             idle_minutes,
             budget_per_session: cap,
-            pre_stop_sync,
-            on_ready: base.on_ready.clone(),
-            pre_stop: base.pre_stop.clone(),
+            install_timeout_secs,
             typical_phases_secs: base.typical_phases_secs,
         })
     }
@@ -189,18 +191,31 @@ pub async fn page(cx: &Cx) -> Result<impl View> {
                     "No templates registered yet."
                 </p>
                 <p>
-                    "Templates (with their service contract and setup script) are created by agents via "
+                    "Templates (with their service contract and scripts) are created by agents via "
                     <code>"cm template create"</code>
-                    " or YAML files in "
+                    " or directories in "
                     <code>"~/.config/colab-manager/templates/"</code>
-                    ". Once created, you can inspect usage, adjust VM hardware and credit rules, and start or stop them here."
+                    ". Once created, you can inspect usage, adjust hardware and credit rules, and start or stop them here."
                 </p>
             </div>
         }
         .boxed());
     };
 
-    let draft = signal(cx, || TemplateDraft::from_template(&tv.template));
+    let init_install = mgr
+        .read_script(&tv.template.id, ScriptKind::Install)
+        .ok()
+        .flatten()
+        .unwrap_or_default();
+    let init_start = mgr
+        .read_script(&tv.template.id, ScriptKind::Start)
+        .ok()
+        .flatten()
+        .unwrap_or_default();
+
+    let draft = signal(cx, || {
+        TemplateDraft::from_template(&tv.template, init_install.clone(), init_start.clone())
+    });
     let adv_open = signal(cx, || false);
     let toast = signal(cx, || None::<String>);
 
@@ -209,7 +224,6 @@ pub async fn page(cx: &Cx) -> Result<impl View> {
         .last_used_label
         .clone()
         .unwrap_or_else(|| "Never".to_owned());
-    let sync_keys: Vec<String> = tv.template.pre_stop_sync.keys().cloned().collect();
     let cur_toast = toast.get();
 
     Ok(view! {
@@ -262,15 +276,17 @@ pub async fn page(cx: &Cx) -> Result<impl View> {
                                         id: d.id,
                                         name: e.target.value,
                                         description: d.description,
-                                        gpu_csv: d.gpu_csv,
+                                        hardware_csv: d.hardware_csv,
                                         idle_str: d.idle_str,
                                         cap_str: d.cap_str,
+                                        install_timeout_str: d.install_timeout_str,
+                                        user_folders_text: d.user_folders_text,
+                                        install_sh: d.install_sh,
+                                        start_sh: d.start_sh,
                                         service: d.service,
-                                        setup: d.setup,
                                         local_port: d.local_port,
                                         vm_port: d.vm_port,
                                         health: d.health,
-                                        sync_csv: d.sync_csv,
                                     });
                                 })
                             >
@@ -287,15 +303,17 @@ pub async fn page(cx: &Cx) -> Result<impl View> {
                                         id: d.id,
                                         name: d.name,
                                         description: e.target.value,
-                                        gpu_csv: d.gpu_csv,
+                                        hardware_csv: d.hardware_csv,
                                         idle_str: d.idle_str,
                                         cap_str: d.cap_str,
+                                        install_timeout_str: d.install_timeout_str,
+                                        user_folders_text: d.user_folders_text,
+                                        install_sh: d.install_sh,
+                                        start_sh: d.start_sh,
                                         service: d.service,
-                                        setup: d.setup,
                                         local_port: d.local_port,
                                         vm_port: d.vm_port,
                                         health: d.health,
-                                        sync_csv: d.sync_csv,
                                     });
                                 })
                             >
@@ -304,10 +322,10 @@ pub async fn page(cx: &Cx) -> Result<impl View> {
                 </div>
 
                 <div class="group">
-                    <h3>"Machine power"</h3>
+                    <h3>"Hardware"</h3>
                     <p>"Pick one or more, in order of preference. If the first is busy, the next one is used."</p>
-                    power_picker(
-                        gpu_csv: $(draft.read().gpu_csv.to_owned()),
+                    hardware_picker(
+                        hardware_csv: $(draft.read().hardware_csv.to_owned()),
                         draft: draft.clone(),
                         toast: toast.clone(),
                     )
@@ -334,15 +352,17 @@ pub async fn page(cx: &Cx) -> Result<impl View> {
                                     id: d.id,
                                     name: d.name,
                                     description: d.description,
-                                    gpu_csv: d.gpu_csv,
+                                    hardware_csv: d.hardware_csv,
                                     idle_str: e.target.value,
                                     cap_str: d.cap_str,
+                                    install_timeout_str: d.install_timeout_str,
+                                    user_folders_text: d.user_folders_text,
+                                    install_sh: d.install_sh,
+                                    start_sh: d.start_sh,
                                     service: d.service,
-                                    setup: d.setup,
                                     local_port: d.local_port,
                                     vm_port: d.vm_port,
                                     health: d.health,
-                                    sync_csv: d.sync_csv,
                                 });
                             })
                         >
@@ -363,15 +383,17 @@ pub async fn page(cx: &Cx) -> Result<impl View> {
                                         id: d.id,
                                         name: d.name,
                                         description: d.description,
-                                        gpu_csv: d.gpu_csv,
+                                        hardware_csv: d.hardware_csv,
                                         idle_str: d.idle_str,
                                         cap_str: e.target.value,
+                                        install_timeout_str: d.install_timeout_str,
+                                        user_folders_text: d.user_folders_text,
+                                        install_sh: d.install_sh,
+                                        start_sh: d.start_sh,
                                         service: d.service,
-                                        setup: d.setup,
                                         local_port: d.local_port,
                                         vm_port: d.vm_port,
                                         health: d.health,
-                                        sync_csv: d.sync_csv,
                                     });
                                 })
                             >
@@ -379,17 +401,104 @@ pub async fn page(cx: &Cx) -> Result<impl View> {
                         </div>
                         cap_hint(draft: $(draft.get()))
                     </div>
+                </div>
 
-                    if !sync_keys.is_empty() {
-                        <div class="f">
-                            <span class="f-name">"Before turning off, save to Google Drive"</span>
-                            sync_picker(
-                                keys: sync_keys,
-                                sync_csv: $(draft.read().sync_csv.to_owned()),
-                                draft: draft.clone(),
-                            )
-                        </div>
-                    }
+                <div class="group">
+                    <h3>"User folders"</h3>
+                    <p>"Small config/workflow folders under /content/ backed up locally between sessions (one path per line)."</p>
+                    <div class="f">
+                        <label for="e-folders">"User folders"</label>
+                        <textarea
+                            class="input"
+                            id="e-folders"
+                            rows="3"
+                            style="max-width:none;font:13px/1.5 ui-monospace,Menlo,monospace"
+                            placeholder="/content/ComfyUI/user"
+                            :value=$(draft.read().user_folders_text.to_owned())
+                            @input=$(|e: Event| {
+                                let d = draft.get();
+                                draft.set(TemplateDraft {
+                                    id: d.id,
+                                    name: d.name,
+                                    description: d.description,
+                                    hardware_csv: d.hardware_csv,
+                                    idle_str: d.idle_str,
+                                    cap_str: d.cap_str,
+                                    install_timeout_str: d.install_timeout_str,
+                                    user_folders_text: e.target.value,
+                                    install_sh: d.install_sh,
+                                    start_sh: d.start_sh,
+                                    service: d.service,
+                                    local_port: d.local_port,
+                                    vm_port: d.vm_port,
+                                    health: d.health,
+                                });
+                            })
+                        ></textarea>
+                    </div>
+                </div>
+
+                <div class="group">
+                    <h3>"Scripts"</h3>
+                    <p>"install.sh installs dependencies on every start; start.sh launches the service in the background."</p>
+                    <div class="f">
+                        <label for="e-install-sh">"install.sh"</label>
+                        <textarea
+                            class="input"
+                            id="e-install-sh"
+                            rows="6"
+                            style="max-width:none;font:13px/1.5 ui-monospace,Menlo,monospace"
+                            :value=$(draft.read().install_sh.to_owned())
+                            @input=$(|e: Event| {
+                                let d = draft.get();
+                                draft.set(TemplateDraft {
+                                    id: d.id,
+                                    name: d.name,
+                                    description: d.description,
+                                    hardware_csv: d.hardware_csv,
+                                    idle_str: d.idle_str,
+                                    cap_str: d.cap_str,
+                                    install_timeout_str: d.install_timeout_str,
+                                    user_folders_text: d.user_folders_text,
+                                    install_sh: e.target.value,
+                                    start_sh: d.start_sh,
+                                    service: d.service,
+                                    local_port: d.local_port,
+                                    vm_port: d.vm_port,
+                                    health: d.health,
+                                });
+                            })
+                        ></textarea>
+                    </div>
+                    <div class="f">
+                        <label for="e-start-sh">"start.sh"</label>
+                        <textarea
+                            class="input"
+                            id="e-start-sh"
+                            rows="5"
+                            style="max-width:none;font:13px/1.5 ui-monospace,Menlo,monospace"
+                            :value=$(draft.read().start_sh.to_owned())
+                            @input=$(|e: Event| {
+                                let d = draft.get();
+                                draft.set(TemplateDraft {
+                                    id: d.id,
+                                    name: d.name,
+                                    description: d.description,
+                                    hardware_csv: d.hardware_csv,
+                                    idle_str: d.idle_str,
+                                    cap_str: d.cap_str,
+                                    install_timeout_str: d.install_timeout_str,
+                                    user_folders_text: d.user_folders_text,
+                                    install_sh: d.install_sh,
+                                    start_sh: e.target.value,
+                                    service: d.service,
+                                    local_port: d.local_port,
+                                    vm_port: d.vm_port,
+                                    health: d.health,
+                                });
+                            })
+                        ></textarea>
+                    </div>
                 </div>
 
                 <button
@@ -399,7 +508,7 @@ pub async fn page(cx: &Cx) -> Result<impl View> {
                     @click=$(|_e| adv_open.toggle())
                 >
                     "Advanced "
-                    <small>"connection, setup script, file for agents"</small>
+                    <small>"connection, install timeout, file for agents"</small>
                     chevron()
                 </button>
 
@@ -417,15 +526,17 @@ pub async fn page(cx: &Cx) -> Result<impl View> {
                                         id: d.id,
                                         name: d.name,
                                         description: d.description,
-                                        gpu_csv: d.gpu_csv,
+                                        hardware_csv: d.hardware_csv,
                                         idle_str: d.idle_str,
                                         cap_str: d.cap_str,
+                                        install_timeout_str: d.install_timeout_str,
+                                        user_folders_text: d.user_folders_text,
+                                        install_sh: d.install_sh,
+                                        start_sh: d.start_sh,
                                         service: e.target.value,
-                                        setup: d.setup,
                                         local_port: d.local_port,
                                         vm_port: d.vm_port,
                                         health: d.health,
-                                        sync_csv: d.sync_csv,
                                     });
                                 })
                             >
@@ -435,26 +546,31 @@ pub async fn page(cx: &Cx) -> Result<impl View> {
                             </select>
                         </div>
                         <div class="f">
-                            <label for="e-setup">"Setup script"</label>
+                            <label for="e-install-timeout">"Install timeout (secs)"</label>
                             <input
-                                class="input"
-                                id="e-setup"
-                                :value=$(draft.read().setup.to_owned())
+                                class="input short"
+                                id="e-install-timeout"
+                                type="number"
+                                min="60"
+                                max="7200"
+                                :value=$(draft.read().install_timeout_str.to_owned())
                                 @input=$(|e: Event| {
                                     let d = draft.get();
                                     draft.set(TemplateDraft {
                                         id: d.id,
                                         name: d.name,
                                         description: d.description,
-                                        gpu_csv: d.gpu_csv,
+                                        hardware_csv: d.hardware_csv,
                                         idle_str: d.idle_str,
                                         cap_str: d.cap_str,
+                                        install_timeout_str: e.target.value,
+                                        user_folders_text: d.user_folders_text,
+                                        install_sh: d.install_sh,
+                                        start_sh: d.start_sh,
                                         service: d.service,
-                                        setup: e.target.value,
                                         local_port: d.local_port,
                                         vm_port: d.vm_port,
                                         health: d.health,
-                                        sync_csv: d.sync_csv,
                                     });
                                 })
                             >
@@ -474,15 +590,17 @@ pub async fn page(cx: &Cx) -> Result<impl View> {
                                         id: d.id,
                                         name: d.name,
                                         description: d.description,
-                                        gpu_csv: d.gpu_csv,
+                                        hardware_csv: d.hardware_csv,
                                         idle_str: d.idle_str,
                                         cap_str: d.cap_str,
+                                        install_timeout_str: d.install_timeout_str,
+                                        user_folders_text: d.user_folders_text,
+                                        install_sh: d.install_sh,
+                                        start_sh: d.start_sh,
                                         service: d.service,
-                                        setup: d.setup,
                                         local_port: e.target.value,
                                         vm_port: d.vm_port,
                                         health: d.health,
-                                        sync_csv: d.sync_csv,
                                     });
                                 })
                             >
@@ -500,15 +618,17 @@ pub async fn page(cx: &Cx) -> Result<impl View> {
                                         id: d.id,
                                         name: d.name,
                                         description: d.description,
-                                        gpu_csv: d.gpu_csv,
+                                        hardware_csv: d.hardware_csv,
                                         idle_str: d.idle_str,
                                         cap_str: d.cap_str,
+                                        install_timeout_str: d.install_timeout_str,
+                                        user_folders_text: d.user_folders_text,
+                                        install_sh: d.install_sh,
+                                        start_sh: d.start_sh,
                                         service: d.service,
-                                        setup: d.setup,
                                         local_port: d.local_port,
                                         vm_port: e.target.value,
                                         health: d.health,
-                                        sync_csv: d.sync_csv,
                                     });
                                 })
                             >
@@ -526,15 +646,17 @@ pub async fn page(cx: &Cx) -> Result<impl View> {
                                         id: d.id,
                                         name: d.name,
                                         description: d.description,
-                                        gpu_csv: d.gpu_csv,
+                                        hardware_csv: d.hardware_csv,
                                         idle_str: d.idle_str,
                                         cap_str: d.cap_str,
+                                        install_timeout_str: d.install_timeout_str,
+                                        user_folders_text: d.user_folders_text,
+                                        install_sh: d.install_sh,
+                                        start_sh: d.start_sh,
                                         service: d.service,
-                                        setup: d.setup,
                                         local_port: d.local_port,
                                         vm_port: d.vm_port,
                                         health: e.target.value,
-                                        sync_csv: d.sync_csv,
                                     });
                                 })
                             >
@@ -621,7 +743,7 @@ async fn editor_header(
     draft: TemplateDraft,
 ) -> Result<impl View> {
     let first_gpu = draft
-        .gpu_csv
+        .hardware_csv
         .split(',')
         .find_map(GpuTier::parse)
         .unwrap_or(GpuTier::Cpu);
@@ -657,13 +779,16 @@ async fn editor_header(
 }
 
 #[shard]
-async fn power_picker(
+async fn hardware_picker(
     cx: &Cx,
-    gpu_csv: String,
+    hardware_csv: String,
     draft: Signal<TemplateDraft>,
     toast: Signal<Option<String>>,
 ) -> Result<impl View> {
-    let picked: Vec<GpuTier> = gpu_csv.split(',').filter_map(GpuTier::parse).collect();
+    let picked: Vec<GpuTier> = hardware_csv
+        .split(',')
+        .filter_map(GpuTier::parse)
+        .collect();
     let first = picked.first().copied().unwrap_or(GpuTier::Cpu);
     let hours_200 = (200.0 / first.rate_cu_per_hour()).round() as i64;
 
@@ -691,22 +816,24 @@ async fn power_picker(
                         checked=(checked)
                         @change=$(|_e| {
                             if next_csv.is_empty() {
-                                toast.set(Some("Pick at least one machine power tier.".to_owned()));
+                                toast.set(Some("Pick at least one hardware tier.".to_owned()));
                             } else {
                                 let d = draft.get();
                                 draft.set(TemplateDraft {
                                     id: d.id,
                                     name: d.name,
                                     description: d.description,
-                                    gpu_csv: next_csv.clone(),
+                                    hardware_csv: next_csv.clone(),
                                     idle_str: d.idle_str,
                                     cap_str: d.cap_str,
+                                    install_timeout_str: d.install_timeout_str,
+                                    user_folders_text: d.user_folders_text,
+                                    install_sh: d.install_sh,
+                                    start_sh: d.start_sh,
                                     service: d.service,
-                                    setup: d.setup,
                                     local_port: d.local_port,
                                     vm_port: d.vm_port,
                                     health: d.health,
-                                    sync_csv: d.sync_csv,
                                 });
                             }
                         })
@@ -730,7 +857,7 @@ async fn power_picker(
 #[shard]
 async fn cap_hint(cx: &Cx, draft: TemplateDraft) -> Result<impl View> {
     let first = draft
-        .gpu_csv
+        .hardware_csv
         .split(',')
         .find_map(GpuTier::parse)
         .unwrap_or(GpuTier::Cpu);
@@ -740,65 +867,6 @@ async fn cap_hint(cx: &Cx, draft: TemplateDraft) -> Result<impl View> {
         <p class="hint">
             "That's about " (format_duration_secs(secs)) " on the " (first.friendly_label().to_lowercase()) "."
         </p>
-    })
-}
-
-#[shard]
-async fn sync_picker(
-    cx: &Cx,
-    keys: Vec<String>,
-    sync_csv: String,
-    draft: Signal<TemplateDraft>,
-) -> Result<impl View> {
-    let enabled: Vec<String> = sync_csv
-        .split('|')
-        .filter(|s| !s.is_empty())
-        .map(ToOwned::to_owned)
-        .collect();
-
-    Ok(view! {
-        <div class="checks">
-            #[key(k)]
-            for k in &keys {
-                let is_on = enabled.contains(k);
-                let next_csv = if is_on {
-                    enabled
-                        .iter()
-                        .filter(|x| *x != k)
-                        .cloned()
-                        .collect::<Vec<_>>()
-                        .join("|")
-                } else {
-                    let mut next = enabled.clone();
-                    next.push(k.clone());
-                    next.join("|")
-                };
-                <label>
-                    <input
-                        type="checkbox"
-                        checked=(is_on)
-                        @change=$(|_e| {
-                            let d = draft.get();
-                            draft.set(TemplateDraft {
-                                id: d.id,
-                                name: d.name,
-                                description: d.description,
-                                gpu_csv: d.gpu_csv,
-                                idle_str: d.idle_str,
-                                cap_str: d.cap_str,
-                                service: d.service,
-                                setup: d.setup,
-                                local_port: d.local_port,
-                                vm_port: d.vm_port,
-                                health: d.health,
-                                sync_csv: next_csv.clone(),
-                            });
-                        })
-                    >
-                    (k.clone())
-                </label>
-            }
-        </div>
     })
 }
 
@@ -882,7 +950,17 @@ async fn yaml_preview(cx: &Cx, template_id: String, draft: TemplateDraft) -> Res
 async fn dirty_status(cx: &Cx, template_id: String, draft: TemplateDraft) -> Result<impl View> {
     let mgr = context::<Arc<ManagerState>>(cx);
     let saved = mgr.get_template(&template_id)?;
-    let saved_draft = TemplateDraft::from_template(&saved);
+    let saved_install = mgr
+        .read_script(&template_id, ScriptKind::Install)
+        .ok()
+        .flatten()
+        .unwrap_or_default();
+    let saved_start = mgr
+        .read_script(&template_id, ScriptKind::Start)
+        .ok()
+        .flatten()
+        .unwrap_or_default();
+    let saved_draft = TemplateDraft::from_template(&saved, saved_install, saved_start);
     let dirty = saved_draft != draft;
     let is_on = mgr
         .db
@@ -915,8 +993,27 @@ pub async fn save_template_proc(cx: &Cx, draft: TemplateDraft) -> Result<Result<
         Ok(t) => t,
         Err(e) => return Ok(Err(e)),
     };
-    match mgr.upsert_template(updated) {
-        Ok(saved) => Ok(Ok(format!("{} saved. The next start uses it.", saved.name))),
-        Err(e) => Ok(Err(e.to_string())),
+    let saved = match mgr.upsert_template(updated) {
+        Ok(t) => t,
+        Err(e) => return Ok(Err(e.to_string())),
+    };
+
+    let existing_install = mgr
+        .read_script(&saved.id, ScriptKind::Install)
+        .ok()
+        .flatten();
+    if (!draft.install_sh.trim().is_empty() || existing_install.is_some())
+        && let Err(e) = mgr.write_script(&saved.id, ScriptKind::Install, &draft.install_sh)
+    {
+        return Ok(Err(e.to_string()));
     }
+
+    let existing_start = mgr.read_script(&saved.id, ScriptKind::Start).ok().flatten();
+    if (!draft.start_sh.trim().is_empty() || existing_start.is_some())
+        && let Err(e) = mgr.write_script(&saved.id, ScriptKind::Start, &draft.start_sh)
+    {
+        return Ok(Err(e.to_string()));
+    }
+
+    Ok(Ok(format!("{} saved. The next start uses it.", saved.name)))
 }

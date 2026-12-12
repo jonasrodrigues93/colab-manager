@@ -1,5 +1,6 @@
 use std::sync::Arc;
 
+use cm_core::templates::ScriptKind;
 use cm_core::{
     CmError, EventKind, HistorySnapshot, Lease, SessionRecord, SpendingLimits, StatusSnapshot,
     Template,
@@ -19,6 +20,7 @@ use topcoat::router::{Body, StatusCode, path_param, query_params, route};
 use crate::manager::ManagerState;
 
 path_param!(id);
+path_param!(kind);
 
 #[derive(Debug, Serialize)]
 pub struct ApiErrorBody {
@@ -177,41 +179,44 @@ pub async fn delete_template(cx: &Cx) -> Result<Json<OkResponse>> {
 }
 
 #[derive(Debug, Deserialize)]
-pub struct SetupScriptRequest {
+pub struct ScriptRequest {
     pub content: String,
 }
 
 #[derive(Debug, Serialize)]
-pub struct SetupScriptResponse {
-    pub template_id: String,
-    pub path: String,
+pub struct ScriptResponse {
+    pub kind: String,
     pub content: Option<String>,
 }
 
-#[route(GET "/api/v1/templates/{id}/setup")]
-pub async fn get_template_setup(cx: &Cx) -> Result<Json<SetupScriptResponse>> {
+fn parse_script_kind(raw: &str) -> Result<ScriptKind> {
+    ScriptKind::parse(raw)
+        .ok_or_else(|| bad_request(format!("invalid script kind '{raw}': expected install or start")).into())
+}
+
+#[route(GET "/api/v1/templates/{id}/scripts/{kind}")]
+pub async fn get_template_script(cx: &Cx) -> Result<Json<ScriptResponse>> {
     let mgr = context::<Arc<ManagerState>>(cx);
     let tid = id(cx);
-    let template = mgr.get_template(tid).map_err(api_err)?;
-    let content = mgr.read_setup_script(tid).map_err(api_err)?;
-    Ok(Json(SetupScriptResponse {
-        template_id: template.id,
-        path: template.setup,
+    let sk = parse_script_kind(kind(cx))?;
+    let content = mgr.read_script(tid, sk).map_err(api_err)?;
+    Ok(Json(ScriptResponse {
+        kind: sk.as_str().to_owned(),
         content,
     }))
 }
 
-#[route(PUT "/api/v1/templates/{id}/setup")]
-pub async fn put_template_setup(
+#[route(PUT "/api/v1/templates/{id}/scripts/{kind}")]
+pub async fn put_template_script(
     cx: &Cx,
-    Json(req): Json<SetupScriptRequest>,
-) -> Result<Json<SetupScriptResponse>> {
+    Json(req): Json<ScriptRequest>,
+) -> Result<Json<ScriptResponse>> {
     let mgr = context::<Arc<ManagerState>>(cx);
     let tid = id(cx);
-    let saved_path = mgr.save_setup_script(tid, &req.content).map_err(api_err)?;
-    Ok(Json(SetupScriptResponse {
-        template_id: tid.to_owned(),
-        path: saved_path.to_string_lossy().to_string(),
+    let sk = parse_script_kind(kind(cx))?;
+    mgr.write_script(tid, sk, &req.content).map_err(api_err)?;
+    Ok(Json(ScriptResponse {
+        kind: sk.as_str().to_owned(),
         content: Some(req.content),
     }))
 }
