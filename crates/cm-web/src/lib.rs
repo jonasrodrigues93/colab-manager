@@ -1,6 +1,7 @@
 pub mod api;
 pub mod history;
 pub mod manager;
+pub mod settings;
 pub mod templates;
 pub mod ui_home;
 pub mod ui_icons;
@@ -73,10 +74,12 @@ async fn root_layout(cx: &Cx, slot: Slot<'_>) -> Result<impl View> {
     let is_home = href!(page).is_current(cx);
     let is_templates = href!(templates::page).is_current(cx);
     let is_history = href!(history::page).is_current(cx);
+    let is_settings = href!(settings::page).is_current(cx);
     let mode = prefetch_mode(cx);
     let home_attrs = link_attrs(cx, href!(page), mode);
     let templates_attrs = link_attrs(cx, href!(templates::page), mode);
     let history_attrs = link_attrs(cx, href!(history::page), mode);
+    let settings_attrs = link_attrs(cx, href!(settings::page), mode);
 
     Ok(view! {
         <!DOCTYPE html>
@@ -119,6 +122,12 @@ async fn root_layout(cx: &Cx, slot: Slot<'_>) -> Result<impl View> {
                             aria-current=(if is_history { "page" } else { "false" })
                         >
                             "History"
+                        </a>
+                        <a
+                            (settings_attrs)
+                            aria-current=(if is_settings { "page" } else { "false" })
+                        >
+                            "Settings"
                         </a>
                     </nav>
                 </header>

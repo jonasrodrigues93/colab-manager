@@ -468,7 +468,7 @@ pub async fn page(cx: &Cx) -> Result<impl View> {
 
                 <div class="group">
                     <h3>"Secrets"</h3>
-                    <p>"Keyring secrets injected as environment variables into install.sh and start.sh. Manage secret values in History."</p>
+                    <p>"Keyring secrets injected as environment variables into install.sh and start.sh. Manage secret values in Settings."</p>
                     secrets_picker(
                         available: available_secrets,
                         secrets_csv: $(draft.read().secrets_csv.to_owned()),

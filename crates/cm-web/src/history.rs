@@ -3,11 +3,11 @@ use std::sync::Arc;
 
 use chrono::{Duration, Utc};
 use cm_core::budget::format_rate;
-use cm_core::{EventKind, SpendingLimits};
+use cm_core::EventKind;
 use topcoat::Result;
 use topcoat::context::{Cx, context};
 use topcoat::router::page;
-use topcoat::runtime::{Event, procedure, shard, signal};
+use topcoat::runtime::{shard, signal};
 use topcoat::view::{View, view};
 
 use crate::manager::ManagerState;
@@ -30,19 +30,6 @@ pub async fn page(cx: &Cx) -> Result<impl View> {
 
     let chart_mode = signal(cx, || "daily".to_owned());
     let show_all_events = signal(cx, || false);
-    let min_bal_str = signal(cx, || format!("{:.0}", hist.limits.min_balance_cu));
-    let day_lim_str = signal(cx, || format!("{:.0}", hist.limits.daily_limit_cu));
-    let month_lim_str = signal(cx, || {
-        hist.limits
-            .monthly_limit_cu
-            .map(|m| format!("{m:.0}"))
-            .unwrap_or_default()
-    });
-    let month_day_str = signal(cx, || hist.limits.month_start_day.to_string());
-    let sec_name_str = signal(cx, String::new);
-    let sec_val_str = signal(cx, String::new);
-    let secrets_list = mgr.list_secrets().unwrap_or_default();
-    let toast = signal(cx, || None::<String>);
 
     let month_name = Utc::now().format("%B").to_string();
     let max_template_spend = hist
@@ -57,7 +44,6 @@ pub async fn page(cx: &Cx) -> Result<impl View> {
     } else {
         hist.events.len().min(6)
     };
-    let cur_toast = toast.get();
     let today_date = Utc::now().date_naive();
     let yesterday_date = (Utc::now() - Duration::days(1)).date_naive();
     let mut grouped_events: Vec<(String, Vec<cm_core::EventRecord>)> = Vec::new();
@@ -196,171 +182,7 @@ pub async fn page(cx: &Cx) -> Result<impl View> {
                     }
                 }
             </div>
-
-            <div class="sec"><h2>"Spending limits"</h2></div>
-            <div class="card limits">
-                <label class="lim">
-                    "Don't start anything when fewer than "
-                    <input
-                        class="input short"
-                        type="number"
-                        min="0"
-                        :value=$(min_bal_str.get())
-                        @input=$(|e: Event| min_bal_str.set(e.target.value))
-                    >
-                    " credits are left"
-                </label>
-                <label class="lim">
-                    "Turn everything off after "
-                    <input
-                        class="input short"
-                        type="number"
-                        min="1"
-                        :value=$(day_lim_str.get())
-                        @input=$(|e: Event| day_lim_str.set(e.target.value))
-                    >
-                    " credits in one day"
-                </label>
-                <label class="lim">
-                    "Turn everything off after "
-                    <input
-                        class="input short"
-                        type="number"
-                        min="1"
-                        placeholder="off"
-                        :value=$(month_lim_str.get())
-                        @input=$(|e: Event| month_lim_str.set(e.target.value))
-                    >
-                    " credits in one month (empty = no limit)"
-                </label>
-                <label class="lim">
-                    "Monthly billing cycle starts on day "
-                    <input
-                        class="input short"
-                        type="number"
-                        min="1"
-                        max="28"
-                        :value=$(month_day_str.get())
-                        @input=$(|e: Event| month_day_str.set(e.target.value))
-                    >
-                    " of the month (1..28)"
-                </label>
-                <div style="padding-top:12px">
-                    <button
-                        type="button"
-                        class="btn soft small"
-                        @click=$(async |_e| {
-                            let res = save_limits_proc(
-                                min_bal_str.get(),
-                                day_lim_str.get(),
-                                month_lim_str.get(),
-                                month_day_str.get(),
-                            ).await;
-                            if res.is_ok() {
-                                toast.set(Some(res.unwrap()));
-                            } else {
-                                toast.set(Some(res.unwrap_err()));
-                            }
-                        })
-                    >
-                        "Save limits"
-                    </button>
-                </div>
-            </div>
-
-            <div class="sec"><h2>"Secrets"</h2></div>
-            <div class="card limits">
-                if secrets_list.is_empty() {
-                    <p class="muted" style="margin-bottom:12px">"No secrets stored in the OS keyring yet."</p>
-                } else {
-                    <div style="display:grid;gap:8px;margin-bottom:14px">
-                        #[key(sec.name)]
-                        for sec in &secrets_list {
-                            let used_label = if sec.used_by.is_empty() {
-                                "unused".to_owned()
-                            } else {
-                                format!("used by: {}", sec.used_by.join(", "))
-                            };
-                            let sname = sec.name.clone();
-                            <div style="display:flex;align-items:center;justify-content:space-between;gap:12px">
-                                <span>
-                                    <code>(sec.name.clone())</code>
-                                    " "
-                                    <small class="muted">(used_label)</small>
-                                </span>
-                                <button
-                                    type="button"
-                                    class="btn quiet-danger small"
-                                    @click=$(async |_e| {
-                                        let res = delete_secret_proc(sname.clone()).await;
-                                        if res.is_ok() {
-                                            toast.set(Some(res.unwrap()));
-                                        } else {
-                                            toast.set(Some(res.unwrap_err()));
-                                        }
-                                    })
-                                >
-                                    "Delete"
-                                </button>
-                            </div>
-                        }
-                    </div>
-                }
-                <div class="row" style="align-items:flex-end;gap:10px">
-                    <div class="f">
-                        <label for="sec-name">"Secret name"</label>
-                        <input
-                            class="input"
-                            id="sec-name"
-                            placeholder="HF_TOKEN"
-                            :value=$(sec_name_str.get())
-                            @input=$(|e: Event| sec_name_str.set(e.target.value))
-                        >
-                    </div>
-                    <div class="f">
-                        <label for="sec-val">"Value"</label>
-                        <input
-                            class="input"
-                            id="sec-val"
-                            type="password"
-                            :value=$(sec_val_str.get())
-                            @input=$(|e: Event| sec_val_str.set(e.target.value))
-                        >
-                    </div>
-                    <button
-                        type="button"
-                        class="btn soft small"
-                        @click=$(async |_e| {
-                            let res = save_secret_proc(sec_name_str.get(), sec_val_str.get()).await;
-                            if res.is_ok() {
-                                sec_name_str.set("".to_owned());
-                                sec_val_str.set("".to_owned());
-                                toast.set(Some(res.unwrap()));
-                            } else {
-                                toast.set(Some(res.unwrap_err()));
-                            }
-                        })
-                    >
-                        "Save secret"
-                    </button>
-                </div>
-            </div>
         </section>
-
-        if let Some(msg) = cur_toast {
-            <div class="toast" role="status" aria-live="polite">
-                (msg)
-                " "
-                <button
-                    type="button"
-                    class="link"
-                    style="color:#fff;margin-left:10px;font-size:13px"
-                    @click=$(|_e| toast.set(None))
-                >
-                    "Dismiss"
-                </button>
-            </div>
-        }
     })
 }
 
@@ -550,70 +372,5 @@ fn tint_css_var(tint: &str) -> &'static str {
         "warm" => "var(--warm)",
         "blue" => "var(--blue)",
         _ => "var(--sage)",
-    }
-}
-
-#[procedure]
-pub async fn save_limits_proc(
-    cx: &Cx,
-    min_balance: String,
-    daily_limit: String,
-    monthly_limit: String,
-    month_start_day: String,
-) -> Result<Result<String, String>> {
-    let mgr = context::<Arc<ManagerState>>(cx);
-    let min_balance_cu = match min_balance.trim().parse::<f64>() {
-        Ok(v) if v >= 0.0 => v,
-        _ => return Ok(Err("Minimum balance must be 0 or greater.".to_owned())),
-    };
-    let daily_limit_cu = match daily_limit.trim().parse::<f64>() {
-        Ok(v) if v >= 1.0 => v,
-        _ => return Ok(Err("Daily limit must be at least 1.".to_owned())),
-    };
-    let trimmed_m = monthly_limit.trim();
-    let monthly_limit_cu = if trimmed_m.is_empty() || trimmed_m.eq_ignore_ascii_case("off") {
-        None
-    } else {
-        match trimmed_m.parse::<f64>() {
-            Ok(v) if v > 0.0 => Some(v),
-            _ => return Ok(Err("Monthly limit must be greater than 0 (or empty/off).".to_owned())),
-        }
-    };
-    let month_start_day = match month_start_day.trim().parse::<u8>() {
-        Ok(d) if (1..=28).contains(&d) => d,
-        _ => return Ok(Err("Billing start day must be between 1 and 28.".to_owned())),
-    };
-    match mgr.set_limits(SpendingLimits {
-        min_balance_cu,
-        daily_limit_cu,
-        monthly_limit_cu,
-        month_start_day,
-    }) {
-        Ok(_) => Ok(Ok(
-            "Limits saved. They apply to you and to every agent.".to_owned()
-        )),
-        Err(e) => Ok(Err(e.to_string())),
-    }
-}
-
-#[procedure]
-pub async fn save_secret_proc(
-    cx: &Cx,
-    name: String,
-    value: String,
-) -> Result<Result<String, String>> {
-    let mgr = context::<Arc<ManagerState>>(cx);
-    match mgr.set_secret(name.trim(), &value) {
-        Ok(()) => Ok(Ok(format!("Secret {} saved. Reload to refresh list.", name.trim()))),
-        Err(e) => Ok(Err(e.to_string())),
-    }
-}
-
-#[procedure]
-pub async fn delete_secret_proc(cx: &Cx, name: String) -> Result<Result<String, String>> {
-    let mgr = context::<Arc<ManagerState>>(cx);
-    match mgr.delete_secret(&name) {
-        Ok(()) => Ok(Ok(format!("Secret {name} deleted. Reload to refresh list."))),
-        Err(e) => Ok(Err(e.to_string())),
     }
 }

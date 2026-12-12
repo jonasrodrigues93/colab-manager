@@ -58,7 +58,7 @@ async fn web_pages_and_api_lifecycle() {
     let client = reqwest::Client::new();
 
     // 1. Topcoat SSR pages & CSS
-    for path in ["/", "/templates", "/history", "/app.css"] {
+    for path in ["/", "/templates", "/history", "/settings", "/app.css"] {
         let resp = client
             .get(format!("{base_url}{path}"))
             .send()
@@ -66,6 +66,16 @@ async fn web_pages_and_api_lifecycle() {
             .unwrap();
         assert_eq!(resp.status(), 200, "path {path} should return 200");
     }
+    let settings_html = client
+        .get(format!("{base_url}/settings"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(settings_html.contains("Spending limits"));
+    assert!(settings_html.contains("Secrets"));
     let home_html = client
         .get(format!("{base_url}/"))
         .send()
@@ -193,7 +203,7 @@ async fn empty_state_has_no_fake_templates_or_balance() {
     assert!(snap.templates.is_empty());
     assert_eq!(snap.balance_cu, None);
 
-    for path in ["/", "/templates", "/history"] {
+    for path in ["/", "/templates", "/history", "/settings"] {
         let resp = client
             .get(format!("{base_url}{path}"))
             .send()

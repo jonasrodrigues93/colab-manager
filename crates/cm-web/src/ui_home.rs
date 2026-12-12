@@ -364,7 +364,7 @@ async fn home_live(
                                     }
                                     (Some(_), Err(err)) => {
                                         <div class="estimate warn">
-                                            "Starting is blocked: " (err.to_string()) ". Adjust limits in History."
+                                            "Starting is blocked: " (err.to_string()) ". Adjust limits in Settings."
                                         </div>
                                     }
                                     (Some(tv), Ok(())) => {
