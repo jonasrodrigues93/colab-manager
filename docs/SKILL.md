@@ -79,6 +79,11 @@ cm template update image-studio --install-file ./updated-install.sh --json
 cm template delete image-studio --json
 ```
 
+### Script contracts
+
+- **`install.sh`:** Runs on a fresh VM on every start, as root, with `/content` as a writable area. Must finish within `install_timeout_secs` (default 1800 s) and exit non-zero on failure (`set -euo pipefail` recommended).
+- **`start.sh`:** Must start the service in the background (`nohup <cmd> > /content/cm/service.log 2>&1 &`) and return within 120 s. It must not wait for the service to be healthy; the manager polls `contract.health`.
+
 ## Running VMs & Leases
 
 1. **Start a template with a lease and block until ready:**

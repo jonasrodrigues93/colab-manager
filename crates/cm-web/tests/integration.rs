@@ -388,3 +388,82 @@ async fn template_scripts_api_roundtrip() {
     handle.abort();
     let _ = std::fs::remove_dir_all(root);
 }
+
+#[tokio::test]
+async fn install_script_nonzero_exit_fails_session() {
+    let mock = MockColabClient::default();
+    mock.state
+        .lock()
+        .unwrap()
+        .bash_outputs
+        .push_back(Ok("__CM_EXIT=1\nboom line\n".to_owned()));
+    let (root, base_url, _state, handle) = spawn_test_server(mock).await;
+    let client = reqwest::Client::new();
+
+    let up_resp = client
+        .post(format!("{base_url}/api/v1/sessions/workbench/up"))
+        .json(&serde_json::json!({ "initiator": "test" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(up_resp.status(), 200);
+
+    let mut failed_msg = None;
+    for _ in 0..40 {
+        let snap: cm_core::StatusSnapshot = client
+            .get(format!("{base_url}/api/v1/status"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let tv = snap
+            .templates
+            .iter()
+            .find(|t| t.template.id == "workbench")
+            .unwrap();
+        if tv.active_session.is_none() {
+            // Check history events or last_finished_session via DB
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    let hist: cm_core::HistorySnapshot = client
+        .get(format!("{base_url}/api/v1/history"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    if let Some(ev) = hist
+        .events
+        .iter()
+        .find(|e| e.title.contains("failed to start"))
+    {
+        failed_msg = Some(ev.detail.clone());
+    }
+    let msg = failed_msg.expect("failed event should be recorded");
+    assert!(msg.contains("install exited with code 1"), "got: {msg}");
+
+    let logs: serde_json::Value = client
+        .get(format!("{base_url}/api/v1/sessions/workbench/logs"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let lines = logs["lines"].as_array().unwrap();
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.as_str().is_some_and(|s| s.contains("install: boom line"))),
+        "expected install tail output in logs, got: {lines:?}"
+    );
+
+    handle.abort();
+    let _ = std::fs::remove_dir_all(root);
+}

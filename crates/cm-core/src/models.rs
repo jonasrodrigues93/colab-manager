@@ -245,16 +245,16 @@ impl SessionState {
 #[serde(rename_all = "snake_case")]
 pub enum SetupPhase {
     Allocation = 0,
-    SetupScript = 1,
-    ModelDownload = 2,
+    Install = 1,
+    Restore = 2,
     HealthCheck = 3,
 }
 
 impl SetupPhase {
     pub const ALL: [SetupPhase; 4] = [
         Self::Allocation,
-        Self::SetupScript,
-        Self::ModelDownload,
+        Self::Install,
+        Self::Restore,
         Self::HealthCheck,
     ];
 
@@ -265,8 +265,8 @@ impl SetupPhase {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Allocation => "allocation",
-            Self::SetupScript => "setup_script",
-            Self::ModelDownload => "model_download",
+            Self::Install => "install",
+            Self::Restore => "restore",
             Self::HealthCheck => "health_check",
         }
     }
@@ -274,17 +274,17 @@ impl SetupPhase {
     pub fn label(self) -> &'static str {
         match self {
             Self::Allocation => "Finding a machine",
-            Self::SetupScript => "Installing tools",
-            Self::ModelDownload => "Downloading the model",
-            Self::HealthCheck => "Final check",
+            Self::Install => "Installing",
+            Self::Restore => "Restoring your files",
+            Self::HealthCheck => "Starting the service",
         }
     }
 
     pub fn parse(s: &str) -> Option<Self> {
         match s {
             "allocation" => Some(Self::Allocation),
-            "setup_script" => Some(Self::SetupScript),
-            "model_download" => Some(Self::ModelDownload),
+            "install" | "setup_script" => Some(Self::Install),
+            "restore" | "model_download" => Some(Self::Restore),
             "health_check" => Some(Self::HealthCheck),
             _ => None,
         }
@@ -455,4 +455,20 @@ pub struct HistorySnapshot {
     pub usage_samples: Vec<UsageSample>,
     pub events: Vec<EventRecord>,
     pub limits: SpendingLimits,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn setup_phase_parses_current_and_legacy_names() {
+        assert_eq!(SetupPhase::parse("allocation"), Some(SetupPhase::Allocation));
+        assert_eq!(SetupPhase::parse("install"), Some(SetupPhase::Install));
+        assert_eq!(SetupPhase::parse("setup_script"), Some(SetupPhase::Install));
+        assert_eq!(SetupPhase::parse("restore"), Some(SetupPhase::Restore));
+        assert_eq!(SetupPhase::parse("model_download"), Some(SetupPhase::Restore));
+        assert_eq!(SetupPhase::parse("health_check"), Some(SetupPhase::HealthCheck));
+        assert_eq!(SetupPhase::parse("unknown"), None);
+    }
 }

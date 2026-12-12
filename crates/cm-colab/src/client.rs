@@ -68,6 +68,12 @@ pub trait ColabClient: Send + Sync {
         session_name: &'a str,
         script: &'a str,
     ) -> BoxFuture<'a, Result<String>>;
+    fn exec_bash_timeout<'a>(
+        &'a self,
+        session_name: &'a str,
+        script: &'a str,
+        timeout: Duration,
+    ) -> BoxFuture<'a, Result<String>>;
     fn upload_file<'a>(
         &'a self,
         session_name: &'a str,
@@ -118,7 +124,12 @@ impl CliColabClient {
         }
     }
 
-    async fn run_colab(&self, args: &[&str], stdin_data: Option<&str>) -> Result<String> {
+    async fn run_colab(
+        &self,
+        args: &[&str],
+        stdin_data: Option<&str>,
+        cmd_timeout: Duration,
+    ) -> Result<String> {
         let mut cmd = Command::new(&self.colab_bin);
         let (auth_flags, env_vars) = self.colab_cli_auth_env();
         for f in &auth_flags {
@@ -147,7 +158,7 @@ impl CliColabClient {
             stdin.shutdown().await?;
         }
 
-        let output = timeout(self.cmd_timeout, child.wait_with_output())
+        let output = timeout(cmd_timeout, child.wait_with_output())
             .await
             .map_err(|_| CmError::Colab(format!("colab {} timed out", args.join(" "))))??;
 
@@ -270,14 +281,15 @@ impl ColabClient for CliColabClient {
             if high_mem {
                 args.push("--high-mem");
             }
-            self.run_colab(&args, None).await?;
+            self.run_colab(&args, None, self.cmd_timeout).await?;
             self.read_endpoint_from_sessions_json(session_name)
         })
     }
 
     fn stop_session<'a>(&'a self, session_name: &'a str) -> BoxFuture<'a, Result<()>> {
         Box::pin(async move {
-            self.run_colab(&["stop", "-s", session_name], None).await?;
+            self.run_colab(&["stop", "-s", session_name], None, self.cmd_timeout)
+                .await?;
             Ok(())
         })
     }
@@ -288,7 +300,7 @@ impl ColabClient for CliColabClient {
         code: &'a str,
     ) -> BoxFuture<'a, Result<String>> {
         Box::pin(async move {
-            self.run_colab(&["exec", "-s", session_name], Some(code))
+            self.run_colab(&["exec", "-s", session_name], Some(code), self.cmd_timeout)
                 .await
         })
     }
@@ -298,9 +310,18 @@ impl ColabClient for CliColabClient {
         session_name: &'a str,
         script: &'a str,
     ) -> BoxFuture<'a, Result<String>> {
+        self.exec_bash_timeout(session_name, script, self.cmd_timeout)
+    }
+
+    fn exec_bash_timeout<'a>(
+        &'a self,
+        session_name: &'a str,
+        script: &'a str,
+        timeout: Duration,
+    ) -> BoxFuture<'a, Result<String>> {
         Box::pin(async move {
             let payload = format!("%%bash\n{script}\n");
-            self.run_colab(&["exec", "-s", session_name], Some(&payload))
+            self.run_colab(&["exec", "-s", session_name], Some(&payload), timeout)
                 .await
         })
     }
@@ -316,6 +337,7 @@ impl ColabClient for CliColabClient {
             self.run_colab(
                 &["upload", "-s", session_name, &local_str, remote_rel_path],
                 None,
+                self.cmd_timeout,
             )
             .await?;
             Ok(())
@@ -329,9 +351,10 @@ impl ColabClient for CliColabClient {
                 return Err(CmError::Colab("Not signed in to Google Colab".to_owned()));
             }
             let out = if status.mode == AuthMode::GcloudAdc {
-                self.run_colab(&["--auth=adc", "sessions"], None).await?
+                self.run_colab(&["--auth=adc", "sessions"], None, self.cmd_timeout)
+                    .await?
             } else {
-                self.run_colab(&["sessions"], None).await?
+                self.run_colab(&["sessions"], None, self.cmd_timeout).await?
             };
             Ok(parse_sessions_output(&out))
         })
@@ -344,9 +367,10 @@ impl ColabClient for CliColabClient {
                 return Err(CmError::Colab("Not signed in to Google Colab".to_owned()));
             }
             let out = if status.mode == AuthMode::GcloudAdc {
-                self.run_colab(&["--auth=adc", "usage"], None).await?
+                self.run_colab(&["--auth=adc", "usage"], None, self.cmd_timeout)
+                    .await?
             } else {
-                self.run_colab(&["usage"], None).await?
+                self.run_colab(&["usage"], None, self.cmd_timeout).await?
             };
             parse_usage_output(&out)
         })
@@ -447,6 +471,8 @@ pub struct MockState {
     pub heartbeats: HashMap<String, usize>,
     pub fail_gpu: Vec<GpuTier>,
     pub step_delay: Duration,
+    pub bash_outputs: std::collections::VecDeque<Result<String>>,
+    pub recorded_bash: Vec<(String, Option<Duration>)>,
 }
 
 impl Default for MockState {
@@ -459,6 +485,8 @@ impl Default for MockState {
             heartbeats: HashMap::new(),
             fail_gpu: Vec::new(),
             step_delay: Duration::from_millis(10),
+            bash_outputs: std::collections::VecDeque::new(),
+            recorded_bash: Vec::new(),
         }
     }
 }
@@ -615,10 +643,30 @@ impl ColabClient for MockColabClient {
 
     fn exec_bash<'a>(
         &'a self,
-        _session_name: &'a str,
-        _script: &'a str,
+        session_name: &'a str,
+        script: &'a str,
     ) -> BoxFuture<'a, Result<String>> {
-        Box::pin(async move { Ok("ok\n".to_owned()) })
+        self.exec_bash_timeout(session_name, script, Duration::from_secs(180))
+    }
+
+    fn exec_bash_timeout<'a>(
+        &'a self,
+        _session_name: &'a str,
+        script: &'a str,
+        timeout: Duration,
+    ) -> BoxFuture<'a, Result<String>> {
+        Box::pin(async move {
+            let mut st = self.state.lock().unwrap();
+            st.recorded_bash.push((script.to_owned(), Some(timeout)));
+            if let Some(next) = st.bash_outputs.pop_front() {
+                return next;
+            }
+            if script.contains("__CM_EXIT=") {
+                Ok("__CM_EXIT=0\n".to_owned())
+            } else {
+                Ok("ok\n".to_owned())
+            }
+        })
     }
 
     fn upload_file<'a>(

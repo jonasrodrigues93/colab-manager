@@ -456,13 +456,12 @@ impl ManagerState {
         session.gpu = chosen_gpu;
         session.endpoint = Some(endpoint.clone());
         session.state = SessionState::Setup;
-        session.current_phase = Some(SetupPhase::SetupScript);
+        session.current_phase = Some(SetupPhase::Install);
         session.phase_started_at = Some(Utc::now());
         let _ = self.db.update_session(&session);
         self.notify_ui();
 
-        // Phase 1: Watchdog bootstrap + setup script
-        let p1_start = Utc::now();
+        // Watchdog bootstrap
         self.append_log(
             &template.id,
             "uploading heartbeat & starting VM watchdog (5m timeout)",
@@ -486,20 +485,23 @@ impl ManagerState {
             return;
         }
 
+        // Phase 1: Install
+        let p1_start = Utc::now();
         match self.read_script(&template.id, ScriptKind::Install) {
             Ok(Some(script)) => {
                 self.append_log(&template.id, "running install.sh");
                 if let Err(e) = self
-                    .colab
-                    .exec_bash(&session.colab_session_name, &script)
+                    .run_script(
+                        &template.id,
+                        &session.colab_session_name,
+                        "install",
+                        &script,
+                        Duration::from_secs(template.install_timeout_secs),
+                    )
                     .await
                 {
-                    self.fail_session(
-                        &mut session,
-                        &template,
-                        format!("install script failed: {e}"),
-                    )
-                    .await;
+                    self.fail_session(&mut session, &template, e.to_string())
+                        .await;
                     return;
                 }
             }
@@ -520,32 +522,65 @@ impl ManagerState {
         let p1_secs = (Utc::now() - p1_start).num_seconds().max(1) as u64;
         let _ =
             self.db
-                .record_setup_phase(&session.id, &template.id, SetupPhase::SetupScript, p1_secs);
+                .record_setup_phase(&session.id, &template.id, SetupPhase::Install, p1_secs);
 
-        // Phase 2: Model download / warm step (when typical > 0)
-        session.current_phase = Some(SetupPhase::ModelDownload);
+        // Phase 2: Restore user folders
+        session.current_phase = Some(SetupPhase::Restore);
         session.phase_started_at = Some(Utc::now());
         let _ = self.db.update_session(&session);
         self.notify_ui();
 
         let p2_start = Utc::now();
+        if let Err(e) = self.restore_user_folders(&template, &session).await {
+            self.fail_session(&mut session, &template, e.to_string())
+                .await;
+            return;
+        }
         let p2_secs = (Utc::now() - p2_start).num_seconds().max(1) as u64;
-        if template.typical_phases_secs[2] > 0 {
-            let _ = self.db.record_setup_phase(
-                &session.id,
-                &template.id,
-                SetupPhase::ModelDownload,
-                p2_secs,
-            );
+        if !template.user_folders.is_empty() {
+            let _ =
+                self.db
+                    .record_setup_phase(&session.id, &template.id, SetupPhase::Restore, p2_secs);
         }
 
-        // Phase 3: Tunnel + Bridge + Health Check
+        // Phase 3: Start script + Tunnel + Bridge + Health Check
         session.current_phase = Some(SetupPhase::HealthCheck);
         session.phase_started_at = Some(Utc::now());
         let _ = self.db.update_session(&session);
         self.notify_ui();
 
         let p3_start = Utc::now();
+        match self.read_script(&template.id, ScriptKind::Start) {
+            Ok(Some(script)) => {
+                self.append_log(&template.id, "running start.sh");
+                if let Err(e) = self
+                    .run_script(
+                        &template.id,
+                        &session.colab_session_name,
+                        "start",
+                        &script,
+                        Duration::from_secs(120),
+                    )
+                    .await
+                {
+                    self.fail_session(&mut session, &template, e.to_string())
+                        .await;
+                    return;
+                }
+            }
+            Ok(None) => {
+                self.append_log(&template.id, "no start.sh; skipping");
+            }
+            Err(e) => {
+                self.fail_session(
+                    &mut session,
+                    &template,
+                    format!("failed reading start.sh: {e}"),
+                )
+                .await;
+                return;
+            }
+        }
         if let (Some(local_port), Some(vm_port)) =
             (template.contract.local_port, template.contract.vm_port)
         {
@@ -649,6 +684,45 @@ impl ManagerState {
             format!("ready in {}", format_duration_secs(ready_secs)),
         );
         self.notify_ui();
+    }
+
+    async fn run_script(
+        &self,
+        template_id: &str,
+        session: &str,
+        name: &str,
+        body: &str,
+        timeout: Duration,
+    ) -> Result<()> {
+        if body
+            .lines()
+            .any(|line| line.trim_end_matches('\r') == "__CM_EOF__")
+        {
+            return Err(CmError::Validation(format!(
+                "{name} script cannot contain a line equal to __CM_EOF__"
+            )));
+        }
+
+        let wrapper = format!(
+            "cat > /content/cm/{name}.sh <<'__CM_EOF__'\n{body}\n__CM_EOF__\nchmod +x /content/cm/{name}.sh\nset +e\n/content/cm/{name}.sh > /content/cm/{name}.log 2>&1\necho \"__CM_EXIT=$?\"\ntail -n 50 /content/cm/{name}.log"
+        );
+        let raw = self
+            .colab
+            .exec_bash_timeout(session, &wrapper, timeout)
+            .await?;
+        let (res, tail_lines) = parse_script_output(name, &raw);
+        for line in tail_lines {
+            self.append_log(template_id, format!("{name}: {line}"));
+        }
+        res
+    }
+
+    async fn restore_user_folders(
+        &self,
+        _template: &Template,
+        _session: &SessionRecord,
+    ) -> Result<()> {
+        Ok(())
     }
 
     async fn fail_session(&self, session: &mut SessionRecord, template: &Template, reason: String) {
@@ -1079,4 +1153,125 @@ pub fn spawn_background_loops(state: Arc<ManagerState>) {
             s4.reconcile_sessions().await;
         }
     });
+}
+
+fn strip_ansi(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' {
+            match chars.peek().copied() {
+                Some('[') => {
+                    chars.next();
+                    for ch in chars.by_ref() {
+                        if ('@'..='~').contains(&ch) {
+                            break;
+                        }
+                    }
+                }
+                Some(']') => {
+                    chars.next();
+                    while let Some(ch) = chars.next() {
+                        if ch == '\x07' {
+                            break;
+                        }
+                        if ch == '\x1b' && chars.peek() == Some(&'\\') {
+                            chars.next();
+                            break;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+fn parse_script_output(name: &str, output: &str) -> (Result<()>, Vec<String>) {
+    let mut exit_code: Option<i32> = None;
+    let mut tail_lines = Vec::new();
+    for raw_line in output.lines() {
+        let cleaned = strip_ansi(raw_line).trim_end_matches('\r').to_owned();
+        if exit_code.is_some() {
+            tail_lines.push(cleaned);
+            continue;
+        }
+        if let Some(rest) = cleaned.strip_prefix("__CM_EXIT=")
+            && !rest.is_empty()
+            && rest.chars().all(|c| c.is_ascii_digit())
+            && let Ok(code) = rest.parse::<i32>()
+        {
+            exit_code = Some(code);
+        }
+    }
+
+    let res = match exit_code {
+        None => Err(CmError::Colab(format!("{name} produced no exit status"))),
+        Some(0) => Ok(()),
+        Some(code) => Err(CmError::Colab(format!("{name} exited with code {code}"))),
+    };
+    (res, tail_lines)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cm_colab::MockColabClient;
+
+    #[test]
+    fn parses_script_exit_markers_with_ansi_and_cr() {
+        let (res, lines) = parse_script_output(
+            "install",
+            "preamble\r\n\x1b[32m__CM_EXIT=0\x1b[0m\r\nline1\r\nline2\n",
+        );
+        assert!(res.is_ok());
+        assert_eq!(lines, vec!["line1", "line2"]);
+
+        let (res, lines) = parse_script_output("install", "__CM_EXIT=3\nerr line\n");
+        let msg = res.unwrap_err().to_string();
+        assert!(msg.contains("install exited with code 3"));
+        assert_eq!(lines, vec!["err line"]);
+
+        let (res, lines) = parse_script_output("start", "no marker here\n");
+        let msg = res.unwrap_err().to_string();
+        assert!(msg.contains("start produced no exit status"));
+        assert!(lines.is_empty());
+    }
+
+    #[tokio::test]
+    async fn run_script_rejects_heredoc_marker_in_body() {
+        let root = std::env::temp_dir().join(format!("cm-mgr-test-{}", uuid::Uuid::new_v4()));
+        let paths = AppPaths {
+            config_dir: root.join("config"),
+            templates_dir: root.join("config/templates"),
+            data_dir: root.join("data"),
+            db_path: root.join("data/state.db"),
+            logs_dir: root.join("data/logs"),
+            colab_adc_file: root.join("config/colab-adc.json"),
+            colab_sessions_file: root.join("colab-sessions.json"),
+            daemon_host: "127.0.0.1".to_owned(),
+            daemon_port: 0,
+        };
+        let db = Database::open(&paths.db_path).unwrap();
+        let mock = Arc::new(MockColabClient::default());
+        let state = ManagerState::new(paths, db, mock.clone(), false).unwrap();
+
+        let err = state
+            .run_script(
+                "workbench",
+                "cm-workbench",
+                "install",
+                "echo hi\n__CM_EOF__\necho bye\n",
+                Duration::from_secs(60),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, CmError::Validation(_)));
+        assert!(mock.state.lock().unwrap().recorded_bash.is_empty());
+
+        let _ = std::fs::remove_dir_all(root);
+    }
 }
