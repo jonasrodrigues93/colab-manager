@@ -8,6 +8,7 @@ use keyring::credential::{Credential, CredentialApi, CredentialBuilderApi, Crede
 use serde::{Deserialize, Serialize};
 use tracing::warn;
 
+use crate::db::Database;
 use crate::error::{CmError, Result};
 use crate::models::Template;
 
@@ -399,6 +400,119 @@ impl CredentialBuilderApi for MemBuilder {
     }
 }
 
+/// Keyring backend that keeps values in the daemon's SQLite database, for
+/// hosts without an OS keyring (containers, headless servers).
+struct SqliteCred {
+    service: String,
+    user: String,
+    db: Database,
+}
+
+fn sqlite_err(e: CmError) -> keyring::Error {
+    keyring::Error::PlatformFailure(Box::new(e))
+}
+
+impl CredentialApi for SqliteCred {
+    fn set_secret(&self, password: &[u8]) -> keyring::Result<()> {
+        self.db
+            .set_secret_value(&self.service, &self.user, password)
+            .map_err(sqlite_err)
+    }
+
+    fn get_secret(&self) -> keyring::Result<Vec<u8>> {
+        self.db
+            .secret_value(&self.service, &self.user)
+            .map_err(sqlite_err)?
+            .ok_or(keyring::Error::NoEntry)
+    }
+
+    fn delete_credential(&self) -> keyring::Result<()> {
+        if self
+            .db
+            .delete_secret_value(&self.service, &self.user)
+            .map_err(sqlite_err)?
+        {
+            Ok(())
+        } else {
+            Err(keyring::Error::NoEntry)
+        }
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+}
+
+struct SqliteBuilder {
+    db: Database,
+}
+
+impl std::fmt::Debug for SqliteCred {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SqliteCred")
+            .field("service", &self.service)
+            .field("user", &self.user)
+            .finish_non_exhaustive()
+    }
+}
+
+impl std::fmt::Debug for SqliteBuilder {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SqliteBuilder")
+    }
+}
+
+impl CredentialBuilderApi for SqliteBuilder {
+    fn build(
+        &self,
+        _target: Option<&str>,
+        service: &str,
+        user: &str,
+    ) -> keyring::Result<Box<Credential>> {
+        Ok(Box::new(SqliteCred {
+            service: service.to_owned(),
+            user: user.to_owned(),
+            db: self.db.clone(),
+        }))
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn persistence(&self) -> CredentialPersistence {
+        CredentialPersistence::UntilDelete
+    }
+}
+
+/// Environment variable that selects where secret values are kept:
+/// `keyring` (default, the OS keyring) or `sqlite` (the daemon's database).
+pub const SECRETS_BACKEND_ENV: &str = "CM_SECRETS_BACKEND";
+
+/// Apply `CM_SECRETS_BACKEND`. Returns the backend in use.
+pub fn install_secrets_backend(db: &Database) -> Result<&'static str> {
+    match std::env::var(SECRETS_BACKEND_ENV)
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "" | "keyring" => Ok("keyring"),
+        "sqlite" => {
+            install_sqlite_keyring(db.clone());
+            Ok("sqlite")
+        }
+        other => Err(CmError::Validation(format!(
+            "invalid {SECRETS_BACKEND_ENV}={other:?}: expected keyring or sqlite"
+        ))),
+    }
+}
+
+/// Keep secret values in `db` instead of the OS keyring, process-wide.
+pub fn install_sqlite_keyring(db: Database) {
+    keyring::set_default_credential_builder(Box::new(SqliteBuilder { db }));
+}
+
 static MEM_KEYRING_INIT: Once = Once::new();
 
 /// Install a process-wide persistent in-memory keyring backend for tests.
@@ -462,6 +576,25 @@ mod tests {
         assert!(list_secrets(&dir, &[]).unwrap().is_empty());
 
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn sqlite_backend_stores_and_deletes_values() {
+        let db = Database::open_in_memory().unwrap();
+        let builder = SqliteBuilder { db: db.clone() };
+        let cred = builder.build(None, KEYRING_SERVICE, "HF_TOKEN").unwrap();
+        assert!(matches!(cred.get_secret(), Err(keyring::Error::NoEntry)));
+
+        cred.set_secret(b"hf_first").unwrap();
+        cred.set_secret(b"hf_second").unwrap();
+        assert_eq!(cred.get_secret().unwrap(), b"hf_second");
+        // Another credential for the same name sees the same row.
+        let again = builder.build(None, KEYRING_SERVICE, "HF_TOKEN").unwrap();
+        assert_eq!(again.get_secret().unwrap(), b"hf_second");
+
+        cred.delete_credential().unwrap();
+        assert!(matches!(cred.get_secret(), Err(keyring::Error::NoEntry)));
+        assert!(matches!(cred.delete_credential(), Err(keyring::Error::NoEntry)));
     }
 
     #[test]

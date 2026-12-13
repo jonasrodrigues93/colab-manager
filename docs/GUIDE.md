@@ -74,6 +74,7 @@ network the page gives you a link and a box to paste the code Google shows.
 | `CM_PORT_RANGE` | `18000-18019` | Every pod gets its local port from this range. Publish the same range (`-p 18000-18019:18000-18019`); widen both together for more pods. |
 | Volume `/data` | — | Google credential, templates, SQLite state, backups, logs. Keep it across upgrades. |
 | `CM_HOST` | `0.0.0.0` | Listen address inside the container; pod bridges follow it. |
+| `CM_SECRETS_BACKEND` | `sqlite` | Template secret values are kept in `state.db` on the volume, since a container has no OS keyring. |
 
 A running pod is reachable at `http://<server>:<pod port>`; the dashboard links
 use the host you opened it with. Run any CLI command with
@@ -180,12 +181,13 @@ limits, `4` wait timeout, `5` daemon unreachable or Colab failure.
 | `~/.local/share/colab-manager/state.db` | SQLite: sessions, pods, spend, history, leases, limits |
 | `~/.local/share/colab-manager/userdata/<pod>/` | User-folder backups (`latest.tar.gz`, `previous.tar.gz`) |
 | `~/.local/share/colab-manager/logs/` | Daemon log (rotated) |
-| OS keyring, service `colab-manager` | Template secret values |
+| OS keyring, service `colab-manager` | Template secret values (`state.db` with `CM_SECRETS_BACKEND=sqlite`) |
 
 In the Docker image all of this lives under the `/data` volume.
 
 Environment overrides: `CM_CONFIG_DIR`, `CM_DATA_DIR`, `CM_HOST`, `CM_PORT`,
-`CM_PORT_RANGE` (pod port range, e.g. `18000-18019`), `CM_BRIDGE_HOST` (pod
+`CM_PORT_RANGE` (pod port range, e.g. `18000-18019`), `CM_SECRETS_BACKEND`
+(`keyring` or `sqlite`), `CM_BRIDGE_HOST` (pod
 bridge listen address, defaults to `CM_HOST`), `COLAB_BIN`,
 `COLAB_CLI_SESSIONS_FILE`, `CM_DAEMON_URL`.
 

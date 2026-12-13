@@ -57,6 +57,8 @@ async fn main() -> anyhow::Result<()> {
     let _ = std::fs::write(&pid_file, std::process::id().to_string());
 
     let db = Database::open(&paths.db_path)?;
+    let secrets_backend = cm_core::secrets::install_secrets_backend(&db)?;
+    info!("template secrets are kept in: {secrets_backend}");
     let colab = Arc::new(CliColabClient::resolve(
         paths.colab_sessions_file.clone(),
         paths.colab_adc_file.clone(),

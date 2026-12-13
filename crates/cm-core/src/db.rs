@@ -153,6 +153,14 @@ impl Database {
             );
             INSERT OR IGNORE INTO settings (id, min_balance_cu, daily_limit_cu)
             VALUES (1, 20.0, 15.0);
+
+            -- Template secret values when CM_SECRETS_BACKEND=sqlite (no OS keyring).
+            CREATE TABLE IF NOT EXISTS secret_values (
+                service TEXT NOT NULL,
+                name TEXT NOT NULL,
+                value BLOB NOT NULL,
+                PRIMARY KEY (service, name)
+            );
             ",
         )?;
 
@@ -974,6 +982,38 @@ impl Database {
             params![i64::from(dismissed)],
         )?;
         Ok(())
+    }
+
+    /// Stored secret value (SQLite secrets backend).
+    pub fn secret_value(&self, service: &str, name: &str) -> Result<Option<Vec<u8>>> {
+        let conn = self.conn.lock().unwrap();
+        Ok(conn
+            .query_row(
+                "SELECT value FROM secret_values WHERE service = ?1 AND name = ?2",
+                params![service, name],
+                |row| row.get::<_, Vec<u8>>(0),
+            )
+            .optional()?)
+    }
+
+    pub fn set_secret_value(&self, service: &str, name: &str, value: &[u8]) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO secret_values (service, name, value) VALUES (?1, ?2, ?3)
+             ON CONFLICT(service, name) DO UPDATE SET value = excluded.value",
+            params![service, name, value],
+        )?;
+        Ok(())
+    }
+
+    /// Returns whether a value was deleted.
+    pub fn delete_secret_value(&self, service: &str, name: &str) -> Result<bool> {
+        let conn = self.conn.lock().unwrap();
+        let n = conn.execute(
+            "DELETE FROM secret_values WHERE service = ?1 AND name = ?2",
+            params![service, name],
+        )?;
+        Ok(n > 0)
     }
 
     pub fn spend_today_cu(&self) -> Result<f64> {
