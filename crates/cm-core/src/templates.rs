@@ -150,9 +150,12 @@ pub fn validate_template(template: &Template) -> Result<()> {
 
 /// Convert an arbitrary display name into a valid template id slug.
 /// Whether `gpu` can be allocated on this account. CPU is always allowed;
-/// with unknown eligibility (`None`) every tier is allowed.
+/// with unknown eligibility (`None`) every tier is allowed. TPU tiers are
+/// always allowed too: Colab reports GPU eligibility (`eligibleGpus`), not
+/// TPU entitlement, so `colab new --tpu ...` is the authority and an
+/// unentitled account fails at allocation instead of at this check.
 pub fn gpu_is_eligible(gpu: GpuTier, eligible: Option<&[GpuTier]>) -> bool {
-    gpu == GpuTier::Cpu || eligible.is_none_or(|list| list.contains(&gpu))
+    gpu == GpuTier::Cpu || gpu.is_tpu() || eligible.is_none_or(|list| list.contains(&gpu))
 }
 
 /// Choose the GPU for a start. The template lists the GPUs it supports; the
@@ -684,5 +687,14 @@ mod tests {
             resolve_start_gpu(&t, None, Some(&[])).unwrap(),
             GpuTier::Cpu
         );
+
+        // TPU tiers stay choosable even when Colab's GPU-only eligibility
+        // list does not mention them; `colab new --tpu` decides entitlement.
+        t.hardware = vec![GpuTier::V6E1, GpuTier::V5E1];
+        assert_eq!(
+            resolve_start_gpu(&t, Some(GpuTier::V6E1), Some(&[GpuTier::L4])).unwrap(),
+            GpuTier::V6E1
+        );
+        assert!(resolve_start_gpu(&t, Some(GpuTier::L4), None).is_err());
     }
 }

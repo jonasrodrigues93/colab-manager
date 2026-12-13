@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use chrono::{Datelike, Utc};
-use cm_core::SpendingLimits;
+use cm_core::{MAX_ALLOC_TIMEOUT_SECS, MIN_ALLOC_TIMEOUT_SECS, SpendingLimits};
 use topcoat::Result;
 use topcoat::context::{Cx, context};
 use topcoat::router::page;
@@ -66,6 +66,9 @@ pub async fn page(cx: &Cx) -> Result<impl View> {
     let mgr = context::<Arc<ManagerState>>(cx);
     let snap = mgr.snapshot()?;
     let saved_init = LimitsDraft::from_limits(snap.limits);
+    let alloc_init = (mgr.alloc_timeout_secs()? / 60).to_string();
+    let alloc_draft = signal(cx, || alloc_init.clone());
+    let alloc_saved = signal(cx, || alloc_init.clone());
 
     let draft = signal(cx, || saved_init.clone());
     let saved = signal(cx, || saved_init.clone());
@@ -75,14 +78,18 @@ pub async fn page(cx: &Cx) -> Result<impl View> {
 
     Ok(view! {
         <section aria-label="Settings">
-            <div class="prof-head">
-                <div>
-                    <h1>"Settings"</h1>
-                    <p>"Spending guardrails shared by the dashboard, the CLI and every agent."</p>
-                </div>
-            </div>
+            <div class="ph"><div><h1>"Settings"</h1><p>"How colab-manager behaves for you — and for every agent acting on your behalf."</p></div></div>
 
-            <div class="set-grid">
+            <div class="set-layout">
+                <nav class="set-nav" aria-label="Settings sections">
+                    <a href="#set-spending">"Spending limits"</a>
+                    <a href="#set-start">"Starting pods"</a>
+                    <a href="#set-hardware">"Hardware"</a>
+                    <a href="#set-account">"Account"</a>
+                    <a href="#set-safety">"Safety net"</a>
+                    <a href="#set-appearance">"Appearance"</a>
+                </nav>
+                <div class="set-col">
                 limits_card(
                     draft_val: $(draft.get()),
                     saved_val: $(saved.get()),
@@ -94,9 +101,18 @@ pub async fn page(cx: &Cx) -> Result<impl View> {
                     toast: toast.clone(),
                 )
 
-                <div class="col">
-                    <div class="card side-card">
-                        <div class="side-head"><h3>"Colab account"</h3></div>
+                start_card(
+                    draft_val: $(alloc_draft.get()),
+                    saved_val: $(alloc_saved.get()),
+                    draft: alloc_draft.clone(),
+                    saved: alloc_saved.clone(),
+                    toast: toast.clone(),
+                )
+
+                crate::calibration::calibration_card()
+
+                    <section class="card side-card panel set-section" id="set-account">
+                        <div class="card-head"><h2>"Account"</h2></div>
                         <div class="acct-row">
                             <span>"Signed in as"</span>
                             <b>
@@ -109,7 +125,7 @@ pub async fn page(cx: &Cx) -> Result<impl View> {
                         </div>
                         <div class="acct-row">
                             <span>"Balance"</span>
-                            <b>
+                            <b id="acct-bal">
                                 if let Some(bal) = snap.balance_cu {
                                     (format!("{bal:.1} credits"))
                                 } else {
@@ -118,7 +134,7 @@ pub async fn page(cx: &Cx) -> Result<impl View> {
                             </b>
                         </div>
                         <div class="acct-row">
-                            <span class="muted">"Used by the dashboard and " <code>"cm"</code></span>
+                            <span class="muted">"Used by the dashboard"</span>
                             if snap.auth_authenticated {
                                 <button
                                     type="button"
@@ -134,29 +150,34 @@ pub async fn page(cx: &Cx) -> Result<impl View> {
                                 <a class="btn small" href="/auth/login">"Sign in"</a>
                             }
                         </div>
-                    </div>
+                    </section>
 
-                    <div class="card side-card">
-                        <div class="side-head">
-                            <h3>"Safety net"</h3>
-                            <span
-                                class="pill on"
-                                style=(if snap.watchdog.connected {
-                                    "background:var(--sage-bg);color:var(--sage-text)"
-                                } else {
-                                    "background:var(--red-bg);color:var(--red)"
-                                })
-                            >
-                                <i></i>
-                                if snap.watchdog.connected { "Active" } else { "Alert" }
-                            </span>
-                        </div>
+                    <section class="card side-card set-section" id="set-safety">
+                        <div class="card-head"><h2>"Safety net"</h2><span
+                            class=(if snap.watchdog.connected { "status on" } else { "status err" })
+                        >
+                            <i></i>
+                            if snap.watchdog.connected { "Active" } else { "Alert" }
+                        </span></div>
                         <p style="font-size:14px;color:var(--ink-2)">
                             "If this computer goes quiet for "
                             <b>"5 minutes"</b>
                             " (asleep, offline, closed), every running pod turns itself off and saves its files first."
                         </p>
-                    </div>
+                    </section>
+
+                    <section class="card side-card set-section" id="set-appearance">
+                        <div class="card-head"><h2>"Appearance"</h2></div>
+                        <div style="padding:0 20px 18px;display:grid;gap:10px">
+                            <p>"Choose how colab-manager looks. " <b style="color:var(--ink)">"System"</b> " follows your operating system setting."</p>
+                            <div class="seg lg" role="group" aria-label="Theme" style="justify-self:start">
+                                <button type="button" data-theme-set="light" aria-pressed="false">"Light"</button>
+                                <button type="button" data-theme-set="dark" aria-pressed="false">"Dark"</button>
+                                <button type="button" data-theme-set="system" aria-pressed="true">"System"</button>
+                            </div>
+                            <p class="hint" id="theme-now" style="margin:0"></p>
+                        </div>
+                    </section>
                 </div>
             </div>
         </section>
@@ -178,6 +199,124 @@ pub async fn page(cx: &Cx) -> Result<impl View> {
     })
 }
 
+#[shard]
+async fn start_card(
+    cx: &Cx,
+    draft_val: String,
+    saved_val: String,
+    draft: Signal<String>,
+    saved: Signal<String>,
+    toast: Signal<Option<String>>,
+) -> Result<impl View> {
+    let min_m = (MIN_ALLOC_TIMEOUT_SECS / 60) as f64;
+    let max_m = (MAX_ALLOC_TIMEOUT_SECS / 60) as f64;
+    let dec = step_f64(&draft_val, -1.0, min_m, Some(max_m));
+    let inc = step_f64(&draft_val, 1.0, min_m, Some(max_m));
+    let dirty = draft_val.trim() != saved_val.trim();
+
+    Ok(view! {
+        <section class="card limits set-section" id="set-start">
+            <div class="card-head" style="padding:0 0 16px">
+                <h2>"Starting pods"</h2>
+                <span class="muted" style="font-size:13px">"Applies to the next start"</span>
+            </div>
+
+            <div class="lim-grid">
+                <div class="lim-tile">
+                    <div class="lim-top">
+                        <span class="lim-name">"Allocation timeout"</span>
+                    </div>
+                    <p class="lim-desc">"How long to wait for Colab to hand over a VM before the start fails. Busy GPUs (A100, G4) can take several minutes."</p>
+                    <div class="stepper">
+                        <button
+                            type="button"
+                            aria-label="Shorter allocation timeout"
+                            @click=$(|_e| draft.set(dec.clone()))
+                        >
+                            "−"
+                        </button>
+                        <span class="stepper-val">
+                            <input
+                                type="number"
+                                id="alloc-timeout"
+                                min=(min_m.to_string())
+                                max=(max_m.to_string())
+                                step="1"
+                                aria-label="Allocation timeout in minutes"
+                                :value=$(draft.read().to_owned())
+                                @input=$(|e: Event| draft.set(e.target.value))
+                            >
+                            <span class="unit">"minutes"</span>
+                        </span>
+                        <button
+                            type="button"
+                            aria-label="Longer allocation timeout"
+                            @click=$(|_e| draft.set(inc.clone()))
+                        >
+                            "+"
+                        </button>
+                    </div>
+                    <div class="lim-now">
+                        <span>(format!("Between {min_m:.0} and {max_m:.0} minutes."))</span>
+                    </div>
+                </div>
+            </div>
+
+            <div class="save">
+                <button
+                    type="button"
+                    class="btn"
+                    id="save-alloc"
+                    disabled=(!dirty)
+                    @click=$(async |_e| {
+                        let d = draft.get();
+                        let res = save_alloc_timeout_proc(d.clone()).await;
+                        if res.is_ok() {
+                            saved.set(d);
+                            toast.set(Some(res.unwrap()));
+                        } else {
+                            toast.set(Some(res.unwrap_err()));
+                        }
+                    })
+                >
+                    "Save"
+                </button>
+                if dirty {
+                    <button
+                        type="button"
+                        class="btn soft"
+                        @click=$(|_e| draft.set(saved.get()))
+                    >
+                        "Discard"
+                    </button>
+                }
+                <span class="state">
+                    if dirty { "Unsaved changes" } else { "Saved" }
+                </span>
+            </div>
+        </section>
+    })
+}
+
+#[procedure]
+pub async fn save_alloc_timeout_proc(cx: &Cx, minutes: String) -> Result<Result<String, String>> {
+    let mgr = context::<Arc<ManagerState>>(cx);
+    let min_m = MIN_ALLOC_TIMEOUT_SECS / 60;
+    let max_m = MAX_ALLOC_TIMEOUT_SECS / 60;
+    let mins = match minutes.trim().parse::<u64>() {
+        Ok(m) if (min_m..=max_m).contains(&m) => m,
+        _ => {
+            return Ok(Err(format!(
+                "Allocation timeout must be between {min_m} and {max_m} minutes."
+            )));
+        }
+    };
+    match mgr.set_alloc_timeout_secs(mins * 60) {
+        Ok(_) => Ok(Ok(format!("Allocation timeout set to {mins} min."))),
+        Err(e) => Ok(Err(e.to_string())),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 #[shard]
 async fn limits_card(
@@ -191,9 +330,24 @@ async fn limits_card(
     saved: Signal<LimitsDraft>,
     toast: Signal<Option<String>>,
 ) -> Result<impl View> {
-    let min_num = draft_val.min_str.trim().parse::<f64>().unwrap_or(0.0).max(0.0);
-    let day_num = draft_val.day_str.trim().parse::<f64>().unwrap_or(1.0).max(1.0);
-    let mo_num = draft_val.month_str.trim().parse::<f64>().unwrap_or(120.0).max(1.0);
+    let min_num = draft_val
+        .min_str
+        .trim()
+        .parse::<f64>()
+        .unwrap_or(0.0)
+        .max(0.0);
+    let day_num = draft_val
+        .day_str
+        .trim()
+        .parse::<f64>()
+        .unwrap_or(1.0)
+        .max(1.0);
+    let mo_num = draft_val
+        .month_str
+        .trim()
+        .parse::<f64>()
+        .unwrap_or(120.0)
+        .max(1.0);
     let cycle_num = draft_val
         .cycle_str
         .trim()
@@ -221,9 +375,9 @@ async fn limits_card(
     };
 
     Ok(view! {
-        <div class="card limits">
-            <div class="side-head">
-                <h3>"Spending limits"</h3>
+        <section class="card limits set-section" id="set-spending">
+            <div class="card-head" style="padding:0 0 16px">
+                <h2>"Spending limits"</h2>
                 <span class="muted" style="font-size:13px">"Checked before every start and while pods run"</span>
             </div>
 
@@ -289,7 +443,7 @@ async fn limits_card(
                             "+"
                         </button>
                     </div>
-                    <div class="lim-now">
+                    <div class="lim-now" id="lim-min-now">
                         if let Some(bal) = balance_cu {
                             let head = bal - min_num;
                             <span>
@@ -369,7 +523,7 @@ async fn limits_card(
                             "+"
                         </button>
                     </div>
-                    <div class="lim-now">
+                    <div class="lim-now" id="lim-day-now">
                         <span>"Today " <b>(format!("{today_spent_cu:.1}"))</b> " of " (format!("{day_num:.0}"))</span>
                         <div class="track">
                             <span style=(format!("width:{day_pct:.1}%;background:var(--warm)"))></span>
@@ -456,7 +610,7 @@ async fn limits_card(
                             "+"
                         </button>
                     </div>
-                    <div class="lim-now">
+                    <div class="lim-now" id="lim-mo-now">
                         if draft_val.month_on {
                             <span>"This cycle " <b>(format!("{month_spent_cu:.1}"))</b> " of " (format!("{mo_num:.0}"))</span>
                             <div class="track">
@@ -530,7 +684,7 @@ async fn limits_card(
                             "+"
                         </button>
                     </div>
-                    <div class="lim-now">
+                    <div class="lim-now" id="lim-cycle-now">
                         <span>"Next reset " <b>(next_reset)</b> " · days 29–31 are not allowed"</span>
                     </div>
                 </div>
@@ -540,6 +694,7 @@ async fn limits_card(
                 <button
                     type="button"
                     class="btn"
+                    id="save-limits"
                     disabled=(!dirty)
                     @click=$(async |_e| {
                         let d = draft.get();
@@ -564,12 +719,13 @@ async fn limits_card(
                     <button
                         type="button"
                         class="btn soft"
+                        id="reset-limits"
                         @click=$(|_e| draft.set(saved.get()))
                     >
                         "Discard"
                     </button>
                 }
-                <span class="state">
+                <span class="state" id="lim-state">
                     if dirty {
                         "Unsaved changes"
                     } else {
@@ -577,7 +733,7 @@ async fn limits_card(
                     }
                 </span>
             </div>
-        </div>
+        </section>
     })
 }
 
@@ -606,7 +762,7 @@ pub async fn save_limits_proc(
             Ok(v) if v > 0.0 => Some(v),
             _ => {
                 return Ok(Err(
-                    "Monthly limit must be greater than 0 (or off).".to_owned(),
+                    "Monthly limit must be greater than 0 (or off).".to_owned()
                 ));
             }
         }
@@ -622,7 +778,7 @@ pub async fn save_limits_proc(
         month_start_day,
     }) {
         Ok(_) => Ok(Ok(
-            "Limits saved. They apply to you and to every agent.".to_owned(),
+            "Limits saved. They apply to you and to every agent.".to_owned()
         )),
         Err(e) => Ok(Err(e.to_string())),
     }

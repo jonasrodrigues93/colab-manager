@@ -54,11 +54,13 @@ pub trait ColabClient: Send + Sync {
         raw_json: &'a str,
     ) -> BoxFuture<'a, Result<CompletedOAuthLogin>>;
     fn logout<'a>(&'a self) -> BoxFuture<'a, Result<()>>;
+    /// Allocate a VM. `alloc_timeout` bounds how long Colab may take.
     fn new_session<'a>(
         &'a self,
         session_name: &'a str,
         gpu: GpuTier,
         high_mem: bool,
+        alloc_timeout: Duration,
     ) -> BoxFuture<'a, Result<String>>;
     fn stop_session<'a>(&'a self, session_name: &'a str) -> BoxFuture<'a, Result<()>>;
     fn exec_python<'a>(
@@ -349,17 +351,22 @@ impl ColabClient for CliColabClient {
         session_name: &'a str,
         gpu: GpuTier,
         high_mem: bool,
+        alloc_timeout: Duration,
     ) -> BoxFuture<'a, Result<String>> {
         Box::pin(async move {
             let mut args = vec!["new", "-s", session_name];
-            if let Some(flag) = gpu.colab_gpu_flag() {
+            if let Some(flag) = gpu.colab_tpu_flag() {
+                args.push("--tpu");
+                args.push(flag);
+            } else if let Some(flag) = gpu.colab_gpu_flag() {
                 args.push("--gpu");
                 args.push(flag);
             }
-            if high_mem {
+            // v5e-1/v6e-1 have a single shape; --high-mem is ignored for them.
+            if high_mem && !gpu.is_tpu() {
                 args.push("--high-mem");
             }
-            self.run_colab(&args, None, self.cmd_timeout).await?;
+            self.run_colab(&args, None, alloc_timeout).await?;
             self.read_endpoint_from_sessions_json(session_name)
         })
     }
@@ -622,6 +629,8 @@ pub struct MockState {
     pub download_fixtures: HashMap<String, Vec<u8>>,
     pub download_error: Option<String>,
     pub fail_keepalive_sessions: std::collections::HashSet<String>,
+    /// Account rate `get_usage` reports while any VM is active.
+    pub rate_cu_h: f64,
 }
 
 impl Default for MockState {
@@ -643,6 +652,7 @@ impl Default for MockState {
             download_fixtures: HashMap::new(),
             download_error: None,
             fail_keepalive_sessions: std::collections::HashSet::new(),
+            rate_cu_h: 0.0,
         }
     }
 }
@@ -750,6 +760,7 @@ impl ColabClient for MockColabClient {
         session_name: &'a str,
         gpu: GpuTier,
         _high_mem: bool,
+        _alloc_timeout: Duration,
     ) -> BoxFuture<'a, Result<String>> {
         Box::pin(async move {
             let delay = self.state.lock().unwrap().step_delay;
@@ -773,6 +784,8 @@ impl ColabClient for MockColabClient {
                     shape: "Standard".to_owned(),
                     variant: if gpu == GpuTier::Cpu {
                         "DEFAULT".to_owned()
+                    } else if gpu.is_tpu() {
+                        "TPU".to_owned()
                     } else {
                         "GPU".to_owned()
                     },
@@ -900,7 +913,7 @@ impl ColabClient for MockColabClient {
             }
             Ok(ColabUsage {
                 balance_cu: st.balance_cu,
-                rate_cu_h: 0.0,
+                rate_cu_h: if st.active.is_empty() { 0.0 } else { st.rate_cu_h },
                 assignments_count: st.active.len() as u32,
                 eligible_gpus: st.eligible_gpus.clone(),
             })

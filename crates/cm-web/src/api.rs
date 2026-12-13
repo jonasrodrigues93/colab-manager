@@ -3,7 +3,7 @@ use std::sync::Arc;
 use cm_core::secrets::SecretInfo;
 use cm_core::templates::ScriptKind;
 use cm_core::{
-    CmError, EventKind, GpuTier, HistorySnapshot, Lease, PodRecord, PodView, SessionRecord,
+    CalibrationStatus, CmError, EventKind, GpuTier, HistorySnapshot, Lease, PodRecord, PodView, SessionRecord,
     SpendingLimits, StatusSnapshot, Template,
 };
 use futures_core::Stream;
@@ -712,6 +712,61 @@ pub async fn refresh_usage(cx: &Cx) -> Result<Json<StatusSnapshot>> {
     mgr.sample_usage().await;
     let snap = mgr.snapshot().map_err(api_err)?;
     Ok(Json(snap))
+}
+
+#[route(GET "/api/v1/calibration")]
+pub async fn get_calibration(cx: &Cx) -> Result<Json<CalibrationStatus>> {
+    let mgr = context::<Arc<ManagerState>>(cx);
+    Ok(Json(mgr.calibration_status()))
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct CalibrationRequest {
+    /// Types to measure (e.g. `["t4", "h100"]`). Empty: every calibratable type.
+    #[serde(default)]
+    pub gpus: Vec<String>,
+    /// Only types with no hardware or no cost measured yet.
+    #[serde(default)]
+    pub missing_only: bool,
+}
+
+#[route(POST "/api/v1/calibration")]
+pub async fn start_calibration(
+    cx: &Cx,
+    Json(req): Json<CalibrationRequest>,
+) -> Result<Json<CalibrationStatus>> {
+    let mgr = context::<Arc<ManagerState>>(cx).clone();
+    let mut gpus = Vec::new();
+    for g in &req.gpus {
+        match GpuTier::parse(g) {
+            Some(t) => gpus.push(t),
+            None => {
+                return Err(api_err(CmError::Validation(format!("unknown type '{g}'"))));
+            }
+        }
+    }
+    if req.missing_only {
+        let missing = mgr.unmeasured_gpus();
+        gpus = if gpus.is_empty() {
+            missing
+        } else {
+            gpus.into_iter().filter(|g| missing.contains(g)).collect()
+        };
+        if gpus.is_empty() {
+            return Err(api_err(CmError::Validation(
+                "every type is already measured".to_owned(),
+            )));
+        }
+    }
+    mgr.start_calibration(gpus).await.map_err(api_err)?;
+    Ok(Json(mgr.calibration_status()))
+}
+
+#[route(POST "/api/v1/calibration/cancel")]
+pub async fn cancel_calibration(cx: &Cx) -> Result<Json<CalibrationStatus>> {
+    let mgr = context::<Arc<ManagerState>>(cx);
+    mgr.cancel_calibration().map_err(api_err)?;
+    Ok(Json(mgr.calibration_status()))
 }
 
 #[derive(Debug, Serialize)]

@@ -1,4 +1,5 @@
 pub mod api;
+pub mod calibration;
 pub mod history;
 pub mod manager;
 pub mod secrets;
@@ -99,10 +100,7 @@ async fn root_layout(cx: &Cx, slot: Slot<'_>) -> Result<impl View> {
         _ => "Daemon ready".to_owned(),
     };
 
-    let missing_secrets_count = snap
-        .as_ref()
-        .map(|s| s.missing_secrets.len())
-        .unwrap_or(0);
+    let missing_secrets_count = snap.as_ref().map(|s| s.missing_secrets.len()).unwrap_or(0);
 
     let is_home = href!(page).is_current(cx);
     let is_templates = href!(templates::page).is_current(cx);
@@ -116,6 +114,99 @@ async fn root_layout(cx: &Cx, slot: Slot<'_>) -> Result<impl View> {
     let history_attrs = link_attrs(cx, href!(history::page), mode);
     let settings_attrs = link_attrs(cx, href!(settings::page), mode);
 
+    // Sidebar wallet (design v2): balance, burn rate and limit usage at a glance.
+    let (w_bal, w_runway, w_burn, w_burn_idle, w_day_t, w_day_pct, w_mo_t, w_mo_pct, w_email) =
+        match snap.as_ref() {
+            Some(s) => {
+                let bal = s.balance_cu;
+                let bal_t = bal
+                    .map(|b| format!("{b:.1}"))
+                    .unwrap_or_else(|| "—".to_owned());
+                let cycle = {
+                    use chrono::Datelike;
+                    let start = u32::from(s.limits.month_start_day.clamp(1, 28));
+                    let d = s.now.day();
+                    if d >= start {
+                        d - start + 1
+                    } else {
+                        let first = s.now.date_naive().with_day(1).unwrap_or(s.now.date_naive());
+                        let prev_last = (first - chrono::Duration::days(1)).day();
+                        prev_last + d + 1 - start
+                    }
+                };
+                let runway = match bal {
+                    Some(b) if s.live_rate_cu_h > 0.0 => {
+                        let h = b / s.live_rate_cu_h;
+                        if h >= 48.0 {
+                            format!(
+                                "Lasts ~{:.0} days at this pace · cycle day {cycle}",
+                                h / 24.0
+                            )
+                        } else {
+                            format!("Lasts ~{h:.0} h at this pace · cycle day {cycle}")
+                        }
+                    }
+                    _ => format!("Nothing running · cycle day {cycle}"),
+                };
+                let running_n = s.pods.iter().filter(|p| p.active_session.is_some()).count();
+                let (burn, burn_idle) = if s.live_rate_cu_h > 0.0 {
+                    (
+                        format!(
+                            "{:.1} cr/h now · {}",
+                            s.live_rate_cu_h,
+                            if running_n == 1 {
+                                "1 pod".to_owned()
+                            } else {
+                                format!("{running_n} pods")
+                            }
+                        ),
+                        false,
+                    )
+                } else {
+                    ("No pod is spending".to_owned(), true)
+                };
+                let day_pct = ((s.today_spent_cu / s.limits.daily_limit_cu.max(1.0)) * 100.0)
+                    .clamp(0.0, 100.0);
+                let (mo_t, mo_pct) = match s.monthly_limit_cu {
+                    Some(m) if m > 0.0 => (
+                        format!("{:.1} / {m:.0}", s.month_spent_cu),
+                        ((s.month_spent_cu / m) * 100.0).clamp(0.0, 100.0),
+                    ),
+                    _ => (format!("{:.1} / off", s.month_spent_cu), 0.0),
+                };
+                (
+                    bal_t,
+                    runway,
+                    burn,
+                    burn_idle,
+                    format!("{:.1} / {:.0}", s.today_spent_cu, s.limits.daily_limit_cu),
+                    day_pct,
+                    mo_t,
+                    mo_pct,
+                    s.auth_email.clone().unwrap_or_else(|| {
+                        if s.auth_authenticated {
+                            "Google Colab".to_owned()
+                        } else {
+                            "Not signed in".to_owned()
+                        }
+                    }),
+                )
+            }
+            None => (
+                "—".to_owned(),
+                "Daemon ready".to_owned(),
+                "No pod is spending".to_owned(),
+                true,
+                "—".to_owned(),
+                0.0,
+                "—".to_owned(),
+                0.0,
+                "Not signed in".to_owned(),
+            ),
+        };
+    let w_day_style = format!("width:{w_day_pct:.1}%");
+    let w_mo_style = format!("width:{w_mo_pct:.1}%");
+
     Ok(view! {
         <!DOCTYPE html>
         <html lang="en">
@@ -123,39 +214,62 @@ async fn root_layout(cx: &Cx, slot: Slot<'_>) -> Result<impl View> {
                 <meta charset="utf-8">
                 <meta name="viewport" content="width=device-width, initial-scale=1">
                 <title>"colab-manager"</title>
+                <script>"try{var t=localStorage.getItem('cm-theme')||'system';var d=window.matchMedia('(prefers-color-scheme: dark)').matches;var dark=t==='dark'?true:(t==='system'?d:false);document.documentElement.dataset.themeMode=t;document.documentElement.dataset.theme=dark?'dark':'light';}catch(e){document.documentElement.dataset.theme='light';}"</script>
                 <link rel="preconnect" href="https://fonts.googleapis.com">
                 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin="">
                 <link
-                    href="https://fonts.googleapis.com/css2?family=Figtree:wght@400..700&display=swap"
+                    href="https://fonts.googleapis.com/css2?family=Instrument+Sans:wght@400;500;600;700&family=JetBrains+Mono:wght@500;600&display=swap"
                     rel="stylesheet"
                 >
                 <link rel="stylesheet" href=(format!("/app.css?v={}", styles_version()))>
-                <script defer="" src=(href!(app_js))></script>
+                <script defer="" src=(format!("/app.js?v={}", js_version()))></script>
                 topcoat::runtime::script()
             </head>
             <body>
-                <header class="top">
-                    <a class="logo" href=(href!(page))>
-                        <i aria-hidden="true"></i>
+                <aside class="side">
+                    <a class="brand" href=(href!(page))>
+                        <span class="mark" aria-hidden="true"></span>
                         "colab-manager"
                     </a>
-                    <nav class="tabs" aria-label="Main">
+                    <div class="wallet">
+                        <span class="wl">"Available credits"</span>
+                        <div class="wb">(w_bal) <small>"credits"</small></div>
+                        <p class="w-runway">(w_runway)</p>
+                        <span class=(if w_burn_idle { "w-burn idle" } else { "w-burn" })>
+                            <i aria-hidden="true"></i>
+                            (w_burn)
+                        </span>
+                        <div class="w-rows">
+                            <div>
+                                <div class="w-row"><span>"Today's limit"</span><b>(w_day_t)</b></div>
+                                <div class="w-bar"><i style=(w_day_style)></i></div>
+                            </div>
+                            <div>
+                                <div class="w-row"><span>"This month"</span><b>(w_mo_t)</b></div>
+                                <div class="w-bar alt"><i style=(w_mo_style)></i></div>
+                            </div>
+                        </div>
+                    </div>
+                    <nav class="nav" aria-label="Main">
                         <a
                             (home_attrs)
                             aria-current=(if is_home { "page" } else { "false" })
                         >
+                            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="4" width="7" height="7" rx="2"></rect><rect x="13" y="4" width="7" height="7" rx="2"></rect><rect x="4" y="13" width="7" height="7" rx="2"></rect><rect x="13" y="13" width="7" height="7" rx="2"></rect></svg>
                             "Dashboard"
                         </a>
                         <a
                             (templates_attrs)
                             aria-current=(if is_templates { "page" } else { "false" })
                         >
+                            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 4l9 5-9 5-9-5z"></path><path d="M3 13l9 5 9-5"></path></svg>
                             "Templates"
                         </a>
                         <a
                             (secrets_attrs)
                             aria-current=(if is_secrets { "page" } else { "false" })
                         >
+                            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="8" cy="15" r="3.5"></circle><path d="M10.5 12.5L19 4M16 7l2.5 2.5M14 9l2 2"></path></svg>
                             "Secrets"
                             if missing_secrets_count > 0 {
                                 <span class="nav-badge">(missing_secrets_count)</span>
@@ -165,23 +279,30 @@ async fn root_layout(cx: &Cx, slot: Slot<'_>) -> Result<impl View> {
                             (history_attrs)
                             aria-current=(if is_history { "page" } else { "false" })
                         >
+                            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="8.5"></circle><path d="M12 7.5V12l3 2"></path></svg>
                             "History"
                         </a>
                         <a
                             (settings_attrs)
                             aria-current=(if is_settings { "page" } else { "false" })
                         >
+                            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7h16M4 12h16M4 17h16"></path><circle cx="9" cy="7" r="2.2" fill="var(--side)"></circle><circle cx="15" cy="12" r="2.2" fill="var(--side)"></circle><circle cx="8" cy="17" r="2.2" fill="var(--side)"></circle></svg>
                             "Settings"
                         </a>
                     </nav>
-                    <div class="top-right">
-                        <span class="hb-pill" title="If this computer goes quiet for 5 minutes, open pods turn themselves off.">
-                            <span class=(if wd_ok { "dot" } else { "dot warn" }) aria-hidden="true"></span>
-                            <span>(hb_text)</span>
+                    <div class="side-foot">
+                        <span class="hb">
+                            <i class=(if wd_ok { "" } else { "warn" }) id="hb-dot" aria-hidden="true"></i>
+                            (hb_text)
                         </span>
-                        <a class="btn" href="/?deploy=1">"+ Deploy pod"</a>
+                        <span>"Pods turn themselves off if this computer goes quiet for 5 minutes."</span>
+                        <span class="acct">
+                            <span class="avatar" aria-hidden="true">"U"</span>
+                            <b>(w_email)</b>
+                            <button class="theme-toggle" id="theme-toggle" type="button" aria-pressed="false" title="Dark mode" aria-label="Dark mode"></button>
+                        </span>
                     </div>
-                </header>
+                </aside>
 
                 <main>
                     (slot)
@@ -304,7 +425,66 @@ impl IntoResponse for JsResponse {
 #[route(GET "/app.js")]
 pub async fn app_js(cx: &Cx) -> Result<JsResponse> {
     let _ = cx;
-    Ok(JsResponse(
-        "document.addEventListener('click',function(e){var b=e.target.closest('[data-copy]');if(b&&navigator.clipboard){navigator.clipboard.writeText(b.dataset.copy);}});",
-    ))
+    Ok(JsResponse(APP_JS))
 }
+
+/// Changes whenever the JS does, so browsers drop their cached copy
+/// (the sidebar theme toggle stopped working once because of this).
+fn js_version() -> &'static str {
+    static VERSION: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    VERSION.get_or_init(|| {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        APP_JS.hash(&mut h);
+        format!("{:x}", h.finish() & 0xffff_ffff)
+    })
+}
+
+// Theme handling (light/dark/system) + copy buttons. The pre-paint
+// resolution lives inline in the layout <head>; this keeps the
+// sidebar toggle and the Settings appearance control in sync.
+const APP_JS: &str = r#"(function(){
+/* Consume one-shot query params (?deploy=1&pick=...&pod=...) so a refresh
+   does not reopen the deploy modal / pod drawer. The server already used
+   them to render the initial state; strip them from the address bar. */
+function cleanUrl(u){
+  try{
+    var x=new URL(u,location.href);
+    ['deploy','start','pick','pod'].forEach(function(k){x.searchParams.delete(k);});
+    var s=x.searchParams.toString();
+    return x.pathname+(s?('?'+s):'')+x.hash;
+  }catch(e){return u;}
+}
+['pushState','replaceState'].forEach(function(m){
+  var orig=history[m].bind(history);
+  history[m]=function(st,t,u){return orig(st,t,typeof u==='string'?cleanUrl(u):u);};
+});
+if(/[?&](deploy|start|pick|pod)=/.test(location.search)){
+  history.replaceState(null,'',cleanUrl(location.pathname+location.search+location.hash));
+}
+var MOON='<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M20 13.5A8.5 8.5 0 1 1 10.5 4a6.8 6.8 0 0 0 9.5 9.5z"/></svg>';
+var SUN='<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><circle cx="12" cy="12" r="4"/><path d="M12 2.5v2M12 19.5v2M2.5 12h2M19.5 12h2M5 5l1.4 1.4M17.6 17.6L19 19M19 5l-1.4 1.4M6.4 17.6L5 19"/></svg>';
+function apply(mode,save){
+  var dark=mode==='dark'||(mode==='system'&&window.matchMedia('(prefers-color-scheme: dark)').matches);
+  document.documentElement.dataset.theme=dark?'dark':'light';
+  document.documentElement.dataset.themeMode=mode;
+  if(save){try{localStorage.setItem('cm-theme',mode);}catch(e){}}
+  var t=document.getElementById('theme-toggle');
+  if(t){t.innerHTML=dark?SUN:MOON;t.setAttribute('aria-pressed',dark?'true':'false');t.title=dark?'Light mode':'Dark mode';t.setAttribute('aria-label',dark?'Switch to light mode':'Switch to dark mode');}
+  document.querySelectorAll('[data-theme-set]').forEach(function(b){b.setAttribute('aria-pressed',b.dataset.themeSet===mode?'true':'false');});
+  var n=document.getElementById('theme-now');
+  if(n){n.textContent=mode==='system'?('Currently '+(dark?'dark':'light')+', following your system.'):('Currently '+(dark?'dark':'light')+'.');}
+}
+apply(document.documentElement.dataset.themeMode||'system',false);
+document.addEventListener('click',function(e){
+  var t=e.target.closest('#theme-toggle');
+  if(t){apply(document.documentElement.dataset.theme==='dark'?'light':'dark',true);return;}
+  var s=e.target.closest('[data-theme-set]');
+  if(s){apply(s.dataset.themeSet,true);return;}
+  var b=e.target.closest('[data-copy]');
+  if(b&&navigator.clipboard){navigator.clipboard.writeText(b.dataset.copy);}
+});
+window.matchMedia('(prefers-color-scheme: dark)').addEventListener('change',function(){
+  if(document.documentElement.dataset.themeMode==='system'){apply('system',false);}
+});
+})();"#;

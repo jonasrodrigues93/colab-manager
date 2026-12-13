@@ -1,0 +1,1757 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>colab-manager — design v2</title>
+<script>
+/* Resolve theme before first paint: saved choice wins, otherwise follow the OS. */
+try {
+  var saved = localStorage.getItem("cm-theme") || "system";
+  var prefersDark = window.matchMedia("(prefers-color-scheme: dark)").matches;
+  document.documentElement.dataset.themeMode = saved;
+  document.documentElement.dataset.theme = saved === "dark" || (saved === "system" && prefersDark) ? "dark" : "light";
+} catch (e) { document.documentElement.dataset.theme = "light"; }
+</script>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Instrument+Sans:wght@400;500;600;700&family=JetBrains+Mono:wght@500;600&display=swap" rel="stylesheet">
+<style>
+/* colab-manager UI prototype (sample data) — design v2.
+   Direction: "Console, but friendly".
+   A dark side rail holds what must never be out of sight: credits, burn rate, navigation.
+   A bright, cool, crisp content area holds the work: pods, usage, activity.
+   One accent colour for actions; colour elsewhere only means something
+   (green running, indigo preparing, amber caution, red problem).
+   Non-technical users read the first line of each pod; technical detail is one click away. */
+:root {
+  --bg: #F3F4F7;
+  --surface: #FFFFFF;
+  --surface-2: #F8F9FB;
+  --surface-3: #EEF0F4;
+  --line: #E4E7EC;
+  --line-2: #CDD3DD;
+  --ink: #101322;
+  --ink-2: #3F4658;
+  --muted: #667085;
+  --faint: #A6ADBB;
+  --side: #0E1220;
+  --side-2: #171C2E;
+  --side-line: #262C42;
+  --side-ink: #EEF0F6;
+  --side-muted: #8F97AD;
+  --accent: #5461E0;
+  --accent-2: #4350C9;
+  --accent-soft: #ECEEFD;
+  --run: #17A34A;
+  --run-soft: #E1F5E8;
+  --run-ink: #0E7A36;
+  --amber: #D98A0B;
+  --amber-soft: #FDF1DC;
+  --amber-ink: #8A5600;
+  --red: #D93A3A;
+  --red-soft: #FCE9E9;
+  --red-line: #F3C2C2;
+  --amber-line: #F0D9AC;
+  --primary: #101322;
+  --primary-hover: #262B3F;
+  --primary-ink: #FFFFFF;
+  --code-bg: #141828;
+  --code-ink: #C9CEDC;
+  --code-muted: #9AA2B8;
+  --tint-coral-bg: #FDEEE4;  --tint-coral-fg: #B4531F;  --tint-coral: #F0874A;
+  --tint-indigo-bg: #ECEEFD; --tint-indigo-fg: #3A4CB8; --tint-indigo: #5B74E8;
+  --tint-teal-bg: #E3F5EF;   --tint-teal-fg: #17705B;   --tint-teal: #2AA98C;
+  --tint-slate-bg: #EEF0F4;  --tint-slate-fg: #3F4658;  --tint-slate: #8F97AD;
+  --r: 14px;
+  --r-s: 9px;
+  --shadow: 0 1px 2px rgba(16, 19, 34, .05);
+  --shadow-lg: 0 2px 6px rgba(16, 19, 34, .06), 0 18px 40px -12px rgba(16, 19, 34, .22);
+  --mono: "JetBrains Mono", ui-monospace, Menlo, monospace;
+  --max: 1240px;
+}
+/* Dark theme — same layout, same meanings, deeper surfaces. */
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --bg: #0E1116;
+  --surface: #171B23;
+  --surface-2: #1D222C;
+  --surface-3: #262D3A;
+  --line: #282F3C;
+  --line-2: #3B4455;
+  --ink: #E9ECF2;
+  --ink-2: #B8C0CF;
+  --muted: #8B95A8;
+  --faint: #616B7E;
+  --side: #12151D;
+  --side-2: #1C212D;
+  --side-line: #282F3C;
+  --accent: #7C86FF;
+  --accent-2: #9AA3FF;
+  --accent-soft: #232946;
+  --run-soft: #14301F;
+  --run-ink: #63CE8F;
+  --amber: #E8A33B;
+  --amber-soft: #382A10;
+  --amber-ink: #EFC26E;
+  --red: #F27373;
+  --red-soft: #3A2121;
+  --red-line: #5E3232;
+  --amber-line: #5E4A22;
+  --primary: #E9ECF2;
+  --primary-hover: #FFFFFF;
+  --primary-ink: #12151D;
+  --code-bg: #0B0E15;
+  --tint-coral-bg: #3A2415;  --tint-coral-fg: #F6A874;
+  --tint-indigo-bg: #232A4E; --tint-indigo-fg: #A8B3FF;
+  --tint-teal-bg: #123229;   --tint-teal-fg: #64CFB6;
+  --tint-slate-bg: #242B39;  --tint-slate-fg: #B8C0CF;
+  --shadow: 0 1px 2px rgba(0, 0, 0, .35);
+  --shadow-lg: 0 2px 6px rgba(0, 0, 0, .4), 0 18px 40px -12px rgba(0, 0, 0, .55);
+}
+:root { color-scheme: light; }
+:root[data-theme="dark"] { color-scheme: dark; }
+* { box-sizing: border-box; }
+html { background: var(--bg); }
+body {
+  margin: 0; color: var(--ink); background: var(--bg);
+  font: 400 15px/1.5 "Instrument Sans", system-ui, sans-serif;
+  -webkit-font-smoothing: antialiased; font-variant-numeric: tabular-nums;
+  display: grid; grid-template-columns: 264px minmax(0, 1fr); min-height: 100vh;
+}
+button, input, select, textarea { font: inherit; color: inherit; }
+button { cursor: pointer; }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: 8px; }
+[hidden] { display: none !important; }
+h1, h2, h3, p { margin: 0; }
+.muted { color: var(--muted); }
+.mono { font-family: var(--mono); }
+
+/* ---------- Side rail ---------- */
+.side {
+  position: sticky; top: 0; height: 100vh; display: flex; flex-direction: column; gap: 18px;
+  padding: 20px 14px 16px; background: var(--side); color: var(--side-ink);
+  border-right: 1px solid var(--side-line);
+}
+.brand { display: flex; align-items: center; gap: 10px; padding: 0 8px; font-weight: 700; font-size: 16px; letter-spacing: -.01em; }
+.mark { width: 24px; height: 24px; border-radius: 7px; background: var(--accent); position: relative; flex: none; }
+.mark::after { content: ""; position: absolute; inset: 7px 7px 7px 7px; border-radius: 50%; background: #fff; opacity: .95; }
+.wallet { padding: 2px 8px 0; }
+.wl { font-size: 11.5px; font-weight: 600; letter-spacing: .06em; text-transform: uppercase; color: var(--side-muted); }
+.wb { font-size: 30px; font-weight: 700; letter-spacing: -.02em; line-height: 1.15; margin-top: 4px; }
+.wb small { font-size: 13px; font-weight: 500; color: var(--side-muted); margin-left: 4px; letter-spacing: 0; }
+.w-runway { font-size: 12.5px; color: var(--side-muted); margin-top: 2px; }
+.w-burn { display: inline-flex; align-items: center; gap: 7px; margin-top: 10px; font-size: 12.5px; font-weight: 600; color: #C7CCFF; }
+:root[data-theme="dark"] .w-burn { color: var(--accent-2); }
+.w-burn i { width: 7px; height: 7px; border-radius: 50%; background: #8B96FF; flex: none; }
+.w-burn.idle { color: var(--side-muted); }
+.w-burn.idle i { background: var(--faint); }
+.w-rows { display: grid; gap: 8px; margin-top: 14px; }
+.w-row { display: flex; justify-content: space-between; font-size: 12px; color: var(--side-muted); }
+.w-row b { color: var(--side-ink); font-weight: 600; }
+.w-bar { height: 4px; border-radius: 99px; background: var(--side-line); overflow: hidden; margin-top: 4px; }
+.w-bar i { display: block; height: 100%; border-radius: 99px; background: #8B96FF; transition: width .5s ease; }
+.w-bar.alt i { background: #5B6480; }
+.nav { display: grid; gap: 2px; }
+.nav button {
+  display: flex; align-items: center; gap: 11px; width: 100%; text-align: left;
+  border: 0; background: none; padding: 8px 10px; border-radius: 9px; color: var(--side-muted); font-weight: 500; font-size: 14.5px;
+}
+.nav button svg { width: 17px; height: 17px; flex: none; }
+.nav button:hover { color: var(--side-ink); background: rgba(255, 255, 255, .05); }
+.nav button[aria-current="page"] { color: var(--side-ink); background: var(--side-2); }
+.nav .badge { margin-left: auto; min-width: 19px; height: 19px; padding: 0 6px; border-radius: 99px; background: var(--red); color: #fff; font-size: 11.5px; font-weight: 700; display: grid; place-items: center; }
+.side-foot { margin-top: auto; padding: 12px 10px 2px; border-top: 1px solid var(--side-line); display: grid; gap: 8px; font-size: 12.5px; color: var(--side-muted); }
+.hb { display: flex; align-items: center; gap: 8px; color: var(--side-ink); font-weight: 600; }
+.hb i { width: 8px; height: 8px; border-radius: 50%; background: #34C46F; box-shadow: 0 0 0 0 rgba(52, 196, 111, .6); flex: none; }
+.hb i.beat { animation: beat 1s ease-out; }
+@keyframes beat { to { box-shadow: 0 0 0 8px rgba(52, 196, 111, 0); } }
+.acct { display: flex; align-items: center; gap: 8px; }
+.theme-toggle { margin-left: auto; width: 30px; height: 30px; flex: none; border: 1px solid var(--side-line); border-radius: 8px; background: none; color: var(--side-muted); display: grid; place-items: center; transition: color .15s, border-color .15s; }
+.theme-toggle svg { width: 15px; height: 15px; }
+.theme-toggle:hover { color: var(--side-ink); border-color: var(--side-muted); }
+.acct b { color: var(--side-ink); font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.avatar { width: 22px; height: 22px; border-radius: 50%; background: #2B3250; color: #C7CCFF; display: grid; place-items: center; font-size: 10.5px; font-weight: 700; flex: none; }
+
+/* ---------- Main ---------- */
+main { min-width: 0; max-width: calc(var(--max) + 72px); padding: 28px 36px 72px; width: 100%; justify-self: center; }
+.ph { display: flex; justify-content: space-between; align-items: flex-end; gap: 20px; flex-wrap: wrap; margin-bottom: 22px; }
+.ph h1 { font-size: 26px; font-weight: 700; letter-spacing: -.025em; }
+.ph p { color: var(--muted); font-size: 14.5px; margin-top: 2px; max-width: 62ch; }
+.ph p code { font: 500 12.5px var(--mono); background: var(--surface-3); padding: 1px 6px; border-radius: 5px; color: var(--ink-2); }
+
+.card { background: var(--surface); border: 1px solid var(--line); border-radius: var(--r); box-shadow: var(--shadow); min-width: 0; }
+.panel { overflow: clip; }
+.card-head { display: flex; justify-content: space-between; align-items: center; gap: 10px 12px; flex-wrap: wrap; padding: 16px 20px; }
+.card-head h2, .card-head h3 { font-size: 15.5px; font-weight: 600; letter-spacing: -.01em; }
+.card-head .sub { font-size: 13px; color: var(--muted); font-weight: 400; margin-left: 8px; }
+.card-sep { height: 1px; background: var(--line); margin: 0 20px; }
+.grid { display: grid; grid-template-columns: minmax(0, 1fr) 352px; gap: 20px; align-items: start; }
+.col { display: grid; gap: 20px; min-width: 0; }
+
+/* ---------- Controls ---------- */
+.btn { border: 1px solid transparent; border-radius: 10px; padding: 9px 16px; font-weight: 600; font-size: 14px; display: inline-flex; align-items: center; justify-content: center; gap: 7px; white-space: nowrap; transition: background .15s, border-color .15s, color .15s, box-shadow .15s; }
+.btn svg { width: 14px; height: 14px; }
+.btn.primary { background: var(--primary); color: var(--primary-ink); box-shadow: 0 1px 2px rgba(16, 19, 34, .18); }
+.btn.primary:hover { background: var(--primary-hover); }
+.btn.accent { background: var(--accent); color: #fff; }
+.btn.accent:hover { background: var(--accent-2); }
+.btn.ghost { background: var(--surface); color: var(--ink); border-color: var(--line-2); }
+.btn.ghost:hover { border-color: var(--ink-2); background: var(--surface-2); }
+.btn.danger { background: var(--red); color: #fff; }
+.btn.danger:hover { background: #B92E2E; }
+:root[data-theme="dark"] .btn.danger:hover { background: #C94F4F; }
+.btn.quiet-danger { background: none; color: var(--red); padding: 7px 10px; }
+.btn.quiet-danger:hover { background: var(--red-soft); }
+.btn.sm { padding: 6px 12px; font-size: 13.5px; border-radius: 8px; }
+.btn:disabled { opacity: .45; cursor: not-allowed; }
+.link { border: 0; background: none; padding: 0; color: var(--accent); text-decoration: none; font-weight: 600; font-size: 13.5px; border-radius: 6px; }
+.link:hover { text-decoration: underline; text-underline-offset: 3px; }
+.link.quiet { color: var(--muted); font-weight: 500; }
+.link.quiet:hover { color: var(--ink); }
+.icon-btn { border: 0; background: none; width: 30px; height: 30px; border-radius: 8px; display: grid; place-items: center; color: var(--faint); }
+.icon-btn svg { width: 14px; height: 14px; }
+.icon-btn:hover { background: var(--red-soft); color: var(--red); }
+.tag { display: inline-flex; align-items: center; font: 600 12px var(--mono); padding: 1px 7px; border-radius: 6px; border: 1px solid var(--line-2); color: var(--ink-2); background: var(--surface); white-space: nowrap; }
+.tag.plain { font-family: inherit; font-size: 12px; border: 0; background: var(--surface-3); color: var(--ink-2); padding: 2px 8px; border-radius: 99px; }
+.status { display: inline-flex; align-items: center; gap: 6px; font-size: 12.5px; font-weight: 600; padding: 2px 9px 2px 7px; border-radius: 99px; white-space: nowrap; }
+.status i { width: 7px; height: 7px; border-radius: 50%; background: currentColor; flex: none; }
+.status.on { background: var(--run-soft); color: var(--run-ink); }
+.status.on i { box-shadow: 0 0 0 2px rgba(23, 163, 74, .18); }
+.status.prep { background: var(--accent-soft); color: var(--accent-2); }
+.status.prep i { animation: blink 1.2s ease-in-out infinite; }
+.status.stopping, .status.off { background: var(--surface-3); color: var(--muted); }
+.status.err { background: var(--red-soft); color: var(--red); }
+@keyframes blink { 50% { opacity: .3; } }
+.warn { display: inline-flex; align-items: center; gap: 6px; font-size: 12.5px; font-weight: 600; color: var(--red); }
+.warn::before { content: ""; width: 6px; height: 6px; border-radius: 50%; background: currentColor; }
+.warn .link { color: var(--red); font-size: 12.5px; }
+.cmd { display: inline-flex; align-items: center; gap: 7px; border: 1px solid var(--line); background: var(--surface-2); color: var(--ink-2); padding: 6px 10px; border-radius: 8px; font: 500 12.5px var(--mono); cursor: copy; white-space: nowrap; }
+.cmd svg { width: 13px; height: 13px; color: var(--faint); }
+.cmd:hover { border-color: var(--line-2); color: var(--ink); background: var(--surface); }
+.seg { display: inline-flex; background: var(--surface-3); border-radius: 9px; padding: 3px; }
+.seg button { border: 0; background: none; padding: 4px 11px; border-radius: 7px; font-size: 12.5px; font-weight: 600; color: var(--muted); }
+.seg button[aria-pressed="true"] { background: var(--surface); color: var(--ink); box-shadow: 0 1px 2px rgba(16, 19, 34, .1); }
+.seg.lg button { padding: 7px 18px; font-size: 13.5px; }
+.empty { padding: 28px 24px; text-align: center; color: var(--muted); font-size: 14px; }
+.chev { color: var(--muted); transition: transform .25s; flex: none; }
+.open > .chev, .open .chev { transform: rotate(180deg); }
+
+/* ---------- Pods ---------- */
+.pod { position: relative; padding: 16px 18px 14px 22px; }
+.pod + .pod, .pod + .grp, .grp + .pod, .pod.is-off + .pod.is-off { border-top: 1px solid var(--line); }
+.pod:not(.is-off)::before { content: ""; position: absolute; left: 0; top: 16px; bottom: 16px; width: 3px; border-radius: 0 3px 3px 0; background: var(--run); }
+.pod.is-prep::before { background: var(--accent); }
+.pod.is-stopping::before { background: var(--amber); }
+.pod-head { display: flex; align-items: center; gap: 13px; }
+.pod-icon { width: 38px; height: 38px; border-radius: 11px; display: grid; place-items: center; flex: none; }
+.pod-icon svg { width: 19px; height: 19px; }
+.pod-icon.sm { width: 32px; height: 32px; border-radius: 9px; }
+.pod-icon.sm svg { width: 16px; height: 16px; }
+.pod-title { flex: 1; min-width: 0; }
+.pod-name { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.pod-name b { font: 600 16px/1.3 var(--mono); letter-spacing: -.01em; }
+.pod.is-off .pod-name b { font-weight: 500; }
+.pod-sub { font-size: 13.5px; color: var(--muted); margin-top: 2px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.pod-cost { text-align: right; flex: none; }
+.pod-cost b { display: block; font-size: 16px; font-weight: 700; }
+.pod-cost small { font-size: 12.5px; color: var(--muted); }
+.pod-meta { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 0; margin: 12px 0 0; padding-left: 51px; font-size: 13.5px; color: var(--ink-2); }
+.pod-meta > * + *::before { content: ""; display: inline-block; width: 3px; height: 3px; border-radius: 50%; background: var(--line-2); margin: 0 10px; vertical-align: middle; }
+.addr { display: inline-flex; align-items: center; gap: 6px; border: 1px solid var(--line); background: var(--surface-2); color: var(--ink); padding: 2px 8px 2px 6px; border-radius: 7px; font: 600 13px var(--mono); cursor: copy; }
+.addr svg { width: 13px; height: 13px; color: var(--faint); }
+.addr:hover { border-color: var(--line-2); background: var(--surface); }
+.pod-meta b { font-weight: 600; color: var(--ink); }
+.addrwrap { display: inline-flex; align-items: center; gap: 6px; }
+.open-btn svg { width: 12px; height: 12px; }
+.pod-stop { width: 34px; height: 34px; border-radius: 9px; border: 1px solid var(--line-2); background: var(--surface); color: var(--ink-2); display: grid; place-items: center; flex: none; transition: color .15s, background .15s, border-color .15s; }
+.pod-stop svg { width: 16px; height: 16px; }
+.pod-stop:hover { color: var(--red); background: var(--red-soft); border-color: transparent; }
+.pod-rate { white-space: nowrap; }
+.pod-rate b { color: var(--ink); font-weight: 700; }
+.meters { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 16px; margin: 14px 0 0 51px; }
+.meter { min-width: 0; }
+.meter-top { display: flex; justify-content: space-between; align-items: baseline; font-size: 12px; }
+.meter-top span { color: var(--muted); font-weight: 500; }
+.meter-top b { font-weight: 700; color: var(--ink); }
+.meter-top b.hot { color: var(--red); }
+.meter-bar { height: 4px; border-radius: 99px; background: var(--surface-3); overflow: hidden; margin-top: 5px; }
+.meter-bar i { display: block; height: 100%; border-radius: 99px; background: var(--ink-2); transition: width .6s ease; }
+.meter-bar i.hot { background: var(--red); }
+.pod-foot { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin: 14px 0 0 51px; }
+.budget { flex: 1 1 200px; display: flex; align-items: center; gap: 10px; font-size: 12.5px; color: var(--muted); min-width: 0; }
+.budget .track { flex: 1; max-width: 170px; height: 4px; border-radius: 99px; background: var(--surface-3); overflow: hidden; }
+.budget .track i { display: block; height: 100%; border-radius: 99px; background: var(--ink); transition: width .6s ease; }
+.budget .track i.high { background: var(--amber); }
+.acts { display: flex; align-items: center; gap: 8px; margin-left: auto; }
+.toggle { border: 0; background: none; padding: 6px 8px; border-radius: 8px; font-size: 13px; font-weight: 600; color: var(--muted); display: inline-flex; align-items: center; gap: 6px; }
+.toggle:hover { color: var(--ink); background: var(--surface-2); }
+.more { display: grid; grid-template-rows: 0fr; transition: grid-template-rows .26s ease; }
+.more > div { overflow: hidden; min-height: 0; }
+.pod.open .more { grid-template-rows: 1fr; }
+.det { margin: 14px 0 0 51px; padding-top: 14px; border-top: 1px dashed var(--line-2); display: grid; gap: 14px; font-size: 14px; color: var(--ink-2); }
+.det-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 16px 24px; }
+.kv span { display: block; font-size: 12px; color: var(--muted); font-weight: 500; }
+.kv b { font-weight: 600; color: var(--ink); overflow-wrap: anywhere; }
+.det-row { display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap; }
+.det-row .from { font-size: 13.5px; }
+.det-row .from .link { color: var(--ink); text-decoration: underline; text-decoration-color: var(--line-2); text-underline-offset: 3px; }
+.tech { border-radius: 10px; background: var(--code-bg); color: var(--code-ink); padding: 12px 14px; font-size: 12.5px; display: grid; gap: 10px; }
+.tech b { color: #fff; font-weight: 600; }
+.tech pre { margin: 0; font: 12px/1.65 var(--mono); white-space: pre-wrap; color: var(--code-muted); }
+.tech .cmds { display: flex; gap: 6px; flex-wrap: wrap; }
+.tech .cmd { background: #1F2438; border-color: #2B3149; color: #D6DAE6; }
+.tech .cmd:hover { background: #272D45; color: #fff; }
+:root[data-theme="dark"] .tech .cmd { background: var(--surface-3); border-color: var(--line-2); color: var(--ink); }
+:root[data-theme="dark"] .tech .cmd:hover { background: var(--line); color: var(--ink); }
+.prep-steps { display: grid; grid-template-columns: repeat(4, 1fr); gap: 10px; margin: 14px 0 0 51px; }
+.prep-step { display: grid; gap: 6px; font-size: 12.5px; color: var(--faint); }
+.prep-step .track { height: 4px; border-radius: 99px; background: var(--surface-3); overflow: hidden; }
+.prep-step .track i { display: block; height: 100%; border-radius: 99px; background: var(--accent); transition: width .5s ease; }
+.prep-step.done { color: var(--ink-2); }
+.prep-step.done .track i { background: var(--ink-2); }
+.prep-step.now { color: var(--accent-2); font-weight: 600; }
+.grp { padding: 9px 20px; background: var(--surface-2); font-size: 12.5px; font-weight: 600; color: var(--muted); display: flex; gap: 8px; align-items: baseline; border-top: 1px solid var(--line); }
+.grp span { font-weight: 400; }
+.pod.is-off { padding: 12px 18px 12px 20px; }
+.pod.is-off .pod-icon { opacity: .8; }
+.pod.is-off .pod-head { gap: 13px; }
+.off-side { display: flex; align-items: center; gap: 8px; flex: none; margin-left: auto; }
+.off-hint { font-size: 12.5px; color: var(--muted); margin-right: 6px; white-space: nowrap; }
+.pod.is-off .icon-btn { opacity: 0; }
+.pod.is-off:hover .icon-btn, .pod.is-off .icon-btn:focus-visible { opacity: 1; }
+
+/* ---------- Usage & activity ---------- */
+.chart { width: 100%; height: 170px; display: block; }
+.chart text { font-size: 11px; fill: var(--muted); font-family: "Instrument Sans", sans-serif; }
+.chart.big { height: 260px; }
+/* Dashboard spend stat (total + delta + daily sparkline) */
+.usage-card { padding: 18px 20px 14px; }
+.usage-top { display: flex; justify-content: space-between; align-items: flex-start; gap: 16px; }
+.usage-seg { margin-bottom: 10px; }
+.usage-big { font-size: 30px; font-weight: 700; letter-spacing: -.02em; line-height: 1.15; margin-top: 2px; }
+.usage-big small { font-size: 14px; color: var(--muted); font-weight: 500; letter-spacing: 0; }
+.usage-delta { display: inline-flex; gap: 6px; align-items: baseline; margin-top: 4px; font-size: 13px; }
+.usage-delta b { font-weight: 700; }
+.usage-delta b.down { color: var(--run-ink); }
+.usage-delta b.up { color: var(--red); }
+.usage-delta .vs { color: var(--muted); }
+#us-spark { width: 132px; height: 54px; flex: none; margin-top: 8px; }
+.usage-foot { display: flex; justify-content: space-between; align-items: center; gap: 12px; border-top: 1px solid var(--line); margin-top: 14px; padding-top: 12px; font-size: 13px; color: var(--muted); }
+.usage-foot b { color: var(--ink); font-weight: 600; }
+.legend { display: flex; gap: 14px; flex-wrap: wrap; font-size: 12.5px; color: var(--ink-2); padding: 0 20px; }
+.legend i { display: inline-block; width: 9px; height: 9px; border-radius: 3px; margin-right: 6px; vertical-align: -1px; }
+.read { font-size: 13px; color: var(--muted); padding: 8px 20px 0; min-height: 1.5em; }
+.share { display: grid; padding: 4px 20px 18px; gap: 12px; }
+.share-row { display: grid; gap: 5px; }
+.share-top { display: flex; justify-content: space-between; align-items: baseline; gap: 10px; font-size: 13.5px; }
+.share-top span { color: var(--muted); font-size: 12.5px; margin-left: 6px; }
+.share-top b { font-weight: 600; }
+.track { height: 5px; border-radius: 99px; background: var(--surface-3); overflow: hidden; }
+.track > i, .track > span { display: block; height: 100%; border-radius: 99px; transition: width .6s ease; }
+.ev { display: grid; grid-template-columns: 44px 12px minmax(0, 1fr) auto; gap: 8px; align-items: start; padding: 10px 20px; font-size: 14px; }
+.ev + .ev { border-top: 1px solid var(--line); }
+.ev time { color: var(--muted); font-size: 12.5px; padding-top: 2px; }
+.ev i { width: 8px; height: 8px; border-radius: 50%; background: var(--line-2); margin-top: 7px; }
+.ev.k-auto i { background: var(--amber); }
+.ev.k-err i { background: var(--red); }
+.ev.k-agent i { background: var(--accent); }
+.ev.k-you i, .ev.k-system i { background: var(--ink-2); }
+.ev small { display: block; color: var(--muted); font-size: 12.5px; margin-top: 1px; }
+.tag-mini { display: inline-block; font-size: 11.5px; font-weight: 600; padding: 1px 7px; border-radius: 99px; white-space: nowrap; margin-top: 3px; }
+.tag-mini.auto { background: var(--amber-soft); color: var(--amber-ink); }
+.tag-mini.err { background: var(--red-soft); color: var(--red); }
+.ev-day { padding: 10px 20px 2px; font-size: 12px; font-weight: 600; color: var(--muted); text-transform: uppercase; letter-spacing: .05em; }
+.filters { display: inline-flex; gap: 4px; background: var(--surface-3); padding: 3px; border-radius: 9px; }
+.filters button { border: 0; background: none; border-radius: 7px; padding: 4px 11px; font-size: 12.5px; font-weight: 600; color: var(--muted); }
+.filters button[aria-pressed="true"] { background: var(--surface); color: var(--ink); box-shadow: 0 1px 2px rgba(16, 19, 34, .1); }
+.hint { font-size: 12.5px; color: var(--muted); margin-top: 6px; }
+.hint.bad { color: var(--red); }
+
+/* ---------- Templates ---------- */
+.tgrid { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(400px, 100%), 1fr)); gap: 16px; }
+.tcard { padding: 20px; display: flex; flex-direction: column; gap: 16px; transition: box-shadow .2s ease, border-color .2s ease; }
+.tcard:hover { box-shadow: var(--shadow-lg); border-color: var(--line-2); }
+.tcard-top { display: flex; gap: 13px; align-items: flex-start; }
+.tcard-name { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.tcard-name b { font-size: 17px; font-weight: 600; letter-spacing: -.01em; }
+.tcard-top p { font-size: 13.5px; color: var(--muted); margin-top: 2px; }
+.facts { display: grid; grid-template-columns: 1fr 1fr; gap: 12px 16px; margin: 0; padding: 14px 0 0; border-top: 1px solid var(--line); }
+.facts > div { min-width: 0; }
+.facts dt { font-size: 12px; color: var(--muted); }
+.facts dd { margin: 1px 0 0; font-size: 14px; font-weight: 600; color: var(--ink); overflow-wrap: anywhere; }
+.tcard-foot { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; padding-top: 14px; border-top: 1px solid var(--line); margin-top: auto; }
+.chips { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+.chip { display: inline-flex; align-items: center; gap: 6px; font-size: 12.5px; font-weight: 600; padding: 4px 10px; border-radius: 99px; background: var(--surface-3); color: var(--ink-2); border: 0; white-space: nowrap; }
+button.chip:hover { background: var(--line); color: var(--ink); }
+.chip.mono { font-family: var(--mono); font-size: 12px; }
+.chip.missing { background: var(--red-soft); color: var(--red); }
+.chip-add { border: 1px dashed var(--line-2); background: none; padding: 4px 11px; border-radius: 99px; font-size: 12.5px; font-weight: 600; color: var(--ink-2); }
+.chip-add:hover { border-color: var(--ink-2); color: var(--ink); }
+label.chip-toggle { position: relative; display: inline-flex; align-items: center; gap: 7px; cursor: pointer; border: 1px solid var(--line-2); background: var(--surface); padding: 5px 11px; border-radius: 99px; font: 600 12px var(--mono); color: var(--ink-2); margin: 0; }
+label.chip-toggle input { position: absolute; opacity: 0; pointer-events: none; }
+label.chip-toggle::before { content: ""; width: 7px; height: 7px; border-radius: 50%; background: var(--line-2); }
+label.chip-toggle:has(input:checked) { border-color: var(--accent); background: var(--accent-soft); color: var(--accent-2); }
+label.chip-toggle:has(input:checked)::before { background: var(--accent); }
+label.chip-toggle.missing:has(input:checked) { background: var(--red-soft); border-color: var(--red); color: var(--red); }
+label.chip-toggle.missing:has(input:checked)::before { background: var(--red); }
+
+/* ---------- Template editor ---------- */
+.crumb { display: flex; align-items: center; gap: 12px; margin-bottom: 18px; font-size: 14px; color: var(--muted); }
+.p-layout { display: grid; grid-template-columns: minmax(0, 1fr) 320px; gap: 20px; align-items: start; }
+.editor { padding: 26px 28px 22px; }
+.e-head { display: flex; gap: 14px; align-items: center; }
+.e-head h2 { font-size: 22px; font-weight: 600; letter-spacing: -.015em; }
+.e-summary { color: var(--muted); margin: 2px 0 0 52px; font-size: 14px; min-height: 1.4em; }
+.group { border-top: 1px solid var(--line); padding: 20px 0 6px; margin-top: 20px; }
+.group h3 { font-size: 15.5px; font-weight: 600; }
+.group > p { color: var(--muted); font-size: 13.5px; margin: 2px 0 14px; max-width: 70ch; }
+.f { margin-bottom: 16px; }
+.f label, .f .f-name { display: block; font-size: 13.5px; color: var(--ink-2); margin-bottom: 6px; font-weight: 600; }
+.f .hint { margin-top: 6px; }
+.f .hint code { font: 500 12px var(--mono); background: var(--surface-3); padding: 1px 5px; border-radius: 4px; }
+.input { width: 100%; max-width: 440px; padding: 8px 12px; border: 1px solid var(--line-2); border-radius: 9px; background: var(--surface); transition: border-color .15s, box-shadow .15s; }
+.input:focus { outline: none; border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft); }
+.input.short { width: 104px; }
+textarea.input { resize: vertical; }
+.row { display: flex; flex-wrap: wrap; gap: 0 16px; }
+.row .f { flex: 1 1 180px; }
+.power { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 8px; }
+.power label { position: relative; display: block; border: 1px solid var(--line-2); border-radius: 10px; padding: 10px 12px; cursor: pointer; margin: 0; color: var(--ink); background: var(--surface); transition: border-color .15s, background .15s; }
+.power input { position: absolute; opacity: 0; pointer-events: none; }
+.power b { display: block; font-weight: 600; font-size: 14px; }
+.power span { font-size: 12.5px; color: var(--muted); }
+.power label:has(input:checked) { border-color: var(--accent); background: var(--accent-soft); }
+.power .order { position: absolute; top: 8px; right: 8px; width: 18px; height: 18px; border-radius: 50%; background: var(--accent); color: #fff; font-size: 10.5px; font-weight: 700; display: grid; place-items: center; font-style: normal; }
+.out { font-weight: 700; color: var(--ink); }
+input[type="range"] { -webkit-appearance: none; appearance: none; width: min(380px, 100%); height: 6px; border-radius: 99px; background: var(--surface-3); outline: none; cursor: pointer; display: block; }
+input[type="range"]::-webkit-slider-thumb { -webkit-appearance: none; appearance: none; width: 18px; height: 18px; border-radius: 50%; background: var(--accent); border: 3px solid var(--surface); box-shadow: 0 1px 4px rgba(16, 19, 34, .3); }
+input[type="range"]::-moz-range-thumb { width: 18px; height: 18px; border-radius: 50%; background: var(--accent); border: 3px solid var(--surface); box-shadow: 0 1px 4px rgba(16, 19, 34, .3); }
+input[type="checkbox"], input[type="radio"] { accent-color: var(--accent); width: 15px; height: 15px; }
+.adv-toggle { display: flex; align-items: center; gap: 8px; border: 0; background: none; padding: 16px 0 4px; font-weight: 600; color: var(--ink-2); border-top: 1px solid var(--line); width: 100%; text-align: left; margin-top: 20px; }
+.adv-toggle small { font-weight: 400; color: var(--muted); }
+.adv-toggle .chev { margin-left: 2px; }
+.yaml { margin: 6px 0 0; background: var(--code-bg); color: var(--code-ink); border-radius: 10px; padding: 12px 14px; font: 12px/1.65 var(--mono); overflow-x: auto; white-space: pre; }
+.yaml .k { color: #7F88A3; }
+.yaml .chg { background: rgba(139, 150, 255, .28); border-radius: 3px; }
+.save { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; border-top: 1px solid var(--line); padding-top: 16px; margin-top: 16px; }
+.save .state { color: var(--muted); font-size: 13.5px; flex-basis: 100%; }
+.p-side { display: grid; gap: 16px; position: sticky; top: 20px; }
+.p-side .card { padding: 16px 18px; }
+.eyebrow { font-size: 12px; font-weight: 600; color: var(--muted); letter-spacing: .05em; text-transform: uppercase; }
+.facts2 { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin-top: 10px; }
+.fact span { display: block; font-size: 12px; color: var(--muted); }
+.fact b { font-size: 17px; font-weight: 600; }
+.typ-bar { display: flex; height: 7px; border-radius: 99px; overflow: hidden; gap: 2px; margin: 12px 0 10px; }
+.typ-bar span:nth-child(1) { background: var(--ink); }
+.typ-bar span:nth-child(2) { background: var(--accent); }
+.typ-bar span:nth-child(3) { background: var(--tint-coral); }
+.typ-bar span:nth-child(4) { background: var(--faint); }
+.typ-list { display: grid; gap: 4px; font-size: 13px; color: var(--ink-2); }
+.typ-list div { display: flex; justify-content: space-between; }
+.typ-list b { color: var(--ink); font-weight: 600; }
+.runs-mini { display: grid; gap: 8px; margin-top: 10px; font-size: 13px; }
+.run-row { display: flex; justify-content: space-between; align-items: center; gap: 10px; padding-bottom: 8px; border-bottom: 1px solid var(--line); }
+.run-row:last-child { border-bottom: 0; padding-bottom: 0; }
+.run-row small { display: block; color: var(--muted); font-size: 12px; }
+.run-link { border: 0; background: none; padding: 0; text-align: left; color: inherit; width: 100%; display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+.run-link:hover b { text-decoration: underline; text-underline-offset: 3px; }
+
+/* ---------- History ---------- */
+.stats { display: grid; grid-template-columns: repeat(4, 1fr); margin-bottom: 20px; overflow: clip; }
+.stat { padding: 16px 20px; }
+.stat + .stat { border-left: 1px solid var(--line); }
+.stat span { font-size: 12px; font-weight: 600; color: var(--muted); letter-spacing: .05em; text-transform: uppercase; }
+.stat b { display: block; font-size: 24px; font-weight: 700; letter-spacing: -.02em; margin-top: 4px; }
+.stat b em { font-style: normal; color: var(--accent); }
+.stat small { display: block; color: var(--muted); font-size: 12.5px; margin-top: 1px; }
+.share-lg { display: grid; }
+.share-lg .share-row { grid-template-columns: 38px minmax(0, 1fr) auto; display: grid; gap: 14px; align-items: center; padding: 12px 20px; }
+.share-lg .share-row + .share-row { border-top: 1px solid var(--line); }
+.share-lg .share-body { display: grid; gap: 6px; }
+.share-lg .val { font-weight: 700; text-align: right; }
+.share-lg .val small { display: block; font-weight: 400; color: var(--muted); font-size: 12px; }
+.tipbox { display: flex; justify-content: space-between; gap: 12px; align-items: center; border: 1px solid var(--line); border-radius: var(--r); background: var(--surface-2); padding: 12px 14px 12px 18px; font-size: 13.5px; color: var(--ink-2); }
+.tipbox b { font-weight: 600; color: var(--ink); }
+
+/* ---------- Settings (sectioned, ready to grow) ---------- */
+html { scroll-behavior: smooth; }
+.set-layout { display: grid; grid-template-columns: 196px minmax(0, 760px); gap: 28px; align-items: start; }
+.set-nav { position: sticky; top: 24px; display: grid; gap: 2px; }
+.set-nav button { border: 0; background: none; text-align: left; padding: 8px 10px; border-radius: 8px; color: var(--muted); font-weight: 500; font-size: 14px; }
+.set-nav button:hover { background: var(--surface-3); color: var(--ink); }
+.set-col { display: grid; gap: 20px; min-width: 0; }
+.set-section { scroll-margin-top: 24px; }
+.limits { padding: 20px 22px 18px; }
+.lim-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
+.lim-tile { border: 1px solid var(--line); border-radius: 12px; padding: 14px 16px; display: flex; flex-direction: column; gap: 10px; background: var(--surface-2); }
+.lim-top { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+.lim-name { font-weight: 600; font-size: 14.5px; }
+.lim-desc { font-size: 12.5px; color: var(--muted); margin-top: -4px; }
+.lim-now { font-size: 12.5px; color: var(--muted); margin-top: auto; }
+.lim-now .track { margin-top: 6px; }
+.lim-now b { color: var(--ink); font-weight: 600; }
+.lim-now .track { background: var(--line); }
+.acct-row { display: flex; justify-content: space-between; align-items: center; gap: 10px; padding: 10px 20px; font-size: 14px; color: var(--ink-2); }
+.acct-row + .acct-row { border-top: 1px solid var(--line); }
+.acct-row b { color: var(--ink); font-weight: 600; }
+.acct-row code { font: 500 12.5px var(--mono); background: var(--surface-3); padding: 1px 6px; border-radius: 5px; }
+.side-card p { padding: 0 20px 16px; font-size: 14px; color: var(--ink-2); line-height: 1.55; }
+
+/* ---------- Stepper / switch ---------- */
+.stepper { display: inline-flex; align-items: center; gap: 4px; background: var(--surface); border: 1px solid var(--line-2); border-radius: 10px; padding: 3px; transition: border-color .15s, box-shadow .15s; }
+.stepper:focus-within { border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft); }
+.stepper button { width: 30px; height: 30px; border: 0; border-radius: 7px; background: var(--surface-3); color: var(--ink-2); font-size: 16px; font-weight: 700; line-height: 1; display: grid; place-items: center; flex: none; }
+.stepper button:hover { background: var(--line); color: var(--ink); }
+.stepper-val { display: inline-flex; align-items: baseline; justify-content: center; flex: 1; min-width: 0; padding: 0 6px; }
+.stepper input { width: 54px; border: 0; background: none; padding: 0 2px; text-align: right; font-size: 17px; font-weight: 700; color: var(--ink); -moz-appearance: textfield; appearance: textfield; }
+.stepper input:focus { outline: none; }
+.stepper input::-webkit-inner-spin-button, .stepper input::-webkit-outer-spin-button { -webkit-appearance: none; margin: 0; }
+.stepper .unit { font-size: 12.5px; color: var(--muted); padding: 0 6px 0 4px; white-space: nowrap; }
+.stepper .unit.pre { padding: 0 4px; }
+.stepper .unit.pre + input { text-align: center; width: 32px; }
+.stepper.disabled { opacity: .4; pointer-events: none; }
+.lim-tile .stepper { display: flex; width: 100%; justify-content: space-between; }
+.switch { position: relative; display: inline-flex; align-items: center; gap: 8px; font-size: 13px; color: var(--ink-2); cursor: pointer; white-space: nowrap; }
+.switch input { position: absolute; opacity: 0; pointer-events: none; }
+.switch i { width: 32px; height: 19px; border-radius: 99px; background: var(--line-2); position: relative; transition: background .2s; flex: none; }
+.switch i::after { content: ""; position: absolute; top: 2px; left: 2px; width: 15px; height: 15px; border-radius: 50%; background: #fff; box-shadow: 0 1px 2px rgba(0, 0, 0, .25); transition: transform .2s; }
+.switch input:checked + i { background: var(--accent); }
+.switch input:checked + i::after { transform: translateX(13px); }
+.switch input:focus-visible + i { outline: 2px solid var(--accent); outline-offset: 2px; }
+
+/* ---------- Secrets ---------- */
+.sec-facts { display: grid; grid-template-columns: repeat(3, 1fr); gap: 0; margin-bottom: 20px; overflow: clip; }
+.sec-fact { padding: 14px 20px; display: flex; gap: 12px; align-items: flex-start; }
+.sec-fact + .sec-fact { border-left: 1px solid var(--line); }
+.sec-fact b { display: block; font-weight: 600; font-size: 14.5px; }
+.sec-fact small { display: block; color: var(--muted); font-size: 13px; margin-top: 1px; }
+.sec-fact code { font: 500 12px var(--mono); background: var(--surface-3); padding: 1px 5px; border-radius: 4px; }
+.sec-table { padding: 0 20px 6px; }
+.sec-row { display: grid; grid-template-columns: 34px minmax(190px, 1fr) minmax(0, 1.3fr) auto; gap: 16px; align-items: center; padding: 13px 0; }
+.sec-row + .sec-row { border-top: 1px solid var(--line); }
+.sec-row.head { padding: 12px 0 8px; font-size: 12px; font-weight: 600; color: var(--muted); letter-spacing: .05em; text-transform: uppercase; }
+.sec-row small { display: block; color: var(--muted); font-size: 12.5px; margin-top: 4px; }
+.secret-key { font: 600 13px/1.4 var(--mono); background: var(--surface-3); color: var(--ink); padding: 3px 9px; border-radius: 7px; display: inline-block; }
+.sec-row.missing .secret-key { background: var(--red-soft); color: var(--red); }
+.sec-row.missing small { color: var(--red); }
+.sec-acts { display: flex; gap: 4px; justify-content: flex-end; }
+.pw { display: flex; gap: 8px; align-items: center; }
+.pw .input { max-width: none; flex: 1; }
+.mono-in { font: 600 13.5px var(--mono) !important; letter-spacing: .02em; }
+
+/* ---------- Dialog & toast ---------- */
+dialog { border: 0; border-radius: 18px; padding: 0; width: min(600px, calc(100% - 2rem)); max-height: calc(100vh - 2rem); background: var(--surface); color: var(--ink); box-shadow: 0 40px 100px rgba(14, 18, 32, .4); }
+dialog.narrow { width: min(440px, calc(100% - 2rem)); }
+dialog::backdrop { background: rgba(14, 18, 32, .5); backdrop-filter: blur(3px); }
+.dlg { padding: 24px 26px 22px; }
+.dlg h2 { font-size: 21px; font-weight: 700; letter-spacing: -.02em; }
+.dlg-sub { color: var(--muted); font-size: 14px; margin-top: 2px; }
+.dlg-body { color: var(--ink-2); font-size: 14.5px; line-height: 1.55; margin-top: 6px; }
+.danger-ic { width: 44px; height: 44px; border-radius: 13px; background: var(--red-soft); color: var(--red); display: grid; place-items: center; margin-bottom: 14px; }
+.danger-ic svg { width: 21px; height: 21px; }
+.step-label { display: flex; align-items: center; gap: 8px; margin: 18px 0 8px; font-size: 12.5px; font-weight: 600; color: var(--muted); text-transform: uppercase; letter-spacing: .05em; }
+.step-label i { width: 18px; height: 18px; border-radius: 50%; background: var(--surface-3); color: var(--ink); font: 700 11px/18px "Instrument Sans", sans-serif; text-align: center; font-style: normal; letter-spacing: 0; }
+.choose { display: grid; gap: 8px; }
+.choose label { position: relative; display: flex; align-items: center; gap: 12px; padding: 10px 12px; border: 1px solid var(--line-2); border-radius: 12px; cursor: pointer; margin: 0; background: var(--surface); transition: border-color .15s, background .15s; }
+.choose label:has(input:checked) { border-color: var(--accent); background: var(--accent-soft); box-shadow: inset 0 0 0 1px var(--accent); }
+.choose label:has(input:disabled) { opacity: .5; cursor: not-allowed; }
+.choose input { position: absolute; opacity: 0; }
+.choose .t { flex: 1; min-width: 0; }
+.choose b { display: block; font-weight: 600; }
+.choose small { color: var(--muted); font-size: 13px; }
+.choose .right { text-align: right; flex: none; }
+.choose .right small { display: block; }
+.choose.gpus { grid-template-columns: repeat(auto-fill, minmax(130px, 1fr)); }
+.choose.gpus label { padding: 9px 13px; }
+.choose.gpus .t { display: flex; justify-content: space-between; align-items: baseline; flex: 1; }
+.estimate { margin-top: 18px; background: var(--surface-2); border: 1px solid var(--line); border-radius: 12px; padding: 12px 15px; font-size: 14px; color: var(--ink-2); line-height: 1.55; }
+.estimate b { color: var(--ink); font-weight: 600; }
+.estimate.warn { background: var(--red-soft); border-color: var(--red-line); color: var(--red); }
+.estimate.caution { background: var(--amber-soft); border-color: var(--amber-line); color: var(--amber-ink); }
+.estimate.caution b { color: var(--amber-ink); }
+.estimate .note { display: block; margin-top: 8px; padding-top: 8px; border-top: 1px solid rgba(138, 86, 0, .15); }
+.dlg-foot { display: flex; justify-content: flex-end; gap: 8px; margin-top: 20px; }
+.toast { position: fixed; left: 50%; bottom: 24px; transform: translate(-50%, 160%); opacity: 0; pointer-events: none; z-index: 50; background: var(--primary); color: var(--primary-ink); padding: 11px 18px; border-radius: 12px; font-size: 14px; box-shadow: var(--shadow-lg); transition: transform .3s ease, opacity .3s ease; max-width: calc(100% - 2rem); }
+.toast.show { transform: translate(-50%, 0); opacity: 1; }
+
+@media (max-width: 1100px) {
+  .grid, .h-grid, .p-layout, .set-layout { grid-template-columns: 1fr; }
+  .set-nav { position: static; display: flex; overflow-x: auto; gap: 4px; }
+  .set-nav button { white-space: nowrap; }
+  .p-side { position: static; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); }
+  .stats { grid-template-columns: 1fr 1fr; }
+  .stat:nth-child(3) { border-left: 0; }
+  .stat:nth-child(n+3) { border-top: 1px solid var(--line); }
+  .sec-facts { grid-template-columns: 1fr; }
+  .sec-fact + .sec-fact { border-left: 0; border-top: 1px solid var(--line); }
+}
+@media (max-width: 980px) {
+  body { grid-template-columns: 1fr; }
+  .side { position: sticky; top: 0; z-index: 20; height: auto; flex-direction: row; align-items: center; flex-wrap: wrap; gap: 10px 14px; padding: 10px 16px; }
+  .wallet { padding: 6px 12px; display: flex; align-items: baseline; gap: 8px; background: none; border: 0; }
+  .wl, .w-runway, .w-rows, .side-foot, .w-burn { display: none; }
+  .wb { font-size: 18px; margin: 0; }
+  .nav { order: 3; width: 100%; display: flex; overflow-x: auto; gap: 4px; }
+  .nav button { width: auto; white-space: nowrap; padding: 6px 10px; }
+  main { padding: 20px 16px 64px; }
+}
+@media (max-width: 700px) {
+  .prep-steps, .det-grid, .lim-grid { grid-template-columns: 1fr 1fr; }
+  .lim-grid { grid-template-columns: 1fr; }
+  .meters { grid-template-columns: repeat(3, 1fr); }
+  .pod-meta, .meters, .pod-foot, .det, .prep-steps { padding-left: 0; margin-left: 0; }
+  .stats { grid-template-columns: 1fr; }
+  .stat { border-left: 0 !important; }
+  .stat + .stat { border-top: 1px solid var(--line); }
+  .sec-row { grid-template-columns: 34px 1fr; }
+  .sec-row > :nth-child(n+3) { grid-column: 2; }
+  .sec-acts { justify-content: flex-start; }
+  .sec-row.head { display: none; }
+  .pod.is-off { flex-wrap: wrap; }
+  .pod.is-off .pod-head { flex-wrap: wrap; }
+  .off-side { width: 100%; justify-content: flex-end; }
+  .pod.is-off .icon-btn { opacity: 1; }
+  .tgrid { grid-template-columns: 1fr; }
+}
+@media (prefers-reduced-motion: reduce) { *, *::before, *::after { animation: none !important; transition: none !important; } }
+</style>
+</head>
+<body>
+
+<aside class="side">
+  <div class="brand"><span class="mark" aria-hidden="true"></span>colab-manager</div>
+  <div class="wallet">
+    <span class="wl">Available credits</span>
+    <div class="wb" id="w-bal"></div>
+    <p class="w-runway" id="w-runway"></p>
+    <span class="w-burn" id="w-burn"></span>
+    <div class="w-rows">
+      <div><div class="w-row"><span>Today's limit</span><b id="w-day-t"></b></div><div class="w-bar"><i id="w-day"></i></div></div>
+      <div><div class="w-row"><span>This month</span><b id="w-mo-t"></b></div><div class="w-bar alt"><i id="w-mo"></i></div></div>
+    </div>
+  </div>
+  <nav class="nav" aria-label="Main">
+    <button data-view="home" aria-current="page"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="4" width="7" height="7" rx="2"/><rect x="13" y="4" width="7" height="7" rx="2"/><rect x="4" y="13" width="7" height="7" rx="2"/><rect x="13" y="13" width="7" height="7" rx="2"/></svg>Dashboard</button>
+    <button data-view="templates"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 4l9 5-9 5-9-5z"/><path d="M3 13l9 5 9-5"/></svg>Templates</button>
+    <button data-view="secrets"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="8" cy="15" r="3.5"/><path d="M10.5 12.5L19 4M16 7l2.5 2.5M14 9l2 2"/></svg>Secrets<span class="badge" id="nav-sec-badge" hidden></span></button>
+    <button data-view="history"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="8.5"/><path d="M12 7.5V12l3 2"/></svg>History</button>
+    <button data-view="settings"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7h16M4 12h16M4 17h16"/><circle cx="9" cy="7" r="2.2" fill="var(--side)"/><circle cx="15" cy="12" r="2.2" fill="var(--side)"/><circle cx="8" cy="17" r="2.2" fill="var(--side)"/></svg>Settings</button>
+  </nav>
+  <div class="side-foot">
+    <span class="hb"><i id="hb-dot" aria-hidden="true"></i><span id="hb-txt">Computer connected</span></span>
+    <span>Pods turn themselves off if this computer goes quiet for 5 minutes.</span>
+    <span class="acct"><span class="avatar" aria-hidden="true">U</span><b>user@gmail.com</b><button class="theme-toggle" id="theme-toggle" aria-pressed="false" title="Dark mode" aria-label="Dark mode"></button></span>
+  </div>
+</aside>
+
+<main>
+<!-- ======================= DASHBOARD ======================= -->
+<section id="view-home" aria-label="Dashboard">
+  <div class="ph">
+    <div><h1>Dashboard</h1><p id="home-sub"></p></div>
+    <button class="btn primary" id="start-btn">+ Deploy pod</button>
+  </div>
+  <div class="grid">
+    <div class="col">
+      <div class="card panel">
+        <div class="card-head"><h2>Pods<span class="sub" id="on-count"></span></h2><span class="muted" style="font-size:13px" id="off-count"></span></div>
+        <div id="pods"></div>
+      </div>
+    </div>
+    <div class="col">
+      <div class="card usage-card">
+        <div class="usage-top">
+          <div>
+            <div class="seg usage-seg" role="group" aria-label="Spend period">
+              <button type="button" data-usage-period="day" aria-pressed="false">Day</button>
+              <button type="button" data-usage-period="month" aria-pressed="true">Month</button>
+            </div>
+            <div class="usage-big" id="us-total"></div>
+            <span class="usage-delta" id="us-delta"></span>
+          </div>
+          <svg id="us-spark" role="img" aria-label="Credits used per day, last 14 days"></svg>
+        </div>
+        <div class="usage-foot">
+          <span id="us-foot"></span>
+          <button class="link quiet" data-go="history">Full history →</button>
+        </div>
+      </div>
+      <div class="card panel">
+        <div class="card-head"><h2>Activity</h2><button class="link quiet" data-go="history">View all →</button></div>
+        <div id="mini-events"></div>
+      </div>
+    </div>
+  </div>
+</section>
+
+<!-- ======================= TEMPLATES ======================= -->
+<section id="view-templates" aria-label="Templates" hidden>
+  <div id="p-browse">
+    <div class="ph">
+      <div><h1>Templates</h1><p>Reusable blueprints for your pods. Deploy as many pods as you want from one template; each keeps its own saved files.</p></div>
+      <button class="btn primary" id="new-prof">+ New template</button>
+    </div>
+    <div class="tgrid" id="prof-grid"></div>
+  </div>
+  <div id="p-edit" hidden>
+    <div class="crumb"><button class="btn ghost sm" id="back-templates">← All templates</button><span id="edit-crumb"></span></div>
+    <div class="p-layout">
+      <form class="card editor" id="editor" onsubmit="return false">
+        <div class="e-head"><span class="pod-icon" id="e-ic"></span><h2 id="e-title"></h2></div>
+        <p class="e-summary" id="e-summary"></p>
+
+        <div class="group">
+          <h3>About</h3>
+          <p>How this blueprint appears for you and your agents.</p>
+          <div class="row">
+            <div class="f"><label for="e-name">Name</label><input class="input" id="e-name"></div>
+            <div class="f"><label for="e-desc">What it does</label><input class="input" id="e-desc"></div>
+          </div>
+        </div>
+        <div class="group">
+          <h3>Supported GPUs</h3>
+          <p>Pick the GPUs pods from this template can run on. You choose one each time a pod starts. If Colab can't give you that GPU, the start fails.</p>
+          <div class="power" id="e-power"></div>
+          <p class="hint" id="e-power-hint" style="margin-top:10px"></p>
+        </div>
+        <div class="group">
+          <h3>Saving credits &amp; persistence</h3>
+          <p>A pod that is on keeps spending, even when nobody uses it.</p>
+          <div class="f"><label for="e-idle">Turn off when nobody has used it for <span class="out" id="e-idle-out"></span></label><input type="range" id="e-idle" min="5" max="60" step="5"></div>
+          <div class="f">
+            <label for="e-cap">Session budget cap</label>
+            <div class="stepper"><button type="button" data-dec aria-label="Decrease">−</button><span class="stepper-val"><input id="e-cap" type="number" min="1" step="1"><span class="unit">credits per run</span></span><button type="button" data-inc aria-label="Increase">+</button></div>
+            <p class="hint" id="e-cap-hint"></p>
+          </div>
+          <div class="f">
+            <label for="e-folders">User folders (backed up per pod)</label>
+            <textarea class="input" id="e-folders" rows="3" style="max-width:none;font:13px/1.5 var(--mono)"></textarea>
+            <p class="hint">Paths under /content/. Each pod keeps its own copy on this computer and restores it when started again.</p>
+          </div>
+          <div class="f">
+            <label for="e-onlost">If Colab ends the VM externally</label>
+            <select class="input" id="e-onlost"><option value="notify">Mark the pod stopped and notify me</option><option value="recreate">Start the pod again automatically (max once per hour)</option></select>
+          </div>
+        </div>
+        <div class="group">
+          <h3>Secrets</h3>
+          <p>Keyring secrets this template receives as environment variables in install.sh and start.sh.</p>
+          <div class="chips" id="e-secrets"></div>
+        </div>
+
+        <button type="button" class="adv-toggle" id="adv-toggle" aria-expanded="false">Advanced <small>connection, install.sh, start.sh, template.yaml</small><svg class="chev" width="12" height="8" viewBox="0 0 14 9"><path d="M1 1l6 6 6-6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg></button>
+        <div id="adv" hidden>
+          <div class="row" style="margin-top:16px">
+            <div class="f"><label for="e-service">Service</label><select class="input" id="e-service"><option value="comfyui">ComfyUI</option><option value="openai">OpenAI-compatible (llama.cpp)</option><option value="shell">Terminal only</option></select></div>
+            <div class="f"><label for="e-install-timeout">Install timeout (secs)</label><input class="input short" id="e-install-timeout" type="number" min="60" max="7200"></div>
+          </div>
+          <div class="row">
+            <div class="f"><label for="e-port">First local port</label><input class="input short" id="e-port" type="number"><p class="hint">Each pod gets its own port; additional pods use +1.</p></div>
+            <div class="f"><label for="e-vmport">Port on the VM</label><input class="input short" id="e-vmport" type="number"></div>
+            <div class="f"><label for="e-health">Health check path</label><input class="input" id="e-health" style="max-width:200px"></div>
+          </div>
+          <div class="f"><label for="e-install-sh">install.sh</label><textarea class="input" id="e-install-sh" rows="3" style="max-width:none;font:12px/1.5 var(--mono)"></textarea></div>
+          <div class="f"><label for="e-start-sh">start.sh</label><textarea class="input" id="e-start-sh" rows="3" style="max-width:none;font:12px/1.5 var(--mono)"></textarea></div>
+          <div class="f">
+            <span class="f-name" style="display:flex;justify-content:space-between;max-width:none">template.yaml <button type="button" class="link" id="yaml-copy" style="font-size:13px">Copy</button></span>
+            <pre class="yaml" id="e-yaml"></pre>
+            <p class="hint">Agents read the same thing with <code>cm template show <span id="e-id"></span> --json</code>.</p>
+          </div>
+        </div>
+
+        <div class="save">
+          <button class="btn primary" type="button" id="e-save">Save template</button>
+          <button class="btn ghost" type="button" id="e-cancel">Cancel</button>
+          <button class="btn quiet-danger" type="button" id="e-delete">Delete template</button>
+          <button class="btn accent" type="button" id="e-start" style="margin-left:auto">Deploy pod</button>
+          <span class="state" id="e-dirty"></span>
+        </div>
+      </form>
+      <aside class="p-side">
+        <div class="card"><span class="eyebrow">Pods from this template</span><div class="runs-mini" id="e-machines"></div></div>
+        <div class="card"><span class="eyebrow">Cost &amp; duration estimate</span><div class="facts2" id="e-facts"></div></div>
+        <div class="card"><span class="eyebrow">Typical startup time</span><div class="typ-bar" id="e-typ-bar"></div><div class="typ-list" id="e-typ-list"></div></div>
+        <div class="card"><span class="eyebrow">Recent runs</span><div class="runs-mini" id="e-runs"></div></div>
+      </aside>
+    </div>
+  </div>
+</section>
+
+<!-- ======================= SECRETS ======================= -->
+<section id="view-secrets" aria-label="Secrets" hidden>
+  <div class="ph">
+    <div><h1>Secrets</h1><p>API keys and tokens your pods need. Values never leave your OS keyring except to reach the pod that uses them.</p></div>
+    <button class="btn primary" id="add-secret">+ Add secret</button>
+  </div>
+  <div class="card sec-facts">
+    <div class="sec-fact"><span class="pod-icon sm" style="background:var(--run-soft);color:var(--run-ink)" aria-hidden="true" data-ic="key"></span><div><b>Stored in your OS keyring</b><small>Never written to templates, YAML or the database.</small></div></div>
+    <div class="sec-fact"><span class="pod-icon sm" style="background:var(--accent-soft);color:var(--accent-2)" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14M13 6l6 6-6 6"/></svg></span><div><b>Injected as env vars</b><small>Only for templates that ask for them, via <code>/content/cm/secrets.env</code>.</small></div></div>
+    <div class="sec-fact"><span class="pod-icon sm" style="background:var(--amber-soft);color:var(--amber-ink)" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3.5 12s3-6 8.5-6 8.5 6 8.5 6-3 6-8.5 6-8.5-6-8.5-6z"/><path d="M4 20L20 4"/></svg></span><div><b>Redacted from logs</b><small>Values are masked in setup logs, History and <code>cm logs</code>.</small></div></div>
+  </div>
+  <div class="card sec-table" id="secrets-list"></div>
+  <p class="hint" style="margin-top:12px">Agents can do the same with <button class="cmd" data-copy="cm secret set HF_TOKEN">cm secret set HF_TOKEN</button> (reads the value from stdin).</p>
+</section>
+
+<!-- ======================= HISTORY ======================= -->
+<section id="view-history" aria-label="History" hidden>
+  <div class="ph"><div><h1>History</h1><p>What you spent and what happened, across every pod, the dashboard, the CLI and your agents.</p></div></div>
+  <div class="card stats">
+    <div class="stat"><span>December so far</span><b><em>28.0</em> cr</b><small id="h-mo-sub"></small></div>
+    <div class="stat"><span>Today</span><b id="h-day-val"></b><small id="h-day-sub"></small></div>
+    <div class="stat"><span>Average startup</span><b>4 min 10 s</b><small>From start to ready</small></div>
+    <div class="stat"><span>Billing cycle</span><b id="h-cycle-val"></b><small id="h-cycle-sub"></small></div>
+  </div>
+  <div class="grid">
+    <div class="col">
+      <div class="card">
+        <div class="card-head"><h2>Last 30 days &amp; forecast</h2><div class="seg" role="group" aria-label="History chart"><button aria-pressed="true" data-chart="daily">Per day</button><button aria-pressed="false" data-chart="balance">Balance ahead</button></div></div>
+        <svg class="chart big" id="chart" role="img"></svg>
+        <div class="legend" id="legend"></div>
+        <p class="read" id="chart-read" aria-live="polite"></p>
+      </div>
+      <div class="card">
+        <div class="card-head"><h2>Where it went</h2></div>
+        <div class="share-lg" id="share"></div>
+      </div>
+      <div class="tipbox"><span>Spending more than you'd like? <b>Tighten the caps in Settings.</b></span><button class="btn ghost sm" data-go="settings">Open Settings</button></div>
+    </div>
+    <div class="col">
+      <div class="card panel">
+        <div class="card-head"><h2>What happened</h2><div class="filters" id="filters"><button aria-pressed="true" data-f="all">All</button><button aria-pressed="false" data-f="auto">Automatic</button><button aria-pressed="false" data-f="err">Problems</button></div></div>
+        <div id="events"></div>
+      </div>
+    </div>
+  </div>
+</section>
+
+<!-- ======================= SETTINGS =======================
+     Sectioned on purpose: new settings (notifications, storage, advanced) become
+     a new entry in .set-nav plus one <section class="set-section"> in .set-col. -->
+<section id="view-settings" aria-label="Settings" hidden>
+  <div class="ph"><div><h1>Settings</h1><p>How colab-manager behaves for you — and for every agent acting on your behalf.</p></div></div>
+  <div class="set-layout">
+    <nav class="set-nav" aria-label="Settings sections">
+      <button type="button" data-set-go="set-spending">Spending limits</button>
+      <button type="button" data-set-go="set-account">Account</button>
+      <button type="button" data-set-go="set-safety">Safety net</button>
+      <button type="button" data-set-go="set-appearance">Appearance</button>
+    </nav>
+    <div class="set-col">
+    <section class="card limits set-section" id="set-spending" aria-label="Spending limits">
+      <div class="card-head" style="padding:0 0 16px"><h2>Spending limits</h2><span class="muted" style="font-size:13px">Checked before every start and while pods run</span></div>
+      <div class="lim-grid">
+        <div class="lim-tile">
+          <div class="lim-top"><span class="lim-name">Minimum balance</span><span class="tag plain">Blocks new starts</span></div>
+          <p class="lim-desc">Don't start any pod when fewer credits than this are left.</p>
+          <div class="stepper"><button type="button" data-dec aria-label="Decrease">−</button><span class="stepper-val"><input type="number" id="lim-min" min="0" step="5" aria-label="Minimum balance"><span class="unit">credits</span></span><button type="button" data-inc aria-label="Increase">+</button></div>
+          <div class="lim-now" id="lim-min-now"></div>
+        </div>
+        <div class="lim-tile">
+          <div class="lim-top"><span class="lim-name">Daily cap</span><span class="tag plain">Turns everything off</span></div>
+          <p class="lim-desc">Once today's spending reaches this, every running pod stops.</p>
+          <div class="stepper"><button type="button" data-dec aria-label="Decrease">−</button><span class="stepper-val"><input type="number" id="lim-day" min="1" step="1" aria-label="Daily cap"><span class="unit">credits / day</span></span><button type="button" data-inc aria-label="Increase">+</button></div>
+          <div class="lim-now" id="lim-day-now"></div>
+        </div>
+        <div class="lim-tile">
+          <div class="lim-top"><span class="lim-name">Monthly cap</span><label class="switch"><input type="checkbox" id="lim-mo-on"><i></i><span id="lim-mo-lbl">On</span></label></div>
+          <p class="lim-desc">Same as the daily cap, counted over the billing cycle.</p>
+          <div class="stepper" id="lim-mo-step"><button type="button" data-dec aria-label="Decrease">−</button><span class="stepper-val"><input type="number" id="lim-mo" min="1" step="10" aria-label="Monthly cap"><span class="unit">credits / mo</span></span><button type="button" data-inc aria-label="Increase">+</button></div>
+          <div class="lim-now" id="lim-mo-now"></div>
+        </div>
+        <div class="lim-tile">
+          <div class="lim-top"><span class="lim-name">Billing cycle</span></div>
+          <p class="lim-desc">The day your Colab credits renew. The monthly cap resets then.</p>
+          <div class="stepper"><button type="button" data-dec aria-label="Earlier">−</button><span class="stepper-val"><span class="unit pre">Day</span><input type="number" id="lim-cycle" min="1" max="28" step="1" aria-label="Billing cycle start day"><span class="unit">of month</span></span><button type="button" data-inc aria-label="Later">+</button></div>
+          <div class="lim-now" id="lim-cycle-now"></div>
+        </div>
+      </div>
+      <div class="save">
+        <button class="btn primary" id="save-limits" disabled>Save limits</button>
+        <button class="btn ghost" id="reset-limits" hidden>Discard</button>
+        <span class="state" id="lim-state"></span>
+      </div>
+    </section>
+    <section class="card side-card panel set-section" id="set-account" aria-label="Colab account">
+      <div class="card-head"><h2>Account</h2></div>
+      <div class="acct-row"><span>Signed in as</span><b>user@gmail.com</b></div>
+      <div class="acct-row"><span>Balance</span><b id="acct-bal"></b></div>
+      <div class="acct-row"><span class="muted">Used by the dashboard</span><button class="btn quiet-danger sm" data-toast="Signed out (sample prototype).">Sign out</button></div>
+    </section>
+    <section class="card side-card set-section" id="set-safety" aria-label="Safety net">
+      <div class="card-head"><h2>Safety net</h2><span class="status on"><i></i>Active</span></div>
+      <p style="padding-bottom:16px">If this computer goes quiet for <b>5 minutes</b> (asleep, offline, closed), every running pod turns itself off and saves its files first.</p>
+    </section>
+    <section class="card side-card set-section" id="set-appearance" aria-label="Appearance">
+      <div class="card-head"><h2>Appearance</h2></div>
+      <div style="padding:0 20px 18px;display:grid;gap:10px">
+        <p>Choose how colab-manager looks. <b style="color:var(--ink)">System</b> follows your operating system setting.</p>
+        <div class="seg lg" role="group" aria-label="Theme" style="justify-self:start">
+          <button type="button" data-theme-set="light" aria-pressed="false">Light</button>
+          <button type="button" data-theme-set="dark" aria-pressed="false">Dark</button>
+          <button type="button" data-theme-set="system" aria-pressed="true">System</button>
+        </div>
+        <p class="hint" id="theme-now" style="margin:0"></p>
+      </div>
+    </section>
+    </div>
+  </div>
+</section>
+</main>
+
+<dialog id="dlg" aria-labelledby="dlg-h">
+  <form method="dialog" class="dlg">
+    <h2 id="dlg-h">Deploy a pod</h2>
+    <p class="dlg-sub" id="dlg-sub"></p>
+    <div id="tpl-wrap"><span class="step-label"><i>1</i>Template</span><div class="choose" id="choose"></div></div>
+    <span class="step-label"><i id="gpu-step-n">2</i>GPU</span>
+    <div class="choose gpus" id="choose-gpu"></div>
+    <div id="name-wrap"><label class="step-label" for="m-name" style="margin-bottom:6px"><i>3</i>Pod name</label><input class="input mono-in" id="m-name" style="max-width:none" autocomplete="off" spellcheck="false"><p class="hint" id="m-name-hint"></p></div>
+    <div class="estimate" id="estimate"></div>
+    <div class="dlg-foot"><button class="btn ghost" value="cancel">Cancel</button><button class="btn primary" value="ok" id="dlg-ok">Deploy pod</button></div>
+  </form>
+</dialog>
+
+<dialog id="dlg-del" class="narrow" aria-labelledby="del-h">
+  <form method="dialog" class="dlg">
+    <div class="danger-ic" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4.5 7h15M9.5 7V5h5v2M7 7l1 12.5h8L17 7M10.5 11v5M13.5 11v5"/></svg></div>
+    <h2 id="del-h"></h2>
+    <p class="dlg-body" id="del-body"></p>
+    <div class="dlg-foot"><button class="btn ghost" value="cancel">Cancel</button><button class="btn danger" value="ok" id="del-ok">Delete</button></div>
+  </form>
+</dialog>
+
+<dialog id="dlg-sec" aria-labelledby="sec-h">
+  <form class="dlg" onsubmit="return false">
+    <h2 id="sec-h">Add secret</h2>
+    <p class="dlg-sub" id="sec-sub"></p>
+    <div class="f" style="margin-top:18px"><label for="sec-name">Name</label><input class="input mono-in" id="sec-name" placeholder="HF_TOKEN" autocomplete="off" spellcheck="false" style="max-width:none"><p class="hint">Uppercase letters, digits and underscores. Scripts read it as <code>$NAME</code>.</p></div>
+    <div class="f"><label for="sec-val">Value</label><div class="pw"><input class="input" id="sec-val" type="password" placeholder="Paste the value" autocomplete="off"><button type="button" class="btn ghost sm" id="sec-show">Show</button></div></div>
+    <div class="f" id="sec-tpl-wrap"><span class="f-name">Give it to these templates</span><div class="chips" id="sec-tpls"></div></div>
+    <div class="dlg-foot"><button type="button" class="btn ghost" id="sec-cancel">Cancel</button><button class="btn primary" id="sec-save">Save secret</button></div>
+  </form>
+</dialog>
+<div class="toast" id="toast" role="status" aria-live="polite"></div>
+
+<script>
+/* ================= Icons & palette ================= */
+const I = {
+  image: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><rect x="3.5" y="4.5" width="17" height="15" rx="3.5"/><circle cx="9" cy="10" r="1.6"/><path d="M20 16l-4.5-4.5L7 19.5"/></svg>',
+  chat:  '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M5 18.5V7.5a3 3 0 0 1 3-3h8a3 3 0 0 1 3 3v6a3 3 0 0 1-3 3H9z"/><path d="M9 10h6M9 13h3.5"/></svg>',
+  term:  '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><rect x="3.5" y="4.5" width="17" height="15" rx="3.5"/><path d="M8 10l2.5 2L8 14M13 14.5h3"/></svg>',
+  key:   '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="8" cy="15" r="3.5"/><path d="M10.5 12.5L19 4M16 7l2.5 2.5M14 9l2 2"/></svg>',
+  play:  '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 5.5v13l10-6.5z" fill="currentColor"/></svg>',
+  x:     '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg>',
+  copy:  '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="11" height="11" rx="2.5"/><path d="M5 15V6.5A2.5 2.5 0 0 1 7.5 4H15"/></svg>',
+  chev:  '<svg class="chev" width="12" height="8" viewBox="0 0 14 9" aria-hidden="true"><path d="M1 1l6 6 6-6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>',
+  stop:  '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><path d="M12 3v8"/><path d="M6.3 6.5a8 8 0 1 0 11.4 0"/></svg>',
+  ext:   '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7 17L17 7M9.5 7H17v7.5"/></svg>',
+  clock: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="8.5"/><path d="M12 7.5V12l3 2"/></svg>'
+};
+const TINT = {
+  coral:  { bg: "var(--tint-coral-bg)", fg: "var(--tint-coral-fg)", solid: "var(--tint-coral)" },
+  indigo: { bg: "var(--tint-indigo-bg)", fg: "var(--tint-indigo-fg)", solid: "var(--tint-indigo)" },
+  teal:   { bg: "var(--tint-teal-bg)", fg: "var(--tint-teal-fg)", solid: "var(--tint-teal)" },
+  slate:  { bg: "var(--tint-slate-bg)", fg: "var(--tint-slate-fg)", solid: "var(--tint-slate)" }
+};
+const POWER = {
+  t4:   { name: "T4",   mem: "16 GB",   label: "Basic GPU",     rate: 1.8 },
+  l4:   { name: "L4",   mem: "24 GB",   label: "Good GPU",      rate: 4.8 },
+  a100: { name: "A100", mem: "40 GB",   label: "Strong GPU",    rate: 11.8 },
+  h100: { name: "H100", mem: "80 GB",   label: "Strongest GPU", rate: 18 },
+  cpu:  { name: "CPU",  mem: "no GPU",  label: "No GPU",       rate: 0.08 }
+};
+const STEPS = ["Finding machine", "Installing tools", "Restoring files", "Final check"];
+const SIM = 20; /* 1 real second = 20 simulated seconds */
+
+/* ================= Sample data ================= */
+const templates = [
+  { id: "image-studio", name: "Image studio", desc: "Makes images with ComfyUI", icon: "image", tint: "coral",
+    power: ["l4", "t4"], idle: 10, cap: 20, installTimeout: 900, onLost: "notify",
+    service: "comfyui", port: 18188, vmPort: 8188, health: "/system_stats",
+    userFolders: ["/content/ComfyUI/user", "/content/ComfyUI/output"], secrets: ["HF_TOKEN"],
+    installSh: "pip install -q -r /content/ComfyUI/requirements.txt",
+    startSh: "python /content/ComfyUI/main.py --listen 0.0.0.0 --port 8188",
+    typical: [6, 125, 95, 15],
+    runs: [["Today 20:12", "image-studio · L4", "1 h 12 m", "6.2 cr"], ["Yesterday 15:02", "sdxl-experiments · T4", "48 m", "1.4 cr"], ["Dec 10 01:10", "image-studio · L4", "1 h 04 m", "5.1 cr"]] },
+  { id: "chat-brain", name: "Chat brain", desc: "Answers your agents (Qwen 72B)", icon: "chat", tint: "indigo",
+    power: ["a100", "l4"], idle: 15, cap: 40, installTimeout: 1200, onLost: "recreate",
+    service: "openai", port: 18080, vmPort: 8080, health: "/health",
+    userFolders: ["/content/logs"], secrets: ["HF_TOKEN"],
+    installSh: "curl -fsSL https://llama.cpp/install.sh | sh",
+    startSh: "llama-server --model /content/models/qwen-72b.gguf --port 8080",
+    typical: [22, 125, 230, 15],
+    runs: [["Yesterday 16:40", "qwen-72b · A100", "1 h 16 m", "14.9 cr"], ["Dec 9 22:05", "qwen-l4-test · L4", "12 m", "1.0 cr"]] },
+  { id: "workbench", name: "Workbench", desc: "Quick terminal & setup jobs", icon: "term", tint: "teal",
+    power: ["cpu"], idle: 10, cap: 2, installTimeout: 300, onLost: "notify",
+    service: "shell", port: null, vmPort: null, health: null,
+    userFolders: ["/content/work"], secrets: ["GITHUB_TOKEN"],
+    installSh: "apt-get update -qq && apt-get install -y -qq tmux htop",
+    startSh: "sleep infinity",
+    typical: [8, 40, 0, 5],
+    runs: [["Yesterday 20:49", "workbench · CPU", "3 h 02 m", "0.2 cr"], ["Dec 9 10:00", "workbench · CPU", "40 m", "0.1 cr"]] }
+];
+let machines = [
+  { id: "image-studio", tpl: "image-studio", gpu: "l4", port: 18188, created: "Dec 8", total: 22.4, backup: "1.2 GB", last: "Today, running",
+    s: { state: "on", up: 73 * 60, spent: 6.2, lastUse: 40, users: "You + opencode agent", lease: true,
+      usage: { at: "21:28", gpu: 72, gpuName: "Tesla L4", vramPct: 68, vramUsed: 15.3, vramTotal: 22.5, cpu: 34, vcpus: 4, ramPct: 41, ramUsed: 5.2, ramTotal: 12.7, diskPct: 28, diskUsed: 66, diskTotal: 236 } } },
+  { id: "qwen-72b", tpl: "chat-brain", gpu: "a100", port: 18080, created: "Dec 3", total: 15.9, backup: "12 MB", last: "Yesterday, 1 h 16 m",
+    s: { state: "prep", step: 2, stepT: 170, up: 317, spent: 1.0, users: "opencode agent waiting" } },
+  { id: "sdxl-experiments", tpl: "image-studio", gpu: "t4", port: 18189, created: "Dec 10", total: 3.1, backup: "640 MB", last: "Yesterday, 48 min", lastOutcome: "stopped", s: { state: "off" } },
+  { id: "workbench", tpl: "workbench", gpu: "cpu", port: null, created: "Nov 20", total: 1.0, backup: "85 MB", last: "Yesterday, 3 h", lastOutcome: "stopped", s: { state: "off" } },
+  { id: "qwen-l4-test", tpl: "chat-brain", gpu: "l4", port: 18081, created: "Dec 9", total: 1.0, backup: "4 MB", last: "Dec 9, 12 min", lastOutcome: "lost", s: { state: "off" } }
+];
+let balance = 359.4, today = 7.6, monthSpent = 28.0;
+const LIMITS = { min: 20, day: 15, month: 120, cycleDay: 1 };
+let SECRETS = [{ name: "HF_TOKEN", updated: "Dec 2" }, { name: "CIVITAI_TOKEN", updated: "Nov 28" }];
+let openCard = null;
+
+/* ================= Helpers ================= */
+const $ = s => document.querySelector(s);
+const $$ = s => [...document.querySelectorAll(s)];
+const T = id => templates.find(t => t.id === id);
+const M = id => machines.find(m => m.id === id);
+const tplOf = m => T(m.tpl);
+const isOn = m => ["on", "prep", "stopping"].includes(m.s.state);
+const isLive = m => m.s.state === "on" || m.s.state === "prep";
+const rate = m => POWER[m.gpu].rate;
+const live = () => machines.filter(isLive).reduce((a, m) => a + rate(m), 0);
+const sum = a => a.reduce((x, y) => x + y, 0);
+const r1 = n => n < 0.1 ? "< 0.1" : (Math.round(n * 10) / 10).toString();
+const aboutRate = n => n < 0.1 ? "under 0.1" : `${r1(n)}`;
+const hm = s => { s = Math.max(0, Math.round(s)); const h = Math.floor(s / 3600), m = Math.floor(s % 3600 / 60); return h ? `${h}h ${m}m` : m ? `${m}m` : `${s}s`; };
+const ready = t => Math.max(1, Math.round(sum(t.typical) / 60));
+const tintOf = id => TINT[(T(id) || { tint: "slate" }).tint];
+const iconHtml = (t, cls = "") => `<span class="pod-icon ${cls}" style="background:${tintOf(t.id).bg};color:${tintOf(t.id).fg}" aria-hidden="true">${I[t.icon] || I.term}</span>`;
+const hasSecret = n => SECRETS.some(s => s.name === n);
+const missingSecrets = t => t.secrets.filter(n => !hasSecret(n));
+const allMissing = () => [...new Set(templates.flatMap(t => t.secrets))].filter(n => !hasSecret(n));
+const plural = (n, w) => `${n} ${w}${n === 1 ? "" : "s"}`;
+const lower1 = s => s ? s[0].toLowerCase() + s.slice(1) : s;
+const esc = s => String(s).replace(/[&<>"]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+
+let tt; function toast(m) { const t = $("#toast"); t.textContent = m; t.classList.add("show"); clearTimeout(tt); tt = setTimeout(() => t.classList.remove("show"), 3400); }
+
+/* ================= Navigation ================= */
+const VIEWS = ["home", "templates", "secrets", "history", "settings"];
+function show(v) {
+  VIEWS.forEach(x => $("#view-" + x).hidden = x !== v);
+  $$(".nav [data-view]").forEach(b => b.setAttribute("aria-current", b.dataset.view === v ? "page" : "false"));
+  if (v === "templates") closeEditor();
+  if (v === "settings") loadLimits();
+  if (v === "history") drawAll();
+  if (location.hash.slice(1) !== v) history.replaceState(null, "", "#" + v);
+  window.scrollTo(0, 0);
+  requestAnimationFrame(drawAll);
+}
+$$(".nav [data-view]").forEach(b => b.addEventListener("click", () => show(b.dataset.view)));
+
+/* ================= Side rail + summaries ================= */
+function renderChrome() {
+  const r = live(), active = machines.filter(isLive);
+  $("#w-bal").innerHTML = `${balance.toFixed(1)}<small>credits</small>`;
+  $("#w-runway").textContent = r ? `Lasts ~${balance / r >= 48 ? `${Math.round(balance / r / 24)} days` : `${Math.round(balance / r)} h`} at this pace · cycle day ${LIMITS.cycleDay}` : `Nothing running · cycle day ${LIMITS.cycleDay}`;
+  $("#w-burn").className = "w-burn" + (r ? "" : " idle");
+  $("#w-burn").innerHTML = `<i></i>${r ? `${r1(r)} cr/h now · ${plural(active.length, "pod")}` : "No pod is spending"}`;
+  $("#w-day-t").textContent = `${r1(today)} / ${LIMITS.day}`;
+  $("#w-day").style.width = Math.min(100, today / LIMITS.day * 100) + "%";
+  $("#w-mo-t").textContent = LIMITS.month ? `${monthSpent.toFixed(1)} / ${LIMITS.month}` : `${monthSpent.toFixed(1)} / off`;
+  $("#w-mo").style.width = LIMITS.month ? Math.min(100, monthSpent / LIMITS.month * 100) + "%" : "0%";
+  const on = machines.filter(isOn).length, off = machines.length - on;
+  $("#on-count").textContent = on ? `${plural(on, "pod")} on` : "";
+  $("#off-count").textContent = off ? `${plural(off, "pod")} stopped` : "";
+  $("#home-sub").textContent = on
+    ? `${plural(on, "pod")} on · spending ${r1(r)} credits/h · ${off ? `${off} stopped (free)` : "nothing stopped"}`
+    : "Nothing is running. Start a stopped pod or deploy a new one from a template.";
+  const miss = allMissing(), badge = $("#nav-sec-badge");
+  badge.hidden = !miss.length; badge.textContent = miss.length;
+  const isDay = usagePeriod === "day";
+  const prev = isDay ? 8.4 : 30.3, cur = isDay ? today : monthSpent;
+  const pctV = (cur - prev) / prev * 100;
+  $("#us-total").innerHTML = `${cur.toFixed(1)}<small> cr</small>`;
+  $("#us-delta").innerHTML = `<b class="${pctV < 0 ? "down" : "up"}">${pctV < 0 ? "↓" : "↑"} ${Math.abs(pctV).toFixed(1)}%</b><span class="vs">vs prev ${isDay ? "day" : "month"}</span>`;
+  $("#us-foot").innerHTML = isDay
+    ? `Yesterday <b>8.4 cr</b> · month <b>${monthSpent.toFixed(1)} cr</b>`
+    : `Today <b>${today.toFixed(1)} cr</b> · avg <b>2.1 cr/day</b>`;
+  $("#h-mo-sub").textContent = LIMITS.month ? `of ${LIMITS.month} monthly limit · 25 sessions` : "25 sessions · no monthly cap";
+  $("#h-day-val").textContent = `${today.toFixed(1)} cr`;
+  $("#h-day-sub").textContent = `Daily limit: ${LIMITS.day} credits`;
+  $("#h-cycle-val").textContent = `Day ${LIMITS.cycleDay}`;
+  $("#h-cycle-sub").textContent = `Balance: ${balance.toFixed(1)} credits`;
+  $("#acct-bal").textContent = `${balance.toFixed(1)} credits`;
+  if (!$("#view-settings").hidden) renderLimitTiles();
+}
+
+/* ================= Pods ================= */
+const ruleText = m => m.s.lease ? "Paused · agent lease" : `Turns off in ${hm(tplOf(m).idle * 60 - m.s.lastUse)} if idle`;
+const prepLeft = m => { const s = m.s, t = tplOf(m); return sum(t.typical.slice(s.step)) - Math.min(s.stepT, t.typical[s.step]); };
+const prepLeftText = m => { const n = Math.round(prepLeft(m) / 60); return n < 1 ? "almost ready" : `~${n} min left`; };
+
+function metersHtml(m) {
+  const u = m.s.usage; if (!u) return "";
+  const rows = [
+    ["GPU", u.gpu, u.gpuName], ["VRAM", u.vramPct, `${u.vramUsed.toFixed(1)} of ${u.vramTotal.toFixed(0)} GB`], ["CPU", u.cpu, `${u.vcpus} vCPUs`],
+    ["RAM", u.ramPct, `${u.ramUsed.toFixed(1)} of ${u.ramTotal.toFixed(0)} GB`], ["Disk", u.diskPct, `${u.diskUsed.toFixed(0)} of ${u.diskTotal.toFixed(0)} GB`]
+  ];
+  return `<div class="meters" title="Read from the VM at ${u.at}; updates every minute.">` + rows.map(([l, p, sub]) => `<div class="meter" title="${l}: ${sub}"><div class="meter-top"><span>${l}</span><b class="${p >= 90 ? "hot" : ""}">${Math.round(p)}%</b></div><div class="meter-bar"><i class="${p >= 90 ? "hot" : ""}" style="width:${Math.max(2, p)}%"></i></div></div>`).join("") + `</div>`;
+}
+function prepStepsHtml(m) {
+  const t = tplOf(m);
+  return STEPS.map((st, i) => {
+    const pct = i < m.s.step ? 100 : i === m.s.step ? Math.min(100, m.s.stepT / Math.max(1, t.typical[i]) * 100) : 0;
+    return `<div class="prep-step ${i < m.s.step ? "done" : i === m.s.step ? "now" : ""}"><div class="track"><i style="width:${pct}%"></i></div><span>${i + 1}. ${st}</span></div>`;
+  }).join("");
+}
+function techHtml(m) {
+  const t = tplOf(m), g = POWER[m.gpu];
+  return `<div class="tech">
+    <div>Running on <b>${g.name}</b> (${r1(g.rate)} credits/h)${m.port ? ` · Bridged <b>localhost:${m.port} → vm:${t.vmPort}</b>` : " · No bridged port"}${t.health ? ` · Health <b>${t.health}</b>` : ""}</div>
+    <pre>20:16  ready, health check passed
+20:31  POST /prompt (browser)
+21:02  opencode took lease (render-batch-12)
+21:22  POST /prompt (opencode)</pre>
+    <div class="cmds"><button class="cmd" data-copy="cm status ${m.id} --json">${I.copy}cm status ${m.id} --json</button><button class="cmd" data-copy="cm logs ${m.id} -f">${I.copy}cm logs ${m.id} -f</button><button class="cmd" data-copy="cm stop ${m.id}">${I.copy}cm stop ${m.id}</button></div>
+  </div>`;
+}
+
+function podHtml(m) {
+  const s = m.s, t = tplOf(m), open = openCard === m.id;
+  if (s.state === "off") {
+    const miss = missingSecrets(t);
+    return `<article class="pod is-off" data-id="${m.id}">
+      <div class="pod-head">
+      ${iconHtml(t, "sm")}
+      <div class="pod-title">
+        <div class="pod-name"><b>${m.id}</b><span class="tag">${POWER[m.gpu].name}</span>${m.lastOutcome === "lost" ? `<span class="status err"><i></i>Ended by Colab</span>` : ""}${miss.length ? `<span class="warn">Needs ${miss.join(", ")} <button class="link" data-go="secrets">Add</button></span>` : ""}</div>
+        <div class="pod-sub">${t.name} · <b style="font-weight:600;color:var(--ink-2)">${m.backup}</b> saved · last run ${lower1(m.last)}</div>
+      </div>
+      <div class="off-side">
+        <span class="off-hint">~${ready(t)} min · ${r1(rate(m))} cr/h</span>
+        <button class="btn ghost sm" data-act="restart" data-id="${m.id}">${I.play}Start</button>
+        <button class="icon-btn" data-act="delete" data-id="${m.id}" title="Delete pod and its saved files" aria-label="Delete ${m.id}">${I.x}</button>
+      </div>
+      </div>
+    </article>`;
+  }
+  const cls = s.state === "on" ? "is-on" : s.state === "prep" ? "is-prep" : "is-stopping";
+  const addr = m.port ? `<button class="addr" data-copy="localhost:${m.port}" title="Copy address">${I.copy}localhost:${m.port}</button>` : `<b>cm ssh ${m.id}</b>`;
+  let status, body, det = "";
+  if (s.state === "on") {
+    status = `<span class="status on"><i></i><span data-f="pill">Running · ${hm(s.up)}</span></span>`;
+    const pct = Math.min(100, s.spent / t.cap * 100);
+    body = `<div class="pod-meta"><span class="addrwrap">${t.service === "comfyui" ? `<button class="btn primary sm open-btn" data-toast="Would open http://localhost:${m.port} in a new tab.">Open ${I.ext}</button>` : ""}${addr}</span><span>${esc(s.users)}</span><span data-f="rule" title="Automatic shut-off rule">${ruleText(m)}</span></div>
+      ${metersHtml(m)}
+      <div class="pod-foot">
+        <div class="budget" title="Session budget: ${t.cap} credits per run"><span><b data-f="spent" style="color:var(--ink)">${s.spent.toFixed(1)} cr</b> of ${t.cap} cr budget</span><div class="track"><i class="${pct >= 80 ? "high" : ""}" data-f="capbar" style="width:${pct}%"></i></div><span class="pod-rate">${r1(rate(m))} cr/h</span></div>
+        <div class="acts"><button class="toggle" data-toggle="${m.id}" aria-expanded="${open}">Details${I.chev}</button></div>
+      </div>`;
+    det = `<div class="det">
+      <div class="det-grid">
+        <div class="kv"><span>Session budget</span><b data-f="budget-b">${s.spent.toFixed(1)} of ${t.cap} credits · ~${hm((t.cap - s.spent) / rate(m) * 3600)} left before the cap</b></div>
+        <div class="kv"><span>Saved files on this computer</span><b>${m.backup} · ${t.userFolders.join(", ") || "no user folders"}</b></div>
+      </div>
+      <div class="det-row">
+        <div class="acts" style="margin-left:0"><button class="btn ghost sm" data-act="extend" data-id="${m.id}">Keep on +1h</button>${t.userFolders.length ? `<button class="btn ghost sm" data-act="backup" data-id="${m.id}">Back up now</button>` : ""}</div>
+        <span class="from">From template <button class="link" data-edit-tpl="${t.id}">${t.name}</button> · ${POWER[m.gpu].label} (${POWER[m.gpu].name} · ${POWER[m.gpu].mem})</span>
+      </div>
+      ${techHtml(m)}
+    </div>`;
+  } else if (s.state === "prep") {
+    status = `<span class="status prep"><i></i><span data-f="pill">Getting ready · ${prepLeftText(m)}</span></span>`;
+    body = `<div class="pod-meta">${addr}<span>Waiting: <b>${esc(s.users)}</b></span><span>Turns off after ${t.idle} min idle, once ready</span></div>
+      <div class="prep-steps" data-f="psteps">${prepStepsHtml(m)}</div>
+      <div class="pod-foot"><div class="budget">Step ${s.step + 1} of 4: ${STEPS[s.step]} · <b style="color:var(--accent-2)" data-f="eta-t">${prepLeftText(m)}</b><span class="pod-rate">· <b data-f="spent">${(s.spent || 0).toFixed(1)} cr</b> · ${r1(rate(m))} cr/h</span></div>
+        <div class="acts"><button class="toggle" data-toggle="${m.id}" aria-expanded="${open}">Details${I.chev}</button></div></div>`;
+    det = `<div class="det"><div class="det-grid">
+      <div class="kv"><span>Who's waiting</span><b>${esc(s.users)}</b></div>
+      <div class="kv"><span>Allocated VM</span><b>${POWER[m.gpu].name} (${POWER[m.gpu].mem})</b></div>
+    </div></div>`;
+  } else {
+    status = `<span class="status stopping"><i></i>Turning off, saving files…</span>`;
+    body = "";
+  }
+  return `<article class="pod ${cls} ${open ? "open" : ""}" data-id="${m.id}">
+    <div class="pod-head">
+      ${iconHtml(t)}
+      <div class="pod-title">
+        <div class="pod-name"><b>${m.id}</b><span class="tag">${POWER[m.gpu].name}</span>${status}</div>
+        <div class="pod-sub">${t.name} · ${t.desc}</div>
+      </div>
+      ${s.state === "stopping" ? `<div class="pod-cost"><b data-f="spent">${(s.spent || 0).toFixed(1)} cr</b><small>${r1(rate(m))} cr/h</small></div>` : `<button class="pod-stop" data-act="stop" data-id="${m.id}" title="${s.state === "prep" ? "Cancel start" : "Turn off pod"}" aria-label="${s.state === "prep" ? `Cancel start of ${m.id}` : `Turn off ${m.id}`}">${I.stop}</button>`}
+    </div>
+    ${body}
+    <div class="more"><div>${det}</div></div>
+  </article>`;
+}
+
+function renderPods() {
+  const on = machines.filter(isOn), off = machines.filter(m => !isOn(m));
+  let html = on.length ? on.map(podHtml).join("") : `<div class="empty">No pods are running. Start a stopped pod below, or deploy a new one from a template.</div>`;
+  html += off.length ? `<div class="grp">Stopped pods <span>· free while off, files kept on this computer</span></div>` + off.map(podHtml).join("") : "";
+  $("#pods").innerHTML = html;
+}
+function lightUpdate(on) {
+  on.forEach(m => {
+    const c = $(`.pod[data-id="${m.id}"]`); if (!c) return;
+    const set = (f, v) => { const el = c.querySelector(`[data-f="${f}"]`); if (el && el.textContent !== v) el.textContent = v; };
+    set("spent", `${m.s.spent.toFixed(1)} cr`);
+    if (m.s.state === "on") {
+      set("pill", `Running · ${hm(m.s.up)}`);
+      set("rule", ruleText(m));
+      const cb = c.querySelector('[data-f="capbar"]'); if (cb) cb.style.width = Math.min(100, m.s.spent / tplOf(m).cap * 100) + "%";
+    }
+    if (m.s.state === "prep") {
+      set("pill", `Getting ready · ${prepLeftText(m)}`);
+      set("eta-t", prepLeftText(m));
+      const ps = c.querySelector('[data-f="psteps"]'); const h = prepStepsHtml(m); if (ps && ps.innerHTML !== h) ps.innerHTML = h;
+    }
+  });
+}
+let podKey = "";
+function renderHome(force) {
+  renderChrome();
+  const key = machines.map(m => m.id + m.s.state + (m.s.step ?? "") + m.gpu + (m.lastOutcome || "")).join("|") + openCard + SECRETS.map(s => s.name).join() + templates.map(t => t.name + t.idle + t.cap + t.secrets).join();
+  if (!force && key === podKey) { lightUpdate(machines.filter(isOn)); return; }
+  podKey = key; renderPods();
+}
+
+document.addEventListener("click", e => {
+  const st = e.target.closest("[data-inc],[data-dec]");
+  if (st) {
+    const inp = st.closest(".stepper").querySelector("input");
+    if (!inp.value) inp.value = inp.min || 0;
+    st.hasAttribute("data-inc") ? inp.stepUp() : inp.stepDown();
+    inp.dispatchEvent(new Event("input", { bubbles: true }));
+    return;
+  }
+  const tg = e.target.closest("[data-toggle]");
+  if (tg) { openCard = openCard === tg.dataset.toggle ? null : tg.dataset.toggle; renderPods(); return; }
+  const go = e.target.closest("[data-go]");
+  if (go) { $$("dialog[open]").forEach(d => d.close("cancel")); show(go.dataset.go); return; }
+  const et = e.target.closest("[data-edit-tpl]");
+  if (et) { $$("dialog[open]").forEach(d => d.close("cancel")); show("templates"); openEditor(et.dataset.editTpl); return; }
+  const gp = e.target.closest("[data-go-pod]");
+  if (gp) { const m = M(gp.dataset.goPod); if (m && isOn(m)) openCard = m.id; renderPods(); show("home"); return; }
+  const dp = e.target.closest("[data-deploy]");
+  if (dp) { openDeploy(dp.dataset.deploy); return; }
+  const ed = e.target.closest("[data-edit]");
+  if (ed) { openEditor(ed.dataset.edit); return; }
+  const a = e.target.closest("[data-act]");
+  if (a) {
+    const m = M(a.dataset.id), act = a.dataset.act;
+    if (act === "stop") stop(m);
+    if (act === "restart") openRestart(m.id);
+    if (act === "delete") confirmDeleteMachine(m);
+    if (act === "extend") { toast(`${m.id} stays on for at least 1 more hour.`); log("you", `Kept ${m.id} on for 1 more hour.`, ""); }
+    if (act === "backup") { toast(`Backed up ${m.id}'s files to this computer.`); log("you", `Backed up ${m.id}.`, tplOf(m).userFolders.join(", ")); }
+    return;
+  }
+  const sn = e.target.closest("[data-sec-new]");
+  if (sn) { openSecret({ fromEditor: true }); return; }
+  const c = e.target.closest("[data-copy]");
+  if (c) { navigator.clipboard?.writeText(c.dataset.copy); toast(`Copied ${c.dataset.copy}`); return; }
+  const t = e.target.closest("[data-toast]");
+  if (t) toast(t.dataset.toast);
+});
+
+function stop(m) {
+  const wasPrep = m.s.state === "prep", spent = m.s.spent, up = m.s.up, t = tplOf(m);
+  m.s.state = "stopping"; renderPods();
+  setTimeout(() => {
+    m.s = { state: "off" };
+    m.total += spent;
+    m.last = wasPrep ? "Cancelled while starting" : `Today, ${hm(up)}`;
+    m.lastOutcome = "stopped";
+    if (openCard === m.id) openCard = null;
+    renderHome(true); renderPlist();
+    toast(wasPrep ? `${m.id} cancelled. No longer spending.` : `${m.id} is off. Files saved; start it again any time.`);
+    log("you", wasPrep ? `Cancelled ${m.id} before it was ready.` : `Turned off ${m.id}.`, wasPrep ? "" : `${spent.toFixed(1)} credits in ${hm(up)}.`);
+  }, 1000);
+}
+function start(m, gpu) {
+  m.gpu = gpu || m.gpu;
+  m.s = { state: "prep", step: 0, stepT: 0, up: 0, spent: 0, users: "You", lastUse: 0 };
+  openCard = m.id;
+  renderHome(true); renderPlist();
+  const g = POWER[m.gpu];
+  toast(`Starting ${m.id} on ${g.name}. Ready in about ${ready(tplOf(m))} min.`);
+  log("you", `Started ${m.id}.`, `${tplOf(m).name} template · ${g.name}, ${aboutRate(g.rate)} cr/h.`);
+}
+
+/* ================= Confirm dialog ================= */
+const dlgDel = $("#dlg-del");
+let delAction = null;
+function confirmDanger({ title, body, ok, fn }) {
+  $("#del-h").textContent = title; $("#del-body").innerHTML = body; $("#del-ok").textContent = ok;
+  delAction = fn; dlgDel.showModal();
+}
+dlgDel.addEventListener("close", () => { if (dlgDel.returnValue === "ok" && delAction) delAction(); delAction = null; });
+function confirmDeleteMachine(m) {
+  const t = tplOf(m);
+  confirmDanger({
+    title: `Delete pod ${m.id}?`,
+    body: `This removes the pod and its saved files on this computer (<b>${m.backup}</b> from ${t.userFolders.join(", ") || "no folders"}). The <b>${t.name}</b> template stays, so you can deploy a fresh pod any time. This can't be undone.`,
+    ok: "Delete pod",
+    fn: () => { machines = machines.filter(x => x !== m); renderHome(true); renderPlist(); toast(`Pod ${m.id} deleted.`); log("you", `Deleted pod ${m.id}.`, `${m.backup} of saved files removed.`); }
+  });
+}
+
+/* ================= Simulation ================= */
+setInterval(() => {
+  let changed = false;
+  machines.forEach(m => {
+    const s = m.s, t = tplOf(m);
+    if (!isLive(m)) return;
+    s.up += SIM;
+    const c = rate(m) * SIM / 3600; s.spent += c; balance = Math.max(0, balance - c); today += c; monthSpent += c;
+    if (s.state === "prep") {
+      s.stepT += SIM;
+      while (s.state === "prep" && s.stepT >= t.typical[s.step]) {
+        s.stepT -= t.typical[s.step]; s.step++; changed = true;
+        if (s.step >= STEPS.length) {
+          s.state = "on"; s.lastUse = 0; s.lease = s.users.includes("agent");
+          s.users = s.lease ? "opencode agent" : "You";
+          s.usage = { at: new Date().toTimeString().slice(0, 5), gpu: 12, gpuName: "Tesla " + POWER[m.gpu].name, vramPct: 22, vramUsed: 5.1, vramTotal: 22.5, cpu: 9, vcpus: 4, ramPct: 38, ramUsed: 4.8, ramTotal: 12.7, diskPct: 30, diskUsed: 71, diskTotal: 236 };
+          toast(m.port ? `${m.id} is ready at localhost:${m.port}` : `${m.id} is ready.`);
+          log("system", `${m.id} is ready.`, m.port ? `Open at localhost:${m.port}.` : "");
+        }
+      }
+    } else {
+      s.lastUse += SIM;
+      if (Math.random() < 0.1) s.lastUse = 0;
+    }
+  });
+  renderHome(changed);
+}, 1000);
+let hb = 0; setInterval(() => {
+  hb = (hb + 1) % 30;
+  $("#hb-txt").textContent = `Computer connected · ${hb}s`;
+  if (hb === 0) { const d = $("#hb-dot"); d.classList.remove("beat"); void d.offsetWidth; d.classList.add("beat"); }
+}, 1000);
+
+/* ================= Deploy / start-again dialog ================= */
+const dlg = $("#dlg");
+let dlgMode = "deploy", dlgMachine = null, nameTouched = false;
+const nextPort = t => { if (!t.port) return null; let p = t.port; while (machines.some(m => m.port === p)) p++; return p; };
+const suggestName = t => { if (!M(t.id)) return t.id; let n = 2; while (M(`${t.id}-${n}`)) n++; return `${t.id}-${n}`; };
+const nameError = v => !v ? "Give the pod a name." : !/^[a-z0-9][a-z0-9-]{1,39}$/.test(v) ? "Use lowercase letters, numbers and dashes." : M(v) ? "A pod with this name already exists." : "";
+const dlgTpl = () => dlgMode === "restart" ? tplOf(dlgMachine) : T(dlg.querySelector('input[name="pick"]:checked')?.value);
+
+function openDeploy(tplId) {
+  dlgMode = "deploy"; dlgMachine = null; nameTouched = false;
+  const sel = tplId && T(tplId) ? tplId : templates[0]?.id;
+  $("#dlg-h").textContent = "Deploy a pod";
+  $("#dlg-sub").textContent = "Pick a template, a GPU and a pod name. Each pod keeps its own saved files between runs.";
+  $("#tpl-wrap").hidden = false; $("#name-wrap").hidden = false; $("#gpu-step-n").textContent = "2";
+  $("#dlg-ok").textContent = "Deploy pod";
+  $("#choose").innerHTML = templates.map(t => {
+    const n = machines.filter(m => m.tpl === t.id).length;
+    return `<label><input type="radio" name="pick" value="${t.id}" ${t.id === sel ? "checked" : ""}>${iconHtml(t, "sm")}
+      <span class="t"><b>${t.name}</b><small>${t.desc}</small></span>
+      <span class="right"><small>${t.power.map(g => POWER[g].name).join(" / ")}</small><small>${n ? plural(n, "pod") : "no pods yet"}</small></span></label>`;
+  }).join("");
+  const t = T(sel);
+  if (t) $("#m-name").value = suggestName(t);
+  renderGpuChoices(); estimate();
+  dlg.showModal();
+}
+function openRestart(id) {
+  const m = M(id), t = tplOf(m);
+  dlgMode = "restart"; dlgMachine = m;
+  $("#dlg-h").textContent = `Start ${m.id} again`;
+  $("#dlg-sub").textContent = m.lastOutcome === "lost" ? `Colab ended its last run. It starts with the current ${t.name} template and the files from its last backup.` : `Starts with the current ${t.name} template. Its saved files come back automatically.`;
+  $("#tpl-wrap").hidden = true; $("#name-wrap").hidden = true; $("#gpu-step-n").textContent = "1";
+  $("#dlg-ok").textContent = "Start again";
+  renderGpuChoices(m.gpu); estimate();
+  dlg.showModal();
+}
+function renderGpuChoices(pre) {
+  const t = dlgTpl(), wrap = $("#choose-gpu");
+  if (!t) { wrap.innerHTML = ""; return; }
+  const sel = pre && t.power.includes(pre) ? pre : t.power[0];
+  wrap.innerHTML = t.power.map(g => `<label><input type="radio" name="gpu" value="${g}" ${g === sel ? "checked" : ""}><span class="t"><b>${POWER[g].name}</b><small>${aboutRate(POWER[g].rate)} cr/h</small></span></label>`).join("");
+}
+function estimate() {
+  const t = dlgTpl(), box = $("#estimate"), ok = $("#dlg-ok");
+  const g = dlg.querySelector('input[name="gpu"]:checked')?.value || t?.power[0];
+  const block = msg => { box.className = "estimate warn"; box.textContent = msg; ok.disabled = true; };
+  box.className = "estimate";
+  if (!t) return block("Create a template first.");
+  let nameErr = "";
+  if (dlgMode === "deploy") {
+    const v = $("#m-name").value.trim(), hint = $("#m-name-hint"), port = nextPort(t);
+    nameErr = nameError(v);
+    hint.classList.toggle("bad", !!nameErr);
+    hint.textContent = nameErr || (port ? `Reachable at localhost:${port} once ready.` : `Open a shell with cm ssh ${v}.`);
+  }
+  if (balance < LIMITS.min) return block(`Starting is blocked: balance (${balance.toFixed(1)}) is below your ${LIMITS.min}-credit minimum. Adjust limits in Settings.`);
+  if (today >= LIMITS.day) return block(`Starting is blocked: daily limit (${LIMITS.day} credits) reached. Adjust limits in Settings.`);
+  if (LIMITS.month && monthSpent >= LIMITS.month) return block(`Starting is blocked: monthly limit (${LIMITS.month} credits) reached. Adjust limits in Settings.`);
+  const r = POWER[g].rate, h = balance / (live() + r);
+  let html = `Costs <b>${aboutRate(r)} credits/hour</b> and is usually ready in <b>~${ready(t)} min</b>. With it on, your credits last <b>${h >= 48 ? "about " + Math.round(h / 24) + " days" : "about " + Math.round(h) + " hours"}</b>. Turns off after ${t.idle} min unused.`;
+  if (dlgMode === "restart") html += ` Restores <b>${dlgMachine.backup}</b> of saved files.`;
+  const miss = missingSecrets(t);
+  if (miss.length) { box.className = "estimate caution"; html += `<span class="note"><b>${miss.join(", ")}</b> ${miss.length > 1 ? "aren't" : "isn't"} in your keyring yet, so the scripts run without ${miss.length > 1 ? "them" : "it"}. <button type="button" class="link" data-go="secrets">Add in Secrets</button></span>`; }
+  box.innerHTML = html; ok.disabled = !!nameErr;
+}
+$("#choose").addEventListener("change", () => { const t = dlgTpl(); if (t && !nameTouched) $("#m-name").value = suggestName(t); renderGpuChoices(); estimate(); });
+$("#choose-gpu").addEventListener("change", estimate);
+$("#m-name").addEventListener("input", e => { nameTouched = true; e.target.value = e.target.value.toLowerCase().replace(/[\s_]+/g, "-"); estimate(); });
+$("#m-name").addEventListener("keydown", e => { if (e.key === "Enter") { e.preventDefault(); if (!$("#dlg-ok").disabled) dlg.close("ok"); } });
+$("#start-btn").addEventListener("click", () => openDeploy());
+dlg.addEventListener("close", () => {
+  if (dlg.returnValue !== "ok") return;
+  const g = dlg.querySelector('input[name="gpu"]:checked')?.value;
+  if (dlgMode === "restart") { start(dlgMachine, g); return; }
+  const t = dlgTpl(), name = $("#m-name").value.trim();
+  if (!t || nameError(name)) return;
+  const m = { id: name, tpl: t.id, gpu: g, port: nextPort(t), created: "Today", total: 0, backup: "—", last: "Never", s: { state: "off" } };
+  machines.push(m);
+  log("you", `Deployed pod ${m.id} from ${t.name}.`, "");
+  start(m, g); show("home");
+});
+
+/* ================= Templates ================= */
+let editing = "image-studio", draft, isNewDraft = false;
+const KEYS = ["name", "desc", "power", "idle", "cap", "installTimeout", "onLost", "userFolders", "secrets", "service", "installSh", "startSh", "port", "vmPort", "health"];
+const pick = o => JSON.parse(JSON.stringify(Object.fromEntries(KEYS.map(k => [k, o[k]]))));
+const machinePill = m => m.s.state === "on" ? `<span class="status on"><i></i>Running</span>` : m.s.state === "prep" ? `<span class="status prep"><i></i>Starting</span>` : m.s.state === "stopping" ? `<span class="status stopping"><i></i>Turning off</span>` : m.lastOutcome === "lost" ? `<span class="status err"><i></i>Ended by Colab</span>` : `<span class="status off"><i></i>Off</span>`;
+const serviceLabel = t => t.service === "comfyui" ? "ComfyUI" : t.service === "openai" ? "OpenAI API" : "Shell";
+const secretChips = names => names.length ? names.map(n => `<span class="chip mono ${hasSecret(n) ? "" : "missing"}">${n}${hasSecret(n) ? "" : " · missing"}</span>`).join("") : `<span class="muted" style="font-size:13px">None</span>`;
+
+function renderPlist() {
+  $("#prof-grid").innerHTML = templates.map(t => {
+    const first = POWER[t.power[0]], ms = machines.filter(m => m.tpl === t.id), run = ms.filter(isOn).length;
+    return `<article class="card tcard">
+      <div class="tcard-top">${iconHtml(t)}<div style="min-width:0"><div class="tcard-name"><b>${t.name}</b><span class="tag plain">${serviceLabel(t)}</span></div><p>${t.desc}</p></div></div>
+      <dl class="facts">
+        <div><dt>Runs on</dt><dd>${t.power.map(g => POWER[g].name).join(" · ")}</dd></div>
+        <div><dt>Cost (first GPU)</dt><dd>${aboutRate(first.rate)} cr/h</dd></div>
+        <div><dt>Ready in</dt><dd>~${ready(t)} min</dd></div>
+        <div><dt>Pods</dt><dd>${ms.length ? `${ms.length} · ${run} running` : "None yet"}</dd></div>
+        <div><dt>Auto-stop rules</dt><dd>${t.idle}m idle · ${t.cap} cr cap</dd></div>
+        <div><dt>Secrets</dt><dd>${secretChips(t.secrets)}</dd></div>
+      </dl>
+      <div class="tcard-foot">
+        <button class="btn primary sm" data-deploy="${t.id}">Deploy</button>
+        <button class="btn ghost sm" data-edit="${t.id}">Edit</button>
+      </div>
+    </article>`;
+  }).join("");
+}
+function openEditor(id, isNew = false) {
+  editing = id; isNewDraft = isNew; loadEditor();
+  $("#p-browse").hidden = true; $("#p-edit").hidden = false; window.scrollTo(0, 0);
+}
+function closeEditor() {
+  if (isNewDraft) { const i = templates.findIndex(t => t.id === editing); if (i >= 0) templates.splice(i, 1); isNewDraft = false; }
+  $("#p-edit").hidden = true; $("#p-browse").hidden = false; renderPlist();
+}
+function loadEditor() {
+  const t = T(editing); draft = pick(t);
+  $("#e-name").value = draft.name; $("#e-desc").value = draft.desc;
+  $("#e-idle").value = draft.idle; $("#e-cap").value = draft.cap;
+  $("#e-folders").value = draft.userFolders.join("\n"); $("#e-onlost").value = draft.onLost;
+  $("#e-service").value = draft.service; $("#e-install-timeout").value = draft.installTimeout;
+  $("#e-port").value = draft.port ?? ""; $("#e-vmport").value = draft.vmPort ?? ""; $("#e-health").value = draft.health ?? "";
+  $("#e-install-sh").value = draft.installSh; $("#e-start-sh").value = draft.startSh;
+  const ic = $("#e-ic"); ic.style.background = tintOf(t.id).bg; ic.style.color = tintOf(t.id).fg; ic.innerHTML = I[t.icon] || I.term;
+  $("#e-id").textContent = t.id;
+  renderDraft();
+}
+function renderDraft() {
+  const t = T(editing), first = POWER[draft.power[0]], ms = machines.filter(m => m.tpl === t.id);
+  $("#e-title").textContent = draft.name || "Untitled";
+  $("#edit-crumb").textContent = isNewDraft ? "Creating a new template" : `Editing ${draft.name || "template"}`;
+  $("#e-summary").textContent = draft.desc;
+  $("#e-power").innerHTML = Object.entries(POWER).map(([k, g]) => `<label><input type="checkbox" data-power="${k}" ${draft.power.includes(k) ? "checked" : ""}><b>${g.label}</b><span>${g.name} · ${r1(g.rate)} cr/h</span></label>`).join("");
+  $("#e-power-hint").textContent = `With ${first.name} (${first.label}), 200 monthly credits cover about ${Math.round(200 / first.rate)} hours.`;
+  $("#e-idle-out").textContent = `${draft.idle} minutes`;
+  $("#e-cap-hint").textContent = `That's about ${hm(draft.cap / first.rate * 3600)} on ${first.name}.`;
+  const names = [...new Set([...SECRETS.map(s => s.name), ...draft.secrets])];
+  $("#e-secrets").innerHTML = names.map(n => `<label class="chip-toggle ${hasSecret(n) ? "" : "missing"}"><input type="checkbox" data-secret="${n}" ${draft.secrets.includes(n) ? "checked" : ""}>${n}${hasSecret(n) ? "" : " · missing"}</label>`).join("")
+    + `<button type="button" class="chip-add" data-sec-new>+ New secret</button>`;
+  $("#e-machines").innerHTML = ms.length
+    ? ms.map(m => `<div class="run-row"><button type="button" class="run-link" data-go-pod="${m.id}"><div><b>${m.id}</b><small>${POWER[m.gpu].name} · ${m.backup} saved</small></div>${machinePill(m)}</button></div>`).join("")
+      + `<button class="btn ghost sm" data-deploy="${t.id}" style="justify-self:start">+ Deploy another pod</button>`
+    : `<span class="muted">No pods yet.</span><button class="btn ghost sm" data-deploy="${t.id}" style="justify-self:start">Deploy first pod</button>`;
+  $("#e-facts").innerHTML = `<div class="fact"><span>Cost</span><b>${r1(first.rate)} cr/h</b></div><div class="fact"><span>Ready in</span><b>~${ready(t)} min</b></div><div class="fact"><span>Max per run</span><b>${hm(draft.cap / first.rate * 3600)}</b></div><div class="fact"><span>Worst idle</span><b>${(first.rate * draft.idle / 60).toFixed(2)} cr</b></div>`;
+  const ty = t.typical;
+  $("#e-typ-bar").innerHTML = ty.map(v => `<span style="flex:${Math.max(v, 1)}"></span>`).join("");
+  $("#e-typ-list").innerHTML = STEPS.map((st, i) => `<div><span>${st}</span><b>${ty[i] ? hm(ty[i]) : "—"}</b></div>`).join("");
+  $("#e-runs").innerHTML = t.runs.length ? t.runs.map(r => `<div class="run-row"><div><b>${r[0]}</b><small>${r[1]} · ${r[2]}</small></div><b>${r[3]}</b></div>`).join("") : `<span class="muted">No runs recorded yet.</span>`;
+  const dirty = isNewDraft || JSON.stringify(draft) !== JSON.stringify(pick(t)), run = ms.filter(isOn).length;
+  $("#e-dirty").textContent = dirty && ms.length ? `Applies to all ${plural(ms.length, "pod")} the next time each one starts${run ? `; ${run} running keep${run === 1 ? "s" : ""} the old settings until then` : ""}.` : "";
+  $("#e-delete").hidden = isNewDraft;
+  renderYaml(t);
+}
+function yaml(d, id) {
+  return [["name", id], ["description", d.desc], ["hardware", `[${d.power.map(g => POWER[g].name).join(", ")}]`], ["install_timeout_secs", d.installTimeout], ["on_lost", d.onLost],
+    ["contract:", null], ["  service", d.service], ["  local_port", d.port ?? "none"], ["  vm_port", d.vmPort ?? "none"], ["  health", d.health ?? "none"],
+    ["idle_minutes", d.idle], ["budget_per_session", d.cap], ["user_folders", `[${d.userFolders.join(", ")}]`], ["secrets", `[${d.secrets.join(", ")}]`]];
+}
+function renderYaml(t) {
+  const now = yaml(draft, t.id), saved = yaml(pick(t), t.id);
+  $("#e-yaml").innerHTML = now.map(([k, v], i) => {
+    const l = v === null ? `<span class="k">${k}</span>` : `<span class="k">${k}:</span> ${v}`;
+    return String(saved[i][1]) !== String(v) ? `<span class="chg">${l}</span>` : l;
+  }).join("\n");
+}
+$("#new-prof").addEventListener("click", () => {
+  const n = templates.length + 1, id = `custom-${n}`;
+  templates.push({ id, name: `Custom template ${n}`, desc: "New environment", icon: "term", tint: "slate", power: ["cpu"], idle: 10, cap: 5, installTimeout: 600, onLost: "notify", service: "shell", port: null, vmPort: null, health: null, userFolders: ["/content/work"], secrets: [], installSh: "# install dependencies", startSh: "sleep infinity", typical: [8, 45, 0, 5], runs: [] });
+  openEditor(id, true);
+});
+$("#back-templates").addEventListener("click", closeEditor);
+$("#e-cancel").addEventListener("click", closeEditor);
+$("#editor").addEventListener("input", e => {
+  const t = e.target, map = { "e-name": "name", "e-desc": "desc", "e-service": "service", "e-onlost": "onLost", "e-health": "health", "e-install-sh": "installSh", "e-start-sh": "startSh" };
+  if (map[t.id]) draft[map[t.id]] = t.value;
+  if (t.id === "e-idle") draft.idle = +t.value;
+  if (t.id === "e-cap") draft.cap = Math.max(1, +t.value || 1);
+  if (t.id === "e-install-timeout") draft.installTimeout = Math.max(60, +t.value || 600);
+  if (t.id === "e-port") draft.port = t.value ? +t.value : null;
+  if (t.id === "e-vmport") draft.vmPort = t.value ? +t.value : null;
+  if (t.id === "e-folders") draft.userFolders = t.value.split("\n").map(s => s.trim()).filter(Boolean);
+  if (t.dataset.secret) { const k = t.dataset.secret; draft.secrets = t.checked ? [...new Set([...draft.secrets, k])] : draft.secrets.filter(x => x !== k); }
+  if (t.dataset.power) { const k = t.dataset.power; draft.power = t.checked ? [...draft.power, k] : draft.power.filter(x => x !== k); if (!draft.power.length) { draft.power = [k]; toast("Pick at least one."); } }
+  renderDraft();
+});
+$("#adv-toggle").addEventListener("click", e => { const b = e.currentTarget, a = $("#adv"); a.hidden = !a.hidden; b.setAttribute("aria-expanded", !a.hidden); b.classList.toggle("open", !a.hidden); });
+$("#e-save").addEventListener("click", () => { Object.assign(T(editing), JSON.parse(JSON.stringify(draft))); isNewDraft = false; closeEditor(); renderHome(true); renderShare(); renderSecrets(); toast(`${draft.name} saved.`); });
+$("#e-delete").addEventListener("click", () => {
+  const t = T(editing), ms = machines.filter(m => m.tpl === t.id);
+  if (ms.length) { toast(`Delete its ${plural(ms.length, "pod")} first (${ms.map(m => m.id).join(", ")}).`); return; }
+  confirmDanger({ title: `Delete ${t.name}?`, body: `The template and its scripts are removed. No pod uses it, so nothing else changes.`, ok: "Delete template",
+    fn: () => { templates.splice(templates.indexOf(t), 1); closeEditor(); renderSecrets(); toast(`${t.name} deleted.`); } });
+});
+$("#e-start").addEventListener("click", () => {
+  if (isNewDraft || JSON.stringify(draft) !== JSON.stringify(pick(T(editing)))) { Object.assign(T(editing), JSON.parse(JSON.stringify(draft))); isNewDraft = false; renderDraft(); }
+  openDeploy(editing);
+});
+$("#yaml-copy").addEventListener("click", () => { navigator.clipboard?.writeText($("#e-yaml").textContent); toast("template.yaml copied"); });
+
+/* ================= Charts ================= */
+const DAYS = [0.1,0,2.4,5.2,0.3,0,0,1.1,7.8,3.0,0.2,0,4.6,6.1,0.4,0,0,0.9,2.2,0,0,8.4,3.3,0.1,0,1.6,4.9,0.2,0.3,7.3];
+const START = new Date(2026, 10, 13);
+const dayDate = i => { const d = new Date(START); d.setDate(START.getDate() + i); return d; };
+const short = d => d.toLocaleDateString("en-GB", { day: "numeric", month: "short" });
+const SPLIT = DAYS.map((v, i) => !v ? [0, 0, 0] : (v < 0.5 ? [0, 0, v] : [[.25, .7, .05], [.8, .15, .05], [.55, .4, .05]][i % 3].map(x => x * v)));
+const ORDER = ["image-studio", "chat-brain", "workbench"], ORDER_NAMES = ["Image studio", "Chat brain", "Workbench"];
+let chartMode = "daily";
+
+function drawChart(svg, legendEl, readEl, mode, sliceFrom, barGap) {
+  const W = Math.max(220, Math.round(svg.getBoundingClientRect().width || 400)), H = Math.max(100, Math.round(svg.getBoundingClientRect().height || 170)), Hc = H - 24;
+  svg.setAttribute("viewBox", `0 0 ${W} ${H}`);
+  if (mode === "daily") {
+    const split = SPLIT.slice(sliceFrom), n = split.length, slot = W / n, bw = Math.max(5, slot - barGap), max = 10, y = v => v / max * Hc;
+    let g = `<line x1="0" x2="${W}" y1="${Hc * .5}" y2="${Hc * .5}" stroke="var(--line)" stroke-dasharray="2 4"/><line x1="0" x2="${W}" y1="${Hc}" y2="${Hc}" stroke="var(--line-2)"/>`;
+    split.forEach((parts, idx) => {
+      const i = idx + sliceFrom, x = idx * slot + barGap / 2, total = sum(parts);
+      let acc = 0;
+      if (total) {
+        const cid = `${svg.id}-c${i}`;
+        g += `<clipPath id="${cid}"><rect x="${x}" y="${Hc - y(total)}" width="${bw}" height="${y(total) + 6}" rx="4"/></clipPath><g clip-path="url(#${cid})">`;
+        parts.forEach((v, k) => { if (!v) return; g += `<rect x="${x}" y="${Hc - y(acc + v)}" width="${bw}" height="${y(v)}" fill="${tintOf(ORDER[k]).solid}"/>`; acc += v; });
+        g += `</g>`;
+      } else g += `<rect x="${x}" y="${Hc - 2}" width="${bw}" height="2" rx="1" fill="var(--line-2)"/>`;
+      g += `<rect data-i="${i}" x="${idx * slot}" y="0" width="${slot}" height="${H}" fill="transparent"/>`;
+    });
+    (sliceFrom === 0 ? [0, 7, 14, 21] : [0, 6]).forEach(idx => g += `<text x="${idx * slot + barGap / 2}" y="${H - 7}">${short(dayDate(idx + sliceFrom))}</text>`);
+    g += `<text x="${W}" y="${H - 7}" text-anchor="end">Today</text>`;
+    svg.innerHTML = g;
+    legendEl.innerHTML = ORDER.filter(id => T(id)).map((id, k) => `<span><i style="background:${tintOf(id).solid}"></i>${ORDER_NAMES[k]}</span>`).join("");
+    readEl.textContent = "Point at a day to see what it used.";
+  } else {
+    const total = 60, x = i => i / (total - 1) * W, max = 600, y = v => Hc - Math.max(0, v) / max * Hc, t = 29;
+    const hist = []; hist[t] = balance; for (let i = t; i > 0; i--) hist[i - 1] = hist[i] + DAYS[i] - (i === 18 ? 200 : 0);
+    const avg = sum(DAYS) / DAYS.length, r = live(), dz = r ? balance / (r * 24) : 0;
+    const line = hist.map((v, i) => `${i ? "L" : "M"}${x(i)},${y(v)}`).join("");
+    let ahead = `M${x(t)},${y(balance)}`; for (let i = t + 1; i < total; i++) ahead += `L${x(i)},${y(balance - avg * (i - t) + (i >= 49 ? 200 : 0))}`;
+    svg.innerHTML = `
+      <path d="${line}L${x(t)},${Hc}L0,${Hc}Z" fill="var(--surface-3)"/>
+      <path d="${line}" fill="none" stroke="var(--ink)" stroke-width="2" stroke-linejoin="round"/>
+      <path d="${ahead}" fill="none" stroke="var(--faint)" stroke-width="2" stroke-dasharray="2 6" stroke-linecap="round"/>
+      ${r ? `<path d="M${x(t)},${y(balance)}L${x(Math.min(t + dz, 59))},${Hc}" stroke="var(--amber)" stroke-width="2" stroke-dasharray="5 4"/>` : ""}
+      <circle cx="${x(t)}" cy="${y(balance)}" r="4" fill="var(--surface)" stroke="var(--ink)" stroke-width="2"/>
+      <line x1="${x(49)}" x2="${x(49)}" y1="6" y2="${Hc}" stroke="var(--line-2)" stroke-dasharray="3 4"/>
+      <text x="${x(49) + 5}" y="14">+200 Jan 1</text>
+      <line x1="0" x2="${W}" y1="${Hc}" y2="${Hc}" stroke="var(--line-2)"/>
+      <text x="0" y="${H - 7}">${short(dayDate(0))}</text><text x="${x(t)}" y="${H - 7}" text-anchor="middle">Today</text><text x="${W}" y="${H - 7}" text-anchor="end">${short(dayDate(59))}</text>`;
+    legendEl.innerHTML = `<span><i style="background:var(--ink)"></i>Balance</span><span><i style="background:var(--faint)"></i>Usual pace</span>${r ? `<span><i style="background:var(--amber)"></i>Current burn</span>` : ""}`;
+    readEl.textContent = r ? `Usual pace (${r1(avg)}/day) lasts well past Jan 1. Current burn runs out in ~${Math.round(balance / r)}h.` : `Usual pace (${r1(avg)}/day) lasts well past Jan 1.`;
+  }
+}
+function attachHover(svg, readEl, getMode) {
+  svg.addEventListener("mousemove", e => {
+    if (getMode() !== "daily") return;
+    const r = e.target.closest("[data-i]"); if (!r) return;
+    const i = +r.dataset.i, d = i === 29 ? "Today" : short(dayDate(i));
+    readEl.textContent = DAYS[i] ? `${d}: ${r1(DAYS[i])} credits (` + SPLIT[i].map((v, k) => [ORDER_NAMES[k], v]).filter(x => x[1] >= 0.05).map(x => `${x[0]} ${r1(x[1])}`).join(", ") + ")" : `${d}: nothing was on.`;
+  });
+}
+attachHover($("#chart"), $("#chart-read"), () => chartMode);
+
+let usagePeriod = "month";
+const HOURLY = [0.1, 0, 0, 0.2, 0.5, 1.1, 1.9, 1.3, 0.8, 0.7, 1.0, 1.4];
+function drawSpark() {
+  const svg = $("#us-spark"); if (!svg) return;
+  const isDay = usagePeriod === "day";
+  const days = isDay ? HOURLY : DAYS.slice(16), maxV = isDay ? 2.2 : 10;
+  const W = 132, H = 54, pad = 3;
+  const pts = days.map((v, i) => `${(pad + i * (W - 2 * pad) / (days.length - 1)).toFixed(1)},${(H - pad - v / maxV * (H - 2 * pad)).toFixed(1)}`).join(" ");
+  svg.setAttribute("viewBox", `0 0 ${W} ${H}`);
+  svg.setAttribute("aria-label", isDay ? "Credits used per hour today" : "Credits used per day, last 14 days");
+  svg.innerHTML = `<polyline points="${pts}" fill="none" stroke="var(--red)" stroke-width="1.8" stroke-linejoin="round" stroke-linecap="round"/>`;
+}
+$$("[data-usage-period]").forEach(b => b.addEventListener("click", () => {
+  usagePeriod = b.dataset.usagePeriod;
+  $$("[data-usage-period]").forEach(x => x.setAttribute("aria-pressed", String(x === b)));
+  renderChrome(); drawSpark();
+}));
+
+function drawAll() {
+  if (!$("#view-history").hidden) drawChart($("#chart"), $("#legend"), $("#chart-read"), chartMode, 0, 8);
+}
+$$("[data-chart]").forEach(b => b.addEventListener("click", () => { chartMode = b.dataset.chart; $$("[data-chart]").forEach(x => x.setAttribute("aria-pressed", x === b)); drawAll(); }));
+let rz; window.addEventListener("resize", () => { clearTimeout(rz); rz = setTimeout(drawAll, 120); });
+
+function renderShare() {
+  const rows = [["image-studio", 16.4, "9 runs · 2 pods"], ["chat-brain", 10.6, "2 runs · 2 pods"], ["workbench", 1.0, "14 runs · 1 pod"]].filter(r => T(r[0]));
+  const tot = sum(rows.map(r => r[1]));
+  $("#share").innerHTML = rows.map(([id, v, n]) => `<div class="share-row">${iconHtml(T(id), "sm")}<div class="share-body"><div class="share-top"><span style="margin:0"><b>${T(id).name}</b><span>${n}</span></span></div><div class="track"><i style="width:${v / tot * 100}%;background:${tintOf(id).solid}"></i></div></div><div class="val">${v.toFixed(1)}<small>credits</small></div></div>`).join("");
+}
+
+/* ================= Events ================= */
+const EVENTS = [
+  ["Today", "21:28", "agent", "opencode started qwen-72b.", "Requested Qwen 72B via llama-swap."],
+  ["Today", "20:16", "system", "image-studio is ready.", "Setup took 4m 01s."],
+  ["Today", "20:12", "you", "You started image-studio.", ""],
+  ["Yesterday", "23:51", "auto", "workbench turned itself off.", "Nobody used it for 10 minutes."],
+  ["Yesterday", "17:56", "auto", "qwen-72b turned itself off.", "Reached its 40-credit budget. Files saved."],
+  ["Yesterday", "15:02", "you", "You deployed sdxl-experiments from Image studio.", "T4 · 1.8 cr/h."],
+  ["Dec 9", "22:17", "err", "Colab ended qwen-l4-test.", "Marked stopped. Files from 22:10 are kept."]
+];
+let evFilter = "all";
+function log(kind, text, sub) { EVENTS.unshift(["Today", new Date().toTimeString().slice(0, 5), kind, text, sub]); renderEvents(); }
+function renderEvents() {
+  const tag = { auto: `<span class="tag-mini auto">Automatic</span>`, err: `<span class="tag-mini err">Problem</span>`, agent: `<span class="tag-mini" style="background:var(--accent-soft);color:var(--accent-2)">Agent</span>` };
+  const row = ([, t, k, text, sub]) => `<div class="ev k-${k}"><time>${t}</time><i aria-hidden="true"></i><p>${text}${sub ? `<small>${sub}</small>` : ""}</p>${tag[k] || ""}</div>`;
+  const filtered = EVENTS.filter(e => evFilter === "all" || e[2] === evFilter);
+  let last = "", html = "";
+  filtered.forEach(e => { if (e[0] !== last) { html += `<div class="ev-day">${e[0]}</div>`; last = e[0]; } html += row(e); });
+  $("#events").innerHTML = html || `<div class="empty">No matching events.</div>`;
+  $("#mini-events").innerHTML = EVENTS.slice(0, 5).map(row).join("");
+}
+$("#filters").addEventListener("click", e => { const b = e.target.closest("[data-f]"); if (!b) return; evFilter = b.dataset.f; $$("#filters button").forEach(x => x.setAttribute("aria-pressed", x === b)); renderEvents(); });
+
+/* ================= Settings ================= */
+function loadLimits() {
+  $("#lim-min").value = LIMITS.min; $("#lim-day").value = LIMITS.day;
+  $("#lim-mo-on").checked = LIMITS.month != null; $("#lim-mo").value = LIMITS.month ?? 120; $("#lim-cycle").value = LIMITS.cycleDay;
+  renderLimitTiles();
+}
+function readLimits() {
+  return { min: Math.max(0, +$("#lim-min").value || 0), day: Math.max(1, +$("#lim-day").value || 1), month: $("#lim-mo-on").checked ? Math.max(1, +$("#lim-mo").value || 1) : null, cycleDay: Math.min(28, Math.max(1, Math.round(+$("#lim-cycle").value || 1))) };
+}
+const bar = (pct, color) => `<div class="track"><i style="width:${Math.min(100, pct)}%;background:${color}"></i></div>`;
+function renderLimitTiles() {
+  const d = readLimits();
+  $("#lim-mo-step").classList.toggle("disabled", d.month == null);
+  $("#lim-mo-lbl").textContent = d.month == null ? "Off" : "On";
+  const head = balance - d.min;
+  $("#lim-min-now").innerHTML = `Balance <b>${balance.toFixed(1)}</b> · ${head >= 0 ? `${Math.floor(head)} cr headroom` : `<span style="color:var(--red)">below minimum</span>`}`;
+  $("#lim-day-now").innerHTML = `<span>Today <b>${today.toFixed(1)}</b> of ${d.day}</span>${bar(today / d.day * 100, "var(--accent)")}`;
+  $("#lim-mo-now").innerHTML = d.month == null ? `<span>No monthly cap. Only the daily cap applies.</span>` : `<span>This cycle <b>${monthSpent.toFixed(1)}</b> of ${d.month}</span>${bar(monthSpent / d.month * 100, "var(--ink-2)")}`;
+  const next = d.cycleDay <= 12 ? `Jan ${d.cycleDay}` : `Dec ${d.cycleDay}`;
+  $("#lim-cycle-now").innerHTML = `<span>Next reset <b>${next}</b> · days 29–31 are not allowed</span>`;
+  const dirty = JSON.stringify(d) !== JSON.stringify(LIMITS);
+  $("#save-limits").disabled = !dirty; $("#reset-limits").hidden = !dirty;
+  $("#lim-state").textContent = dirty ? "Unsaved changes" : "Saved · applies to you and every agent right away";
+}
+$("#view-settings").addEventListener("input", renderLimitTiles);
+$("#view-settings").addEventListener("change", renderLimitTiles);
+$("#reset-limits").addEventListener("click", loadLimits);
+$("#save-limits").addEventListener("click", () => { Object.assign(LIMITS, readLimits()); loadLimits(); renderChrome(); toast("Limits saved. They apply to you and to every agent."); });
+
+/* ================= Secrets ================= */
+function renderSecrets() {
+  const tplChips = n => { const u = templates.filter(t => t.secrets.includes(n)); return u.length ? `<div class="chips">${u.map(t => `<button class="chip" data-edit-tpl="${t.id}">${t.name}</button>`).join("")}</div>` : `<span class="muted" style="font-size:13px">Not used by any template</span>`; };
+  const keyIc = bg => `<span class="pod-icon sm" style="background:${bg};color:var(--ink-2)" aria-hidden="true">${I.key}</span>`;
+  const stored = SECRETS.map(s => `<div class="sec-row">${keyIc("var(--surface-3)")}<div><span class="secret-key">${s.name}</span><small>•••••••••••• · updated ${s.updated}</small></div>${tplChips(s.name)}<div class="sec-acts"><button class="btn ghost sm" data-sec-edit="${s.name}">Replace</button><button class="btn quiet-danger sm" data-sec-del="${s.name}">Delete</button></div></div>`);
+  const missing = allMissing().map(n => `<div class="sec-row missing">${keyIc("var(--red-soft)")}<div><span class="secret-key">${n}</span><small>Missing · templates asking for it start without it</small></div>${tplChips(n)}<div class="sec-acts"><button class="btn primary sm" data-sec-add="${n}">Add value</button></div></div>`);
+  const rows = [...missing, ...stored];
+  $("#secrets-list").innerHTML = rows.length ? `<div class="sec-row head"><span></span><span>Name</span><span>Used by</span><span></span></div>` + rows.join("") : `<div class="empty">No secrets yet. Add tokens like <b>HF_TOKEN</b> so your templates can download models.</div>`;
+  $$('[data-ic="key"]').forEach(el => el.innerHTML = I.key);
+  renderChrome();
+}
+$("#secrets-list").addEventListener("click", e => {
+  const ed = e.target.closest("[data-sec-edit]"); if (ed) { openSecret({ name: ed.dataset.secEdit, replace: true }); return; }
+  const ad = e.target.closest("[data-sec-add]"); if (ad) { openSecret({ name: ad.dataset.secAdd }); return; }
+  const del = e.target.closest("[data-sec-del]"); if (!del) return;
+  const name = del.dataset.secDel, u = templates.filter(t => t.secrets.includes(name)).map(t => t.name);
+  confirmDanger({ title: `Delete ${name}?`, body: `It's removed from your OS keyring. ${u.length ? `<b>${u.join(", ")}</b> will show it as missing and start without it until you add it again.` : "No template uses it."}`, ok: "Delete secret",
+    fn: () => { SECRETS = SECRETS.filter(s => s.name !== name); renderSecrets(); renderPlist(); renderHome(true); toast(`${name} deleted from keyring.`); } });
+});
+const dlgSec = $("#dlg-sec");
+let secFromEditor = false;
+function openSecret({ name = "", replace = false, fromEditor = false } = {}) {
+  secFromEditor = fromEditor;
+  $("#sec-h").textContent = replace ? `Replace ${name}` : name ? `Add ${name}` : "Add secret";
+  $("#sec-sub").textContent = replace ? "The new value overwrites the old one in your OS keyring. Running pods get it on their next start." : "Saved straight to your OS keyring. You won't see the value again here.";
+  const n = $("#sec-name"); n.value = name; n.readOnly = !!name;
+  $("#sec-val").value = ""; $("#sec-val").type = "password"; $("#sec-show").textContent = "Show";
+  $("#sec-tpl-wrap").hidden = fromEditor;
+  $("#sec-tpls").innerHTML = templates.map(t => `<label class="chip-toggle" style="font-family:inherit"><input type="checkbox" data-sec-tpl="${t.id}" ${name && t.secrets.includes(name) ? "checked" : ""}>${t.name}</label>`).join("");
+  dlgSec.showModal();
+  (name ? $("#sec-val") : n).focus();
+}
+$("#add-secret").addEventListener("click", () => openSecret());
+$("#sec-cancel").addEventListener("click", () => dlgSec.close("cancel"));
+$("#sec-show").addEventListener("click", () => { const v = $("#sec-val"); v.type = v.type === "password" ? "text" : "password"; $("#sec-show").textContent = v.type === "password" ? "Show" : "Hide"; });
+$("#sec-name").addEventListener("input", e => { e.target.value = e.target.value.toUpperCase().replace(/[^A-Z0-9_]/g, "_"); });
+$("#sec-save").addEventListener("click", () => {
+  const name = $("#sec-name").value.trim(), val = $("#sec-val").value;
+  if (!/^[A-Z][A-Z0-9_]*$/.test(name)) { toast("Name must start with a letter and use A–Z, 0–9 and _."); $("#sec-name").focus(); return; }
+  if (!val) { toast("Paste a value first."); $("#sec-val").focus(); return; }
+  const s = SECRETS.find(x => x.name === name);
+  if (s) s.updated = "today"; else SECRETS.push({ name, updated: "today" });
+  if (secFromEditor) { draft.secrets = [...new Set([...draft.secrets, name])]; renderDraft(); }
+  else $$("[data-sec-tpl]").forEach(cb => { const t = T(cb.dataset.secTpl); t.secrets = cb.checked ? [...new Set([...t.secrets, name])] : t.secrets.filter(x => x !== name); });
+  dlgSec.close("ok");
+  renderSecrets(); renderPlist(); renderHome(true);
+  toast(`${name} saved in your OS keyring.`);
+});
+
+/* ================= Theme (light / dark / system) ================= */
+const mqDark = window.matchMedia("(prefers-color-scheme: dark)");
+let themeMode = document.documentElement.dataset.themeMode || "system";
+function resolveTheme(mode) { return mode === "dark" || (mode === "system" && mqDark.matches) ? "dark" : "light"; }
+function applyTheme(mode, save = true) {
+  themeMode = mode;
+  const resolved = resolveTheme(mode);
+  document.documentElement.dataset.themeMode = mode;
+  document.documentElement.dataset.theme = resolved;
+  if (save) { try { localStorage.setItem("cm-theme", mode); } catch (e) {} }
+  const dark = resolved === "dark";
+  const MOON = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M20 13.5A8.5 8.5 0 1 1 10.5 4a6.8 6.8 0 0 0 9.5 9.5z"/></svg>';
+  const SUN = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><circle cx="12" cy="12" r="4"/><path d="M12 2.5v2M12 19.5v2M2.5 12h2M19.5 12h2M5 5l1.4 1.4M17.6 17.6L19 19M19 5l-1.4 1.4M6.4 17.6L5 19"/></svg>';
+  const tgl = $("#theme-toggle");
+  if (tgl) { tgl.innerHTML = dark ? SUN : MOON; tgl.setAttribute("aria-pressed", String(dark)); tgl.title = dark ? "Light mode" : "Dark mode"; tgl.setAttribute("aria-label", dark ? "Switch to light mode" : "Switch to dark mode"); }
+  $$("[data-theme-set]").forEach(b => b.setAttribute("aria-pressed", String(b.dataset.themeSet === mode)));
+  const now = $("#theme-now");
+  if (now) now.textContent = mode === "system" ? `Currently ${dark ? "dark" : "light"}, following your system.` : `Currently ${dark ? "dark" : "light"}.`;
+  drawAll();
+}
+$("#theme-toggle").addEventListener("click", () => applyTheme(document.documentElement.dataset.theme === "dark" ? "light" : "dark"));
+$$("[data-theme-set]").forEach(b => b.addEventListener("click", () => applyTheme(b.dataset.themeSet)));
+mqDark.addEventListener?.("change", () => { if (themeMode === "system") applyTheme("system", false); });
+$$("[data-set-go]").forEach(b => b.addEventListener("click", () => document.getElementById(b.dataset.setGo)?.scrollIntoView({ behavior: "smooth", block: "start" })));
+
+/* ================= Init ================= */
+document.fonts?.ready.then(drawAll);
+renderHome(true); renderPlist(); loadEditor(); renderSecrets(); loadLimits(); renderShare(); renderEvents(); drawSpark(); applyTheme(themeMode, false); drawAll();
+if (VIEWS.includes(location.hash.slice(1))) show(location.hash.slice(1));
+</script>
+</body>
+</html>

@@ -79,11 +79,16 @@ pub async fn page(cx: &Cx) -> Result<impl View> {
         }
     }
 
-    let total_sessions: u64 = hist.template_summaries.iter().map(|s| s.sessions_count).sum();
+    let total_sessions: u64 = hist
+        .template_summaries
+        .iter()
+        .map(|s| s.sessions_count)
+        .sum();
     let cur_mode = chart_mode.get();
 
     Ok(view! {
         <section aria-label="History">
+            <div class="ph"><div><h1>"History"</h1><p>"What you spent and what happened, across every pod, the dashboard, the CLI and your agents."</p></div></div>
             <div class="h-top">
                 <div class="card h-stat">
                     <span class="eyebrow">(month_name) " so far"</span>
@@ -281,7 +286,9 @@ pub async fn page(cx: &Cx) -> Result<impl View> {
 pub fn event_badge(kind: EventKind, title: &str) -> (&'static str, &'static str) {
     match kind {
         EventKind::Auto => ("Automatic", "tag-mini auto"),
-        EventKind::Err if title.contains("was ended by Colab") => ("Ended by Colab", "tag-mini err"),
+        EventKind::Err if title.contains("was ended by Colab") => {
+            ("Ended by Colab", "tag-mini err")
+        }
         EventKind::Err => ("Problem", "tag-mini err"),
         EventKind::Agent => ("Agent", "tag-mini"),
         _ => ("", "tag-mini"),
@@ -321,11 +328,12 @@ pub async fn spend_chart(
         .map(|v| v.iter().map(|(_, s)| *s).sum::<f64>())
         .fold(0.0_f64, f64::max)
         .max(1.0);
-    let avg_daily = day_totals
+    let avg_daily = (day_totals
         .values()
         .map(|v| v.iter().map(|(_, s)| *s).sum::<f64>())
         .sum::<f64>()
-        / (window as f64);
+        / (window as f64))
+        .max(0.0);
 
     let (w, svg_h, h, gap) = if is_mini {
         (460.0_f64, 155_u32, 128.0_f64, 7.0_f64)

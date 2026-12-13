@@ -58,7 +58,14 @@ async fn web_pages_and_api_lifecycle() {
     let client = reqwest::Client::new();
 
     // 1. Topcoat SSR pages & CSS
-    for path in ["/", "/templates", "/secrets", "/history", "/settings", "/app.css"] {
+    for path in [
+        "/",
+        "/templates",
+        "/secrets",
+        "/history",
+        "/settings",
+        "/app.css",
+    ] {
         let resp = client
             .get(format!("{base_url}{path}"))
             .send()
@@ -96,7 +103,7 @@ async fn web_pages_and_api_lifecycle() {
         .await
         .unwrap();
     assert!(home_html.contains("colab-manager"));
-    assert!(home_html.contains("Active pods"));
+    assert!(home_html.contains("usage-card"));
 
     let tpl_browse_html = client
         .get(format!("{base_url}/templates"))
@@ -1475,7 +1482,9 @@ async fn pod_multi_deploy_restart_delete_and_template_guard() {
         let active = state.db.active_sessions().unwrap();
         let ready_count = active
             .iter()
-            .filter(|s| (s.pod_id == "img-a" || s.pod_id == "img-b") && s.state == SessionState::Ready)
+            .filter(|s| {
+                (s.pod_id == "img-a" || s.pod_id == "img-b") && s.state == SessionState::Ready
+            })
             .count();
         if ready_count == 2 {
             break;
@@ -1783,7 +1792,12 @@ async fn cli_pod_create_list_stop_start_delete() {
     );
 
     // Stop & delete
-    assert!(run_cm(vec!["pod", "stop", "cli-pod-1"]).await.status.success());
+    assert!(
+        run_cm(vec!["pod", "stop", "cli-pod-1"])
+            .await
+            .status
+            .success()
+    );
     let out = run_cm(vec!["--json", "pod", "delete", "cli-pod-1"]).await;
     assert!(
         out.status.success(),

@@ -9,9 +9,12 @@ use cm_bridge::{BridgeManager, SshTunnel, check_http_health};
 use cm_colab::{AuthMode, AuthStatus, ColabClient, PendingOAuthLogin};
 use cm_core::budget::{
     accrue_cost, check_start_allowed, current_month_window, forecast_hours, format_duration_secs,
-    session_budget_exceeded,
+    prev_month_window, session_budget_exceeded,
 };
-use cm_core::models::{GpuMeasurement, VmUsage, parse_vm_probe, rate_for};
+use cm_core::models::{
+    DEFAULT_ALLOC_TIMEOUT_SECS, GpuMeasurement, MAX_ALLOC_TIMEOUT_SECS, MIN_ALLOC_TIMEOUT_SECS,
+    VmUsage, parse_vm_probe, rate_for,
+};
 use cm_core::secrets::{
     SecretInfo, delete_secret, format_secrets_env, get_secret, list_missing_secrets, list_secrets,
     redact, redact_credentials, set_secret,
@@ -21,7 +24,7 @@ use cm_core::templates::{
     save_template, validate_template_id, write_script,
 };
 use cm_core::{
-    AppPaths, CmError, Database, EventKind, GpuTier, HistorySnapshot, Lease, OnLost, PodRecord,
+    AppPaths, CalibrationStatus, CmError, Database, EventKind, GpuTier, MeasureSource, HistorySnapshot, Lease, OnLost, PodRecord,
     PodView, Result, SessionRecord, SessionState, SetupPhase, SpendingLimits, StatusSnapshot,
     Template, TemplateView, WatchdogStatus, validate_pod_id,
 };
@@ -35,7 +38,7 @@ const KEEPALIVE_INTERVAL_SECS: u64 = 60;
 /// GPU load is the highest of several samples over ~4 s, so short gaps
 /// between steps of a job do not read as idle; CPU load is the average
 /// over the same window, from `/proc/stat`.
-const VM_PROBE_SCRIPT: &str = r#"cpu_ticks() { awk '/^cpu / {t=0; for (i=2; i<=NF; i++) t+=$i; print t, $5+$6}' /proc/stat; }
+pub(crate) const VM_PROBE_SCRIPT: &str = r#"cpu_ticks() { awk '/^cpu / {t=0; for (i=2; i<=NF; i++) t+=$i; print t, $5+$6}' /proc/stat; }
 read t1 i1 <<< "$(cpu_ticks)"
 nvidia-smi --query-gpu=name,memory.used,memory.total --format=csv,noheader,nounits 2>/dev/null | head -1 | awk -F', ' '{print "gpu_name=" $1; print "vram_used_mb=" $2; print "vram_total_mb=" $3}'
 g=""
@@ -124,6 +127,8 @@ pub struct ManagerState {
     pending_login: Mutex<Option<PendingOAuthLogin>>,
     last_usage_error: Mutex<Option<String>>,
     eligible_gpus: Mutex<Option<Vec<GpuTier>>>,
+    /// Hardware calibration progress (see `calibration.rs`).
+    pub(crate) calibration: Mutex<CalibrationStatus>,
     last_tick: Mutex<DateTime<Utc>>,
     ui_events: broadcast::Sender<()>,
     pub enable_tunnels: bool,
@@ -165,10 +170,33 @@ impl ManagerState {
             vm_usage: Mutex::new(HashMap::new()),
             last_usage_error: Mutex::new(None),
             eligible_gpus: Mutex::new(None),
+            calibration: Mutex::new(CalibrationStatus::default()),
             last_tick: Mutex::new(Utc::now()),
             ui_events,
             enable_tunnels,
         }))
+    }
+
+    /// GPUs the account can allocate, as last reported by Colab.
+    pub(crate) fn eligible_gpus_now(&self) -> Option<Vec<GpuTier>> {
+        self.eligible_gpus.lock().unwrap().clone()
+    }
+
+    /// Starts are refused while a calibration runs: its cost reading needs
+    /// its VM to be the only one on the account.
+    fn ensure_not_calibrating(&self) -> Result<()> {
+        if self.calibration.lock().unwrap().running {
+            return Err(CmError::Conflict(
+                "hardware calibration is running; wait for it to finish or cancel it in Settings"
+                    .to_owned(),
+            ));
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn ensure_not_calibrating_for_test(&self) -> Result<()> {
+        self.ensure_not_calibrating()
     }
 
     pub fn subscribe_ui(&self) -> broadcast::Receiver<()> {
@@ -313,6 +341,21 @@ impl ManagerState {
 
     pub fn read_script(&self, template_id: &str, kind: ScriptKind) -> Result<Option<String>> {
         read_script(&self.paths.templates_dir, template_id, kind)
+    }
+
+    pub fn alloc_timeout_secs(&self) -> Result<u64> {
+        self.db.alloc_timeout_secs()
+    }
+
+    pub fn set_alloc_timeout_secs(&self, secs: u64) -> Result<u64> {
+        if !(MIN_ALLOC_TIMEOUT_SECS..=MAX_ALLOC_TIMEOUT_SECS).contains(&secs) {
+            return Err(CmError::Validation(format!(
+                "alloc_timeout_secs must be between {MIN_ALLOC_TIMEOUT_SECS} and {MAX_ALLOC_TIMEOUT_SECS}"
+            )));
+        }
+        self.db.set_alloc_timeout_secs(secs)?;
+        self.notify_ui();
+        Ok(secs)
     }
 
     pub fn set_limits(&self, limits: SpendingLimits) -> Result<SpendingLimits> {
@@ -528,8 +571,7 @@ impl ManagerState {
                 .unwrap_or(0);
             let day_label = if prev.started_at.date_naive() == now.date_naive() {
                 "today".to_owned()
-            } else if prev.started_at.date_naive()
-                == (now - chrono::Duration::days(1)).date_naive()
+            } else if prev.started_at.date_naive() == (now - chrono::Duration::days(1)).date_naive()
             {
                 "yesterday".to_owned()
             } else {
@@ -543,10 +585,7 @@ impl ManagerState {
             let Some(tpl) = templates.iter().find(|t| t.id == pod.template_id).cloned() else {
                 continue;
             };
-            let active_session = active_sessions
-                .iter()
-                .find(|s| s.pod_id == pod.id)
-                .cloned();
+            let active_session = active_sessions.iter().find(|s| s.pod_id == pod.id).cloned();
             let pod_leases: Vec<Lease> = leases
                 .iter()
                 .filter(|l| l.pod_id == pod.id)
@@ -654,6 +693,8 @@ impl ManagerState {
             eligible_gpus: self.eligible_gpus.lock().unwrap().clone(),
             gpu_measurements: self.db.gpu_measurements().unwrap_or_default(),
             gpu_rates: self.db.gpu_rates().unwrap_or_default(),
+            calibration: self.calibration.lock().unwrap().clone(),
+            calibration_prompt_dismissed: self.db.calibration_prompt_dismissed().unwrap_or(false),
             limits,
             watchdog,
             pods: pod_views,
@@ -666,8 +707,19 @@ impl ManagerState {
     pub fn history_snapshot(&self) -> Result<HistorySnapshot> {
         let templates = self.list_templates()?;
         let limits = self.db.spending_limits()?;
-        let (win_start, win_end) = current_month_window(Utc::now(), limits.month_start_day);
+        let now = Utc::now();
+        let (win_start, win_end) = current_month_window(now, limits.month_start_day);
         let month_spent_cu = self.db.spend_between_cu(win_start, win_end)?;
+        let (prev_start, prev_end) = prev_month_window(win_start, win_end);
+        let prev_month_spent_cu = self.db.spend_between_cu(prev_start, prev_end)?;
+        let yesterday_spent_cu = {
+            use chrono::TimeZone;
+            let today = now.date_naive();
+            let start_today =
+                Utc.from_utc_datetime(&today.and_hms_opt(0, 0, 0).unwrap_or_default());
+            let start_yesterday = start_today - chrono::Duration::days(1);
+            self.db.spend_between_cu(start_yesterday, start_today)?
+        };
         let daily_by_template = self.db.daily_spend_last_30_days()?;
         let template_summaries = self
             .db
@@ -677,6 +729,8 @@ impl ManagerState {
 
         Ok(HistorySnapshot {
             month_spent_cu,
+            prev_month_spent_cu,
+            yesterday_spent_cu,
             daily_by_template,
             template_summaries,
             usage_samples,
@@ -697,6 +751,7 @@ impl ManagerState {
         lease_ttl_secs: u64,
         no_restore: bool,
     ) -> Result<(PodRecord, SessionRecord)> {
+        self.ensure_not_calibrating()?;
         let pod = self.create_pod(template_id, pod_name, gpu)?;
         let template = self.get_template(&pod.template_id)?;
         let res = self
@@ -747,6 +802,7 @@ impl ManagerState {
         no_restore: bool,
     ) -> Result<SessionRecord> {
         validate_pod_id(pod_id)?;
+        self.ensure_not_calibrating()?;
         let mut pod = self.get_pod(pod_id)?;
         let template = self.get_template(&pod.template_id)?;
 
@@ -783,7 +839,9 @@ impl ManagerState {
             resolved_secrets.push((sec_name.clone(), val));
         }
 
-        if pod.preferred_gpu != gpu || (pod.local_port.is_none() && template.contract.local_port.is_some()) {
+        if pod.preferred_gpu != gpu
+            || (pod.local_port.is_none() && template.contract.local_port.is_some())
+        {
             pod.preferred_gpu = gpu;
             if pod.local_port.is_none() && template.contract.local_port.is_some() {
                 pod.local_port = self.allocate_local_port(&template)?;
@@ -860,7 +918,13 @@ impl ManagerState {
         let sess_clone = session.clone();
         tokio::spawn(async move {
             state
-                .run_setup_pipeline(pod_clone, tpl_clone, sess_clone, no_restore, resolved_secrets)
+                .run_setup_pipeline(
+                    pod_clone,
+                    tpl_clone,
+                    sess_clone,
+                    no_restore,
+                    resolved_secrets,
+                )
                 .await;
         });
 
@@ -921,18 +985,25 @@ impl ManagerState {
                 gpu.friendly_label()
             ),
         );
+        let alloc_timeout = Duration::from_secs(
+            self.db
+                .alloc_timeout_secs()
+                .unwrap_or(DEFAULT_ALLOC_TIMEOUT_SECS),
+        );
         let endpoint = match self
             .colab
-            .new_session(&session.colab_session_name, gpu, template.high_mem)
+            .new_session(
+                &session.colab_session_name,
+                gpu,
+                template.high_mem,
+                alloc_timeout,
+            )
             .await
         {
             Ok(endpoint) => endpoint,
             Err(e) => {
                 warn!(pod = %pod_id, template = %template.id, gpu = %gpu.display_name(), "allocation failed: {e}");
-                self.append_log(
-                    &pod_id,
-                    format!("{} unavailable: {e}", gpu.display_name()),
-                );
+                self.append_log(&pod_id, format!("{} unavailable: {e}", gpu.display_name()));
                 self.fail_session(
                     &mut session,
                     &template,
@@ -1128,10 +1199,7 @@ impl ManagerState {
             if self.enable_tunnels
                 && let Some(ref health_path) = template.contract.health
             {
-                self.append_log(
-                    &pod_id,
-                    format!("waiting for health check {health_path}"),
-                );
+                self.append_log(&pod_id, format!("waiting for health check {health_path}"));
                 let mut healthy = false;
                 for _ in 0..60 {
                     if check_http_health(local_port, health_path).await {
@@ -1188,14 +1256,22 @@ impl ManagerState {
     async fn probe_vm(&self, sess: &SessionRecord) {
         match self
             .colab
-            .exec_bash_timeout(&sess.colab_session_name, VM_PROBE_SCRIPT, Duration::from_secs(30))
+            .exec_bash_timeout(
+                &sess.colab_session_name,
+                VM_PROBE_SCRIPT,
+                Duration::from_secs(30),
+            )
             .await
         {
             Ok(out) => match parse_vm_probe(&out, Utc::now()) {
                 Some(usage) => {
                     let _ = self
                         .db
-                        .upsert_gpu_measurement(&GpuMeasurement::from_usage(sess.gpu, &usage));
+                        .upsert_gpu_measurement(&GpuMeasurement::from_usage(
+                            sess.gpu,
+                            &usage,
+                            MeasureSource::Run,
+                        ));
                     // Work on the GPU counts as use, like traffic on the bridge.
                     if usage.gpu_util_pct.is_some_and(|u| u >= GPU_BUSY_PCT) {
                         self.mark_session_used(&sess.id);
@@ -1219,7 +1295,10 @@ impl ManagerState {
             return;
         };
         let live: HashSet<String> = sessions.iter().map(|s| s.id.clone()).collect();
-        self.vm_usage.lock().unwrap().retain(|id, _| live.contains(id));
+        self.vm_usage
+            .lock()
+            .unwrap()
+            .retain(|id, _| live.contains(id));
         for sess in sessions
             .iter()
             .filter(|s| matches!(s.state, SessionState::Ready | SessionState::Idle))
@@ -1446,12 +1525,7 @@ impl ManagerState {
             .await
     }
 
-    pub async fn pull(
-        &self,
-        id: &str,
-        remote_path: &str,
-        local_path: &Path,
-    ) -> Result<PullResult> {
+    pub async fn pull(&self, id: &str, remote_path: &str, local_path: &Path) -> Result<PullResult> {
         let remote = validate_pull_paths(remote_path, local_path)?;
         let active = self.db.active_sessions()?;
         let session = active
@@ -1594,11 +1668,7 @@ impl ManagerState {
             return Ok(());
         }
         let pod_id = &session.pod_id;
-        let latest = self
-            .paths
-            .userdata_dir
-            .join(pod_id)
-            .join("latest.tar.gz");
+        let latest = self.paths.userdata_dir.join(pod_id).join("latest.tar.gz");
         if !latest.exists() {
             return Ok(());
         }
@@ -1687,9 +1757,10 @@ impl ManagerState {
             if !matches!(sess.state, SessionState::Ready | SessionState::Idle) {
                 continue;
             }
-            let (Ok(pod), Ok(template)) =
-                (self.get_pod(&sess.pod_id), self.get_template(&sess.template_id))
-            else {
+            let (Ok(pod), Ok(template)) = (
+                self.get_pod(&sess.pod_id),
+                self.get_template(&sess.template_id),
+            ) else {
                 continue;
             };
             let (Some(local_port), Some(vm_port)) = (
@@ -1774,12 +1845,7 @@ impl ManagerState {
         self.notify_ui();
     }
 
-    pub async fn stop_pod(
-        &self,
-        id: &str,
-        reason: &str,
-        kind: EventKind,
-    ) -> Result<SessionRecord> {
+    pub async fn stop_pod(&self, id: &str, reason: &str, kind: EventKind) -> Result<SessionRecord> {
         let active = self.db.active_sessions()?;
         let mut session = active
             .iter()
@@ -2002,9 +2068,7 @@ impl ManagerState {
             if let Some(reason) =
                 session_budget_exceeded(&sess, &template, today_spent, month_spent, limits)
             {
-                let _ = self
-                    .stop_pod(&sess.pod_id, &reason, EventKind::Auto)
-                    .await;
+                let _ = self.stop_pod(&sess.pod_id, &reason, EventKind::Auto).await;
                 continue;
             }
 
@@ -2016,9 +2080,7 @@ impl ManagerState {
 
                 if !has_lease && !extended && idle_secs >= limit_secs {
                     let reason = format!("Nobody used it for {} minutes", template.idle_minutes);
-                    let _ = self
-                        .stop_pod(&sess.pod_id, &reason, EventKind::Auto)
-                        .await;
+                    let _ = self.stop_pod(&sess.pod_id, &reason, EventKind::Auto).await;
                 }
             }
         }
@@ -2098,7 +2160,9 @@ impl ManagerState {
                     && let [only] = active.as_slice()
                     && matches!(only.state, SessionState::Ready | SessionState::Idle)
                 {
-                    let _ = self.db.upsert_gpu_rate(only.gpu, usage.rate_cu_h);
+                    let _ = self
+                        .db
+                        .upsert_gpu_rate(only.gpu, usage.rate_cu_h, MeasureSource::Run);
                 }
                 let _ = self.db.record_usage_sample(
                     usage.balance_cu,
@@ -2191,6 +2255,7 @@ impl ManagerState {
         let Ok(remote) = self.colab.list_sessions().await else {
             return;
         };
+        self.stop_stray_calibration_vms(&remote).await;
         let Ok(active) = self.db.active_sessions() else {
             return;
         };
@@ -2816,13 +2881,20 @@ mod tests {
             error_message: None,
             initiator: "cli".to_owned(),
         };
-        let sessions = vec![sess("a", GpuTier::L4), sess("b", GpuTier::G4), sess("c", GpuTier::T4)];
+        let sessions = vec![
+            sess("a", GpuTier::L4),
+            sess("b", GpuTier::G4),
+            sess("c", GpuTier::T4),
+        ];
 
         // Nothing known: no rate at all.
         assert!(state.session_rates(&sessions).is_empty());
 
         // Colab's total is shared among GPUs without a measured rate.
-        state.db.upsert_gpu_rate(GpuTier::L4, 4.8).unwrap();
+        state
+            .db
+            .upsert_gpu_rate(GpuTier::L4, 4.8, MeasureSource::Run)
+            .unwrap();
         state.db.record_usage_sample(300.0, 10.0, 3).unwrap();
         let rates = state.session_rates(&sessions);
         assert_eq!(rates.get("a"), Some(&4.8));

@@ -8,8 +8,8 @@ use cm_core::templates::{
     validate_user_folders,
 };
 use cm_core::{
-    rate_for,
     GpuTier, OnLost, PodView, ServiceContract, ServiceKind, SessionState, SetupPhase, Template,
+    rate_for,
 };
 use topcoat::Result;
 use topcoat::context::{Cx, context};
@@ -284,9 +284,7 @@ pub async fn page(cx: &Cx) -> Result<impl View> {
                     <div>
                         <h1>"Templates"</h1>
                         <p>
-                            "Reusable blueprints for your pods. Deploy as many pods as you want from one template; each keeps its own saved files. Agents use the same templates via "
-                            <code style="font-size:13px;background:var(--soft);padding:1px 6px;border-radius:6px">"cm"</code>
-                            "."
+                            "Reusable blueprints for your pods. Deploy as many pods as you want from one template; each keeps its own saved files."
                         </p>
                     </div>
                     <a class="btn" href=(href!(crate::templates::page).query([("new", "1")]))>"+ New template"</a>
@@ -335,9 +333,6 @@ pub async fn page(cx: &Cx) -> Result<impl View> {
                             } else {
                                 tv.template.user_folders.join(", ")
                             };
-                            let deploy_cmd = format!("cm pod create {tid}");
-                            let copied_cmd = format!("Copied {deploy_cmd}");
-
                             <article class="card prof-card">
                                 <div class="prof-top">
                                     template_icon(icon: tv.template.icon.clone(), tint: tv.template.tint.clone())
@@ -413,7 +408,7 @@ pub async fn page(cx: &Cx) -> Result<impl View> {
                                             class="btn small"
                                             href=(href!(crate::page).query([("deploy", "1"), ("pick", tid.as_str())]))
                                         >
-                                            "Deploy pod"
+                                            "Deploy"
                                         </a>
                                     } else {
                                         <button
@@ -422,7 +417,7 @@ pub async fn page(cx: &Cx) -> Result<impl View> {
                                             disabled=(true)
                                             title="No supported GPU is available on your Colab account"
                                         >
-                                            "Deploy pod"
+                                            "Deploy"
                                         </button>
                                     }
                                     <a
@@ -431,15 +426,6 @@ pub async fn page(cx: &Cx) -> Result<impl View> {
                                     >
                                         "Edit"
                                     </a>
-                                    <button
-                                        type="button"
-                                        class="code"
-                                        style="margin-left:auto;font:12px ui-monospace,Menlo,monospace"
-                                        data-copy=(deploy_cmd.clone())
-                                        @click=$(|_e| toast.set(Some(copied_cmd.clone())))
-                                    >
-                                        (deploy_cmd)
-                                    </button>
                                 </div>
                             </article>
                         }
@@ -1119,7 +1105,7 @@ pub async fn page(cx: &Cx) -> Result<impl View> {
                                 style="margin-left:auto"
                                 href=(href!(crate::page).query([("deploy", "1"), ("pick", base_tpl.id.as_str())]))
                             >
-                                "Deploy pod"
+                                "Deploy"
                             </a>
                             dirty_status(template_id: base_tpl.id.clone(), draft: $(draft.get()))
                         }
@@ -1375,7 +1361,10 @@ async fn hardware_picker(
 ) -> Result<impl View> {
     let picked: Vec<GpuTier> = hardware_csv.split(',').filter_map(GpuTier::parse).collect();
     let first = picked.first().copied().unwrap_or(GpuTier::Cpu);
-    let rates = context::<Arc<ManagerState>>(cx).db.gpu_rates().unwrap_or_default();
+    let rates = context::<Arc<ManagerState>>(cx)
+        .db
+        .gpu_rates()
+        .unwrap_or_default();
     let hours_200 = rate_for(&rates, first).map(|r| (200.0 / r).round() as i64);
 
     Ok(view! {
@@ -1530,11 +1519,7 @@ async fn secrets_picker(
 }
 
 #[shard]
-async fn cap_stepper(
-    cx: &Cx,
-    cap_str: String,
-    draft: Signal<TemplateDraft>,
-) -> Result<impl View> {
+async fn cap_stepper(cx: &Cx, cap_str: String, draft: Signal<TemplateDraft>) -> Result<impl View> {
     let cur = cap_str.trim().parse::<f64>().unwrap_or(1.0);
     let cap_dec = format!("{:.0}", (cur - 1.0).max(1.0));
     let cap_inc = format!("{:.0}", (cur + 1.0).max(1.0));
@@ -1631,7 +1616,10 @@ async fn cap_stepper(
 
 /// Measured hourly rate of `gpu`, if the manager has seen one.
 fn measured_rate(cx: &Cx, gpu: GpuTier) -> Option<f64> {
-    let rates = context::<Arc<ManagerState>>(cx).db.gpu_rates().unwrap_or_default();
+    let rates = context::<Arc<ManagerState>>(cx)
+        .db
+        .gpu_rates()
+        .unwrap_or_default();
     rate_for(&rates, gpu)
 }
 
@@ -1776,7 +1764,10 @@ async fn dirty_status(cx: &Cx, template_id: String, draft: TemplateDraft) -> Res
         .unwrap_or_default();
     let saved_draft = TemplateDraft::from_template(&saved, saved_install, saved_start);
     let dirty = saved_draft != draft;
-    let pods = mgr.db.list_pods_for_template(&template_id).unwrap_or_default();
+    let pods = mgr
+        .db
+        .list_pods_for_template(&template_id)
+        .unwrap_or_default();
     let running_n = mgr
         .db
         .active_sessions()?

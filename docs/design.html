@@ -16,28 +16,29 @@
 :root {
   --bg: #F5F1EA;
   --surface: #FFFFFF;
-  --soft: #EFE8DE;
-  --line: #F0EAE1;
+  --soft: #EFE9DF;
+  --line: #EEE7DB;
   --line-2: #E4DDD0;
   --ink: #2A2622;
   --ink-2: #5F574F;
   --muted: #8A8077;
   --faint: #B8AFA5;
-  --warm: #E07A4F;        /* running / spending */
+  --warm: #D97342;        /* running / spending */
   --warm-text: #B5552A;
-  --warm-bg: #FCE8DD;
+  --warm-bg: #FBE9DC;
   --blue: #6F95C4;        /* getting ready */
   --blue-text: #3E6390;
-  --blue-bg: #E6EEF7;
+  --blue-bg: #EDF2F8;
   --sage: #7E9A78;        /* safe / cpu */
   --sage-text: #4A6545;
   --sage-bg: #E9EFE6;
   --red: #B3402E;
-  --red-bg: #F6DEDA;
-  --shadow: 0 1px 2px rgba(60, 40, 20, .05), 0 6px 20px rgba(60, 40, 20, .035);
-  --r: 20px;
-  --max: 1260px;
-  --px: clamp(16px, 3vw, 36px);
+  --red-bg: #F8E4DE;
+  --shadow: 0 1px 2px rgba(60, 40, 20, .03), 0 10px 28px -14px rgba(60, 40, 20, .14);
+  --shadow-lg: 0 2px 4px rgba(60, 40, 20, .04), 0 20px 44px -18px rgba(60, 40, 20, .2);
+  --r: 18px;
+  --max: 1220px;
+  --px: clamp(16px, 3vw, 32px);
 }
 * { box-sizing: border-box; }
 html { background: var(--bg); }
@@ -85,6 +86,8 @@ main { max-width: var(--max); margin: 0 auto; padding: 4px var(--px) 72px; }
 .btn:hover { background: #000; }
 .btn.soft { background: var(--soft); color: var(--ink); }
 .btn.soft:hover { background: var(--line-2); }
+.btn.outline { background: var(--surface); color: var(--ink); box-shadow: inset 0 0 0 1px var(--line-2); }
+.btn.outline:hover { background: var(--ink); color: #fff; }
 .btn.small { padding: 7px 13px; font-size: 13.5px; }
 .btn.quiet-danger { background: none; color: var(--red); padding: 7px 10px; font-size: 13.5px; }
 .btn.quiet-danger:hover { background: var(--red-bg); }
@@ -92,12 +95,12 @@ main { max-width: var(--max); margin: 0 auto; padding: 4px var(--px) 72px; }
 .link { border: 0; background: none; padding: 0; color: var(--ink-2); text-decoration: underline; text-decoration-color: var(--line-2); text-underline-offset: 4px; font-size: 14px; }
 .link:hover { color: var(--ink); text-decoration-color: var(--ink); }
 .card { background: var(--surface); border-radius: var(--r); box-shadow: var(--shadow); }
-.eyebrow { font-size: 12.5px; font-weight: 600; color: var(--muted); letter-spacing: 0.01em; }
-.ic { width: 42px; height: 42px; border-radius: 13px; display: grid; place-items: center; flex: none; }
+.eyebrow { font-size: 12px; font-weight: 600; color: var(--muted); letter-spacing: 0.04em; text-transform: uppercase; }
+.ic { width: 38px; height: 38px; border-radius: 12px; display: grid; place-items: center; flex: none; }
 .ic svg { width: 20px; height: 20px; }
 .ic.sm { width: 34px; height: 34px; border-radius: 10px; }
 .ic.sm svg { width: 17px; height: 17px; }
-.pill { display: inline-flex; align-items: center; gap: 6px; font-size: 12.5px; font-weight: 600; padding: 3px 10px; border-radius: 99px; white-space: nowrap; }
+.pill { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; font-weight: 600; padding: 2px 9px; border-radius: 99px; white-space: nowrap; letter-spacing: 0.01em; }
 .pill i { width: 6px; height: 6px; border-radius: 50%; background: currentColor; }
 .pill.on { background: var(--warm-bg); color: var(--warm-text); }
 .pill.prep { background: var(--blue-bg); color: var(--blue-text); }
@@ -105,80 +108,98 @@ main { max-width: var(--max); margin: 0 auto; padding: 4px var(--px) 72px; }
 .pill.off { background: var(--soft); color: var(--muted); }
 .pill.err { background: var(--red-bg); color: var(--red); }
 .pill.stopping { background: var(--soft); color: var(--ink-2); }
-.pill.gpu { background: var(--bg); color: var(--ink-2); font-weight: 600; }
+.pill.gpu { background: none; border: 1px solid var(--line-2); color: var(--muted); font-weight: 600; }
 @keyframes blink { 50% { opacity: .3; } }
 .code { font-weight: 600; font-size: 13.5px; color: var(--ink); background: var(--bg); padding: 4px 10px; border-radius: 9px; border: 0; cursor: copy; }
 .code:hover { background: var(--soft); }
-.sec { display: flex; justify-content: space-between; align-items: center; gap: 1rem; margin: 0 0 12px; }
-.sec h2 { font-size: 18px; font-weight: 600; }
-.sec .sub { font-size: 13.5px; color: var(--muted); font-weight: 400; margin-left: 6px; }
+.sec { display: flex; justify-content: space-between; align-items: baseline; gap: 1rem; margin: 0 0 12px; }
+.sec h2 { font-size: 18px; font-weight: 650; }
+.sec .sub { font-size: 13px; color: var(--muted); font-weight: 400; margin-left: 6px; }
 .more { display: grid; grid-template-rows: 0fr; transition: grid-template-rows .28s ease; }
 .more > div { overflow: hidden; min-height: 0; }
 .open > .more { grid-template-rows: 1fr; }
 
 /* ---------- Overview / Home ---------- */
-.kpi-grid { display: grid; grid-template-columns: 1.45fr 1fr 1fr; gap: 16px; margin-bottom: 24px; }
-.kpi { padding: 22px 24px; display: flex; flex-direction: column; justify-content: space-between; gap: 14px; }
+.kpi { display: grid; grid-template-columns: minmax(0, 1.45fr) minmax(0, 1fr); margin-bottom: 28px; }
+.kpi-col { min-width: 0; padding: 24px 26px; display: flex; flex-direction: column; justify-content: center; gap: 22px; }
+.kpi-col + .kpi-col { border-left: 1px solid var(--line); }
 .kpi-top { display: flex; justify-content: space-between; align-items: baseline; gap: 10px; }
-.kpi-big { font-size: clamp(28px, 3vw, 36px); font-weight: 700; letter-spacing: -0.025em; line-height: 1.1; margin-top: 6px; }
+.kpi-big { font-size: clamp(26px, 2.6vw, 32px); font-weight: 700; letter-spacing: -0.025em; line-height: 1.1; margin-top: 6px; }
 .kpi-big em { font-style: normal; color: #C9602F; }
-.kpi-big small { font-size: 15px; font-weight: 500; color: var(--muted); margin-left: 4px; letter-spacing: 0; }
-.kpi-sub { font-size: 14px; color: var(--ink-2); margin-top: 4px; }
-.kpi-bars { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; padding-top: 12px; border-top: 1px solid var(--line); }
-.mini-bar-head { display: flex; justify-content: space-between; font-size: 12.5px; color: var(--muted); margin-bottom: 5px; }
+.kpi-big small { font-size: 14px; font-weight: 500; color: var(--muted); margin-left: 4px; letter-spacing: 0; }
+.kpi-sub { font-size: 13.5px; color: var(--ink-2); margin-top: 4px; }
+.kpi-bars { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
+.mini-bar-head { display: flex; justify-content: space-between; font-size: 12px; color: var(--muted); margin-bottom: 5px; }
 .mini-bar-head b { color: var(--ink); font-weight: 600; }
-.track { height: 7px; border-radius: 99px; background: var(--bg); overflow: hidden; }
+.track { height: 6px; border-radius: 99px; background: var(--soft); overflow: hidden; }
 .track span { display: block; height: 100%; border-radius: 99px; transition: width .6s ease; }
 
-.burn-list { display: grid; gap: 7px; padding-top: 10px; border-top: 1px solid var(--line); }
+.burn-list { display: grid; gap: 6px; }
 .burn-item { display: flex; justify-content: space-between; align-items: center; font-size: 13.5px; color: var(--ink-2); }
-.burn-item .name { display: flex; align-items: center; gap: 8px; }
+.burn-item .name { display: flex; align-items: center; gap: 8px; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .burn-item .dot { width: 8px; height: 8px; border-radius: 50%; flex: none; }
-.burn-item b { color: var(--ink); font-weight: 600; }
+.burn-item b { color: var(--ink); font-weight: 600; font-variant-numeric: tabular-nums; }
 
-.guard-list { display: grid; gap: 8px; padding-top: 10px; border-top: 1px solid var(--line); font-size: 13.5px; color: var(--ink-2); }
-.guard-row { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
-.guard-row b { color: var(--ink); font-weight: 600; }
-
-/* Main 2-column dashboard body */
-.dash-grid { display: grid; grid-template-columns: minmax(0, 1.55fr) minmax(330px, 1fr); gap: 22px; align-items: start; }
-.col { display: grid; gap: 22px; }
+.dash-grid { display: grid; grid-template-columns: minmax(0, 1.6fr) minmax(320px, 1fr); gap: 20px; align-items: start; }
+.col { display: grid; gap: 20px; align-content: start; min-width: 0; }
+.list, .off-grid { min-width: 0; }
+.m-card, .off-row { min-width: 0; }
+.m-head { min-width: 0; }
+.off-main { min-width: 0; }
+.m-strip { flex-wrap: wrap; row-gap: 4px; }
+.m-strip .m-kv { min-width: 0; max-width: 100%; }
+.m-kv strong, .m-kv .val { overflow: hidden; text-overflow: ellipsis; max-width: 100%; }
+.off-side { flex-wrap: nowrap; }
 
 /* Active machine cards */
-.list { display: grid; gap: 12px; }
-.m-card { padding: 18px 20px; transition: box-shadow .2s ease; }
+.list { display: grid; gap: 14px; }
+.m-card { padding: 20px 22px 16px; transition: box-shadow .2s ease, transform .2s ease; }
+.m-card:hover { box-shadow: var(--shadow-lg); transform: translateY(-1px); }
 .m-head { display: flex; align-items: center; gap: 14px; }
 .m-title { flex: 1; min-width: 0; }
 .m-title-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
-.m-title-row b { font-size: 17px; font-weight: 600; }
+.m-title-row b { font-size: 17px; font-weight: 650; letter-spacing: -0.01em; }
 .m-desc { font-size: 13.5px; color: var(--muted); margin-top: 2px; }
 .m-cost { text-align: right; flex: none; }
 .m-cost b { display: block; font-size: 17px; font-weight: 700; }
 .m-cost small { font-size: 12.5px; color: var(--muted); }
 
-/* At-a-glance meta strip inside running card */
+/* At-a-glance meta — single quiet line, no grey box */
 .m-strip {
-  display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px 14px;
-  margin-top: 14px; padding: 12px 14px; background: var(--bg); border-radius: 14px;
+  display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+  margin-top: 12px; padding: 0; background: none; border-radius: 0;
+  font-size: 13.5px; color: var(--ink-2);
 }
-.m-kv span { display: block; font-size: 12px; color: var(--muted); }
-.m-kv strong, .m-kv .val { display: block; font-size: 13.5px; font-weight: 600; color: var(--ink); margin-top: 2px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.m-kv .inline-act { display: inline-flex; align-items: center; gap: 6px; margin-top: 2px; }
-.mini-copy { border: 0; background: var(--surface); padding: 2px 8px; border-radius: 7px; font-weight: 600; font-size: 13px; color: var(--ink); cursor: copy; box-shadow: 0 1px 2px rgba(60,40,20,.06); }
-.mini-copy:hover { background: var(--soft); }
+.m-strip .m-kv { display: inline-flex; align-items: center; gap: 6px; min-width: 0; }
+.m-strip .m-kv + .m-kv::before { content: "·"; color: var(--faint); margin-right: 2px; }
+.m-kv span { display: inline; font-size: 13px; color: var(--muted); }
+.m-kv strong, .m-kv .val { display: inline; font-size: 13.5px; font-weight: 600; color: var(--ink); margin-top: 0; white-space: nowrap; }
+.m-kv .inline-act { display: inline-flex; align-items: center; gap: 6px; margin-top: 0; }
+.mini-copy { border: 1px solid var(--line-2); background: var(--surface); padding: 2px 8px; border-radius: 7px; font-weight: 600; font-size: 13px; color: var(--ink); cursor: copy; box-shadow: none; font-family: ui-monospace, Menlo, monospace; }
+.mini-copy:hover { background: var(--soft); border-color: var(--ink-2); }
 
-/* 4-step preparation bar */
-.prep-strip { margin-top: 14px; padding: 12px 14px; background: var(--blue-bg); border-radius: 14px; }
-.prep-top { display: flex; justify-content: space-between; align-items: baseline; font-size: 13px; color: var(--blue-text); font-weight: 600; margin-bottom: 10px; }
+/* preparation — quiet progress, not a blue box */
+.prep-strip { margin-top: 12px; padding: 0; background: none; border-radius: 0; }
+.prep-top { display: flex; justify-content: space-between; align-items: baseline; font-size: 13px; color: var(--ink-2); font-weight: 500; margin-bottom: 8px; }
+.prep-top span:last-child { color: var(--blue-text); font-weight: 600; }
 .prep-steps { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; }
 .prep-step { display: grid; gap: 5px; }
-.prep-bar { height: 5px; border-radius: 99px; background: rgba(255,255,255,.7); overflow: hidden; }
+.prep-bar { height: 4px; border-radius: 99px; background: var(--line); overflow: hidden; }
 .prep-bar i { display: block; height: 100%; background: var(--blue); border-radius: 99px; transition: width .5s ease; }
-.prep-step span { font-size: 11.5px; color: var(--blue-text); opacity: .65; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.prep-step.done span { opacity: .9; }
-.prep-step.now span { opacity: 1; font-weight: 600; }
+.prep-step span { font-size: 11.5px; color: var(--muted); opacity: 1; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.prep-step.done span { color: var(--ink-2); }
+.prep-step.now span { color: var(--blue-text); font-weight: 600; }
 
-.m-foot { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-top: 14px; }
+/* Live hardware stats from the VM — same block on every running card */
+.meters { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 18px; margin-top: 14px; }
+.meter { min-width: 0; display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; }
+.meter-label { font-size: 12.5px; font-weight: 500; color: var(--muted); }
+.meter-pct { font-size: 14px; font-weight: 700; color: var(--ink); line-height: 1.2; font-variant-numeric: tabular-nums; margin-left: auto; }
+.meter-pct small { font-size: 11px; font-weight: 600; color: var(--muted); margin-left: 1px; }
+.meter-bar { height: 4px; border-radius: 99px; background: var(--line); overflow: hidden; margin-top: 5px; flex: 0 0 100%; }
+.meter-bar i { display: block; height: 100%; border-radius: 99px; transition: width .6s ease; }
+
+.m-foot { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-top: 14px; padding-top: 12px; border-top: 1px solid var(--line); }
 .m-foot .toggle-det {
   margin-left: auto; border: 0; background: none; padding: 6px 10px; border-radius: 99px;
   font-size: 13.5px; font-weight: 500; color: var(--ink-2); display: inline-flex; align-items: center; gap: 6px;
@@ -187,39 +208,43 @@ main { max-width: var(--max); margin: 0 auto; padding: 4px var(--px) 72px; }
 .chev { color: var(--muted); transition: transform .25s; flex: none; }
 .open .chev { transform: rotate(180deg); }
 
-.det { padding-top: 14px; margin-top: 14px; border-top: 1px solid var(--line); display: grid; gap: 10px; font-size: 14px; color: var(--ink-2); }
-.det-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 10px 18px; }
-.det-box { background: var(--bg); border-radius: 12px; padding: 11px 13px; }
+.det { padding-top: 12px; margin-top: 12px; border-top: 1px dashed var(--line-2); display: grid; gap: 10px; font-size: 14px; color: var(--ink-2); }
+.det-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+.det-box { border: 0; border-radius: 12px; padding: 0; background: none; }
 .det-box span { display: block; font-size: 12px; color: var(--muted); margin-bottom: 3px; }
 .det-box b { color: var(--ink); font-weight: 600; }
-.tech { margin-top: 4px; background: var(--bg); border-radius: 14px; padding: 13px 15px; font-size: 13px; color: var(--ink-2); display: grid; gap: 10px; }
+.det-more { display: flex; gap: 8px; flex-wrap: wrap; }
+.tech { margin-top: 4px; border: 1px dashed var(--line-2); border-radius: 12px; padding: 12px 14px; font-size: 13px; color: var(--ink-2); display: grid; gap: 10px; background: none; }
 .tech pre { margin: 0; font: 12px/1.6 ui-monospace, "SFMono-Regular", Menlo, monospace; white-space: pre-wrap; color: var(--ink-2); }
 .tech .cmds { display: flex; gap: 6px; flex-wrap: wrap; }
 .tech .cmd { font: 12px ui-monospace, Menlo, monospace; background: var(--surface); border: 0; border-radius: 8px; padding: 5px 9px; cursor: copy; color: var(--ink-2); }
 .tech .cmd:hover { color: var(--ink); }
 
-/* Stopped pod cards */
-.off-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(290px, 1fr)); gap: 12px; }
-.off-card { padding: 16px 18px; display: flex; flex-direction: column; gap: 12px; }
-.off-card-top { display: flex; align-items: center; gap: 12px; }
-.off-card-top b { font-size: 15.5px; font-weight: 600; }
-.off-card-top small { display: block; color: var(--muted); font-size: 13px; margin-top: 2px; }
-.off-name { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
-.off-facts { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; background: var(--bg); border-radius: 13px; padding: 10px 12px; }
-.off-facts span { display: block; font-size: 11.5px; color: var(--muted); }
-.off-facts b { display: block; font-size: 13px; font-weight: 600; color: var(--ink); margin-top: 1px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.warn-line { display: flex; justify-content: space-between; align-items: center; gap: 8px; background: var(--red-bg); color: var(--red); border-radius: 11px; padding: 7px 11px; font-size: 12.5px; }
-.warn-line b { font-weight: 600; }
-.warn-line .link { color: var(--red); text-decoration-color: rgba(179, 64, 46, .35); font-weight: 600; }
-.warn-line .link:hover { text-decoration-color: var(--red); }
-.off-actions { display: flex; align-items: center; gap: 8px; padding-top: 10px; border-top: 1px solid var(--line); margin-top: auto; }
-.off-actions .quiet-danger { margin-left: auto; }
-.empty { padding: 28px 22px; color: var(--muted); text-align: center; }
+/* Stopped pods — quiet rows on the page background. No card: off pods should recede. */
+.off-grid { display: grid; }
+.off-row { display: flex; align-items: center; gap: 14px; padding: 12px 12px 12px 14px; margin: 0 -12px 0 -14px; border-radius: 14px; border-bottom: 1px solid var(--line-2); transition: background .15s; }
+.off-row:last-child { border-bottom: 0; }
+.off-row:hover { background: rgba(255, 255, 255, .6); }
+.off-row .ic { opacity: .7; }
+.off-main { flex: 1; min-width: 0; }
+.off-name { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.off-name b { font-size: 15px; font-weight: 650; }
+.off-sub { color: var(--muted); font-size: 13px; margin-top: 2px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.off-sub b { color: var(--ink-2); font-weight: 600; }
+.off-side { display: flex; align-items: center; gap: 8px; flex: none; }
+.off-hint { font-size: 12.5px; color: var(--muted); white-space: nowrap; margin-right: 4px; }
+.warn-inline { display: inline-flex; align-items: center; gap: 6px; font-size: 12.5px; color: var(--red); font-weight: 600; }
+.warn-inline::before { content: ""; width: 7px; height: 7px; border-radius: 50%; background: var(--red); flex: none; }
+.warn-inline .link { color: var(--red); font-size: 12.5px; font-weight: 600; }
+.off-del { border: 0; background: none; color: var(--faint); font-size: 13px; font-weight: 500; width: 30px; height: 30px; border-radius: 50%; display: grid; place-items: center; }
+.off-del:hover { color: var(--red); background: var(--red-bg); }
+.empty { padding: 24px 22px; color: var(--muted); text-align: center; font-size: 14px; }
 
 /* Right column widgets */
 .side-card { padding: 20px 22px; }
-.side-head { display: flex; justify-content: space-between; align-items: center; gap: 10px; margin-bottom: 14px; }
-.side-head h3 { font-size: 16px; font-weight: 600; }
+.side-sep { margin-top: 18px; padding-top: 16px; border-top: 1px solid var(--line); }
+.side-head { display: flex; justify-content: space-between; align-items: center; gap: 10px; margin-bottom: 12px; }
+.side-head h3 { font-size: 15px; font-weight: 650; }
 .seg { display: inline-flex; background: var(--soft); border-radius: 999px; padding: 3px; }
 .seg button { border: 0; background: none; padding: 5px 12px; border-radius: 999px; font-size: 12.5px; font-weight: 500; color: var(--muted); }
 .seg button[aria-pressed="true"] { background: var(--surface); color: var(--ink); box-shadow: 0 1px 2px rgba(60,40,20,.08); }
@@ -249,21 +274,22 @@ main { max-width: var(--max); margin: 0 auto; padding: 4px var(--px) 72px; }
 .prof-head { display: flex; justify-content: space-between; align-items: flex-end; gap: 1rem; flex-wrap: wrap; margin-bottom: 18px; }
 .prof-head h1 { font-size: 24px; font-weight: 600; }
 .prof-head p { color: var(--muted); font-size: 14px; margin-top: 2px; }
-.prof-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(340px, 1fr)); gap: 16px; }
-.prof-card { padding: 20px 22px; display: flex; flex-direction: column; gap: 14px; }
+.prof-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(440px, 100%), 1fr)); gap: 16px; }
+.prof-card { padding: 22px 24px; display: flex; flex-direction: column; gap: 16px; }
 .prof-top { display: flex; align-items: flex-start; gap: 13px; }
 .prof-top-main { flex: 1; min-width: 0; }
 .prof-top-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .prof-top-row b { font-size: 17px; font-weight: 600; }
 .prof-top-main p { font-size: 13.5px; color: var(--muted); margin-top: 2px; }
-.prof-stats { display: grid; grid-template-columns: 1fr 1fr; gap: 10px 14px; background: var(--bg); border-radius: 14px; padding: 12px 14px; }
+.prof-stats { display: grid; grid-template-columns: 1fr 1fr; gap: 12px 14px; border: 0; padding: 14px 0 0; background: none; border-top: 1px solid var(--line); }
 .prof-stat span { display: block; font-size: 11.5px; color: var(--muted); }
 .prof-stat b { display: block; font-size: 13.5px; font-weight: 600; color: var(--ink); margin-top: 1px; }
 .prof-lines { display: grid; gap: 6px; font-size: 13px; color: var(--ink-2); }
-.prof-line { display: flex; justify-content: space-between; align-items: center; gap: 12px; }
+.prof-line { display: flex; flex-direction: column; align-items: flex-start; gap: 2px; }
 .prof-line span:first-child { color: var(--muted); }
-.prof-line b { font-weight: 500; color: var(--ink); text-align: right; }
-.prof-foot { display: flex; align-items: center; gap: 8px; padding-top: 12px; border-top: 1px solid var(--line); margin-top: auto; }
+.prof-line b { font-weight: 500; color: var(--ink); text-align: left; overflow-wrap: anywhere; }
+.prof-foot { display: flex; align-items: center; gap: 8px; padding-top: 14px; border-top: 1px solid var(--line); margin-top: auto; }
+.prof-foot .code { margin-left: auto; white-space: nowrap; font: 600 12px ui-monospace, Menlo, monospace; padding: 6px 10px; }
 .edit-bar { display: flex; align-items: center; gap: 12px; margin-bottom: 16px; }
 .edit-bar span { color: var(--muted); font-size: 14px; }
 .p-layout { display: grid; grid-template-columns: minmax(0, 1fr) 320px; gap: 20px; align-items: start; }
@@ -311,7 +337,7 @@ input[type="checkbox"], input[type="radio"] { accent-color: var(--ink); width: 1
 .p-side { display: grid; gap: 16px; position: sticky; top: 20px; }
 .p-side .card { padding: 18px 20px; }
 .facts2 { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin-top: 10px; }
-.fact { background: var(--bg); border-radius: 13px; padding: 10px 12px; }
+.fact { border: 1px solid var(--line); border-radius: 12px; padding: 10px 12px; background: none; }
 .fact span { display: block; font-size: 12px; color: var(--muted); }
 .fact b { font-size: 16px; font-weight: 600; }
 .typ-bar { display: flex; height: 8px; border-radius: 99px; overflow: hidden; gap: 2px; margin: 12px 0 10px; }
@@ -392,7 +418,7 @@ input[type="checkbox"], input[type="radio"] { accent-color: var(--ink); width: 1
 .set-grid { display: grid; grid-template-columns: minmax(0, 1.6fr) minmax(300px, 1fr); gap: 22px; align-items: start; }
 .limits { padding: 22px 24px; }
 .lim-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
-.lim-tile { border: 1.5px solid var(--line); border-radius: 18px; padding: 16px 18px; display: flex; flex-direction: column; gap: 10px; }
+.lim-tile { border: 1px solid var(--line); border-radius: 18px; padding: 16px 18px; display: flex; flex-direction: column; gap: 10px; }
 .lim-top { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
 .lim-name { font-weight: 600; font-size: 15px; }
 .lim-desc { font-size: 13px; color: var(--muted); margin-top: -4px; }
@@ -470,15 +496,14 @@ dialog::backdrop { background: rgba(42, 38, 34, .3); backdrop-filter: blur(2px);
 .toast.show { transform: translate(-50%, 0); opacity: 1; }
 
 @media (max-width: 1080px) {
-  .kpi-grid { grid-template-columns: 1fr 1fr; }
-  .kpi-grid > :first-child { grid-column: 1 / -1; }
+  .kpi { grid-template-columns: 1fr; }
+  .kpi-col + .kpi-col { border-left: 0; border-top: 1px solid var(--line); }
   .p-layout, .set-grid { grid-template-columns: 1fr; }
   .p-side { position: static; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); }
   .h-top { grid-template-columns: 1fr 1fr; }
 }
 @media (max-width: 880px) {
   .dash-grid, .h-grid { grid-template-columns: 1fr; }
-  .m-strip { grid-template-columns: 1fr; }
   .prep-steps { grid-template-columns: 1fr 1fr; }
   .det-grid, .lim-grid, .sec-facts { grid-template-columns: 1fr; }
   .sec-row { grid-template-columns: 34px 1fr; }
@@ -490,12 +515,14 @@ dialog::backdrop { background: rgba(42, 38, 34, .3); backdrop-filter: blur(2px);
   .top { flex-wrap: wrap; gap: 12px; }
   nav.tabs { order: 3; width: 100%; overflow-x: auto; }
   .hb-pill { display: none; }
-  .kpi-grid, .h-top { grid-template-columns: 1fr; }
+  .h-top { grid-template-columns: 1fr; }
   .kpi-bars { grid-template-columns: 1fr; }
   .prof-grid { grid-template-columns: 1fr; }
   .editor { padding: 20px 18px; }
   .e-summary { margin-left: 0; }
-  .off-facts { grid-template-columns: 1fr 1fr; }
+  .off-row { flex-wrap: wrap; }
+  .off-side { width: 100%; justify-content: flex-end; padding-left: 48px; }
+  .meters { grid-template-columns: repeat(3, 1fr); }
 }
 @media (prefers-reduced-motion: reduce) { *, *::before, *::after { animation: none !important; transition: none !important; } }
 </style>
@@ -523,15 +550,15 @@ dialog::backdrop { background: rgba(42, 38, 34, .3); backdrop-filter: blur(2px);
 <main>
 <!-- ======================= DASHBOARD ======================= -->
 <section id="view-home" aria-label="Dashboard">
-  <div class="kpi-grid">
-    <div class="card kpi">
+  <div class="card kpi">
+    <div class="kpi-col">
       <div>
         <div class="kpi-top">
           <span class="eyebrow">Available credits</span>
-          <span class="muted" style="font-size:13px" id="k-cycle">Cycle day 1</span>
+          <button class="link" data-go="settings" style="font-size:13px">Edit limits →</button>
         </div>
         <div class="kpi-big" id="k-bal"></div>
-        <div class="kpi-sub" id="k-runway"></div>
+        <div class="kpi-sub" id="k-runway">Cycle day 1 · nothing is running, balance untouched</div>
       </div>
       <div class="kpi-bars">
         <div>
@@ -545,30 +572,13 @@ dialog::backdrop { background: rgba(42, 38, 34, .3); backdrop-filter: blur(2px);
       </div>
     </div>
 
-    <div class="card kpi">
+    <div class="kpi-col">
       <div>
         <span class="eyebrow">Spending right now</span>
         <div class="kpi-big" id="k-rate"></div>
         <div class="kpi-sub" id="k-rate-sub"></div>
       </div>
       <div class="burn-list" id="k-burn"></div>
-    </div>
-
-    <div class="card kpi">
-      <div>
-        <div class="kpi-top">
-          <span class="eyebrow">Safety &amp; limits</span>
-          <button class="link" data-go="settings" style="font-size:13px">Edit limits →</button>
-        </div>
-        <div class="kpi-big" style="font-size:24px;margin-top:8px">Protected</div>
-        <div class="kpi-sub">Auto-shutoff after 5 min if disconnected</div>
-      </div>
-      <div class="guard-list">
-        <div class="guard-row"><span>Minimum balance</span><b id="g-min">20 credits</b></div>
-        <div class="guard-row"><span>Daily cap</span><b id="g-day">15 credits / day</b></div>
-        <div class="guard-row"><span>Monthly cap</span><b id="g-mo">120 credits / mo</b></div>
-        <div class="guard-row"><span>Secrets</span><button class="link" data-go="secrets" style="font-size:13.5px" id="g-sec"></button></div>
-      </div>
     </div>
   </div>
 
@@ -577,14 +587,13 @@ dialog::backdrop { background: rgba(42, 38, 34, .3); backdrop-filter: blur(2px);
       <div>
         <div class="sec">
           <h2>Active pods<span class="sub" id="on-count"></span></h2>
-          <button type="button" class="btn small" id="start-btn-2">+ Deploy pod</button>
         </div>
         <div class="list" id="running"></div>
       </div>
 
       <div>
         <div class="sec">
-          <h2>Stopped pods<span class="sub">cost nothing while off · files kept locally</span></h2>
+          <h2>Stopped pods<span class="sub">free while off · files kept on this computer</span></h2>
         </div>
         <div class="off-grid" id="offlist"></div>
       </div>
@@ -603,17 +612,16 @@ dialog::backdrop { background: rgba(42, 38, 34, .3); backdrop-filter: blur(2px);
         <div class="legend" id="mini-legend"></div>
         <p class="chart-read" id="mini-read" aria-live="polite"></p>
         <div class="side-foot">
-          <span>30-day avg: <b style="color:var(--ink)">2.4 / day</b> · Idle waste: <b style="color:var(--warm-text)">3.2</b></span>
+          <span>30-day avg: <b style="color:var(--ink)">2.4 / day</b></span>
           <button class="link" data-go="history">Full history →</button>
         </div>
-      </div>
-
-      <div class="card side-card">
-        <div class="side-head">
-          <h3>This month by template</h3>
-          <span class="muted" style="font-size:13px">28.0 total</span>
+        <div class="side-sep">
+          <div class="side-head">
+            <h3>This month by template</h3>
+            <span class="muted" style="font-size:13px">28.0 total</span>
+          </div>
+          <div class="share-compact" id="mini-share"></div>
         </div>
-        <div class="share-compact" id="mini-share"></div>
       </div>
 
       <div class="card side-card">
@@ -1046,7 +1054,8 @@ const templates = [
    Off = no Colab VM and no spending, but the machine and its backed-up files stay. */
 let machines = [
   { id: "image-studio", tpl: "image-studio", gpu: "l4", port: 18188, created: "Dec 8", total: 22.4, backup: "1.2 GB", last: "Today, running",
-    s: { state: "on", up: 73 * 60, spent: 6.2, lastUse: 40, users: "You + opencode agent", lease: true } },
+    s: { state: "on", up: 73 * 60, spent: 6.2, lastUse: 40, users: "You + opencode agent", lease: true,
+      usage: { at: "21:28", gpu: 72, gpuName: "Tesla L4", vramPct: 68, vramUsed: 15.3, vramTotal: 22.5, cpu: 34, vcpus: 4, ramPct: 41, ramUsed: 5.2, ramTotal: 12.7, diskPct: 28, diskUsed: 66, diskTotal: 236 } } },
   { id: "qwen-72b", tpl: "chat-brain", gpu: "a100", port: 18080, created: "Dec 3", total: 15.9, backup: "12 MB", last: "Yesterday, 1 h 16 m",
     s: { state: "prep", step: 2, stepT: 170, up: 317, spent: 1.0, users: "opencode agent waiting" } },
   { id: "sdxl-experiments", tpl: "image-studio", gpu: "t4", port: 18189, created: "Dec 10", total: 3.1, backup: "640 MB", last: "Yesterday, 48 min", lastOutcome: "stopped", s: { state: "off" } },
@@ -1098,14 +1107,14 @@ $$("nav.tabs button").forEach(b => b.addEventListener("click", () => show(b.data
 /* ================= Top KPIs ================= */
 function renderTop() {
   const r = live();
-  $("#k-cycle").textContent = `Cycle day ${LIMITS.cycleDay}`;
   $("#k-bal").innerHTML = `<em>${balance.toFixed(1)}</em><small>credits</small>`;
+  const cycle = `Cycle day ${LIMITS.cycleDay} · `;
   if (r) {
     const h = balance / r;
     const when = h >= 48 ? `about ${Math.round(h / 24)} days` : `about ${Math.round(h)} hours`;
-    $("#k-runway").textContent = `Lasts ${when} at current pace`;
+    $("#k-runway").textContent = `${cycle}lasts ${when} at current pace`;
   } else {
-    $("#k-runway").textContent = "Nothing is running, balance untouched";
+    $("#k-runway").textContent = `${cycle}nothing is running, balance untouched`;
   }
   $("#k-day-txt").textContent = `${r1(today)} / ${LIMITS.day}`;
   $("#k-day-bar").style.width = Math.min(100, today / LIMITS.day * 100) + "%";
@@ -1118,11 +1127,7 @@ function renderTop() {
   $("#k-burn").innerHTML = active.length
     ? active.map(m => `<div class="burn-item"><span class="name"><i class="dot" style="background:${tintOf(m.tpl).solid}"></i>${m.id} <span class="muted">(${POWER[m.gpu].name})</span></span><b>${r1(rate(m))}/h</b></div>`).join("")
     : `<div class="burn-item"><span class="muted">Start a stopped pod or deploy a new one.</span></div>`;
-  $("#g-min").textContent = `${LIMITS.min} credits`;
-  $("#g-day").textContent = `${LIMITS.day} credits / day`;
-  $("#g-mo").textContent = LIMITS.month ? `${LIMITS.month} credits / mo` : "Off";
   const miss = allMissing();
-  $("#g-sec").innerHTML = `${SECRETS.length} stored${miss.length ? ` · <span style="color:var(--red)">${miss.length} missing</span>` : ""}`;
   const badge = $("#nav-sec-badge"); badge.hidden = !miss.length; badge.textContent = miss.length;
   $("#on-count").textContent = `(${machines.filter(isOn).length})`;
 
@@ -1143,6 +1148,26 @@ function ruleText(m) {
 function prepLeft(m) { const s = m.s, t = tplOf(m); return sum(t.typical.slice(s.step)) - Math.min(s.stepT, t.typical[s.step]); }
 function prepLeftText(m) { const n = Math.round(prepLeft(m) / 60); return n < 1 ? "almost ready" : `~${n} min left`; }
 
+/* Live hardware stats, read from the VM every minute (sample values in this prototype).
+   Mirrors the real dashboard: GPU load, VRAM, CPU load, RAM, disk. */
+function metersHtml(m) {
+  const u = m.s.usage;
+  if (!u) return "";
+  const cap = p => p >= 90 ? "var(--red)" : p >= 75 ? "var(--warm)" : "var(--sage)";
+  const rows = [
+    { label: "GPU", pct: u.gpu, sub: u.gpuName },
+    { label: "VRAM", pct: u.vramPct, sub: `${u.vramUsed.toFixed(1)} of ${u.vramTotal.toFixed(0)} GB` },
+    { label: "CPU", pct: u.cpu, sub: `${u.vcpus} vCPUs` },
+    { label: "RAM", pct: u.ramPct, sub: `${u.ramUsed.toFixed(1)} of ${u.ramTotal.toFixed(0)} GB` },
+    { label: "Disk", pct: u.diskPct, sub: `${u.diskUsed.toFixed(0)} of ${u.diskTotal.toFixed(0)} GB` }
+  ];
+  return `<div class="meters" title="Read from the VM at ${u.at}; updates every minute.">`
+    + rows.map(r => `<div class="meter" title="${r.label}: ${r.sub}"><span class="meter-label">${r.label}</span>`
+      + `<b class="meter-pct">${Math.round(r.pct)}<small>%</small></b>`
+      + `<div class="meter-bar"><i style="width:${Math.max(2, r.pct)}%;background:${cap(r.pct)}"></i></div></div>`).join("")
+    + `</div>`;
+}
+
 function cardHtml(m) {
   const s = m.s, t = tplOf(m), open = openCard === m.id;
   let pill, strip, acts, detBody = "";
@@ -1150,19 +1175,17 @@ function cardHtml(m) {
   if (s.state === "on") {
     pill = `<span class="pill on"><i></i><span data-f="pill">Running · ${hm(s.up)}</span></span>`;
     const addr = m.port
-      ? `<span class="inline-act"><button class="mini-copy" data-copy="localhost:${m.port}">localhost:${m.port}</button></span>`
+      ? `<button class="mini-copy" data-copy="localhost:${m.port}">localhost:${m.port}</button>`
       : `<strong>cm ssh ${m.id}</strong>`;
     strip = `<div class="m-strip">
       <div class="m-kv"><span>Open at</span>${addr}</div>
-      <div class="m-kv"><span>Who's using it</span><strong>${s.users}</strong></div>
-      <div class="m-kv"><span>Auto turn-off</span><strong data-f="rule">${ruleText(m)}</strong></div>
-    </div>`;
+      <div class="m-kv"><span>${s.users}</span></div>
+      <div class="m-kv"><span>Turns off</span><strong data-f="rule">${ruleText(m)}</strong></div>
+    </div>${metersHtml(m)}`;
     acts = `
-      ${t.service === "comfyui" ? `<button class="btn small" data-toast="Would open http://localhost:${m.port} in a new tab.">Open ComfyUI</button>` : ""}
-      <button class="btn soft small" data-act="extend" data-id="${m.id}">Keep +1h</button>
-      ${t.userFolders.length ? `<button class="btn soft small" data-act="backup" data-id="${m.id}">Back up now</button>` : ""}
-      <button class="btn quiet-danger" data-act="stop" data-id="${m.id}">Turn off</button>
-      <button class="toggle-det" data-toggle="${m.id}" aria-expanded="${open}">Details ${chev}</button>`;
+      ${t.service === "comfyui" ? `<button class="btn small" data-toast="Would open http://localhost:${m.port} in a new tab.">Open</button>` : ""}
+      <button class="btn soft small" data-act="stop" data-id="${m.id}">Turn off</button>
+      <button class="toggle-det" data-toggle="${m.id}" aria-expanded="${open}">${open ? "Hide details" : "Details"} ${chev}</button>`;
     const pct = Math.min(100, s.spent / t.cap * 100);
     detBody = `
       <div class="det-grid">
@@ -1176,6 +1199,10 @@ function cardHtml(m) {
           <b>${m.backup} · ${t.userFolders.join(", ") || "no user folders"}</b>
         </div>
       </div>
+      <div class="det-more">
+        <button class="btn soft small" data-act="extend" data-id="${m.id}">Keep +1h</button>
+        ${t.userFolders.length ? `<button class="btn soft small" data-act="backup" data-id="${m.id}">Back up now</button>` : ""}
+      </div>
       <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap">
         <span>From template <button class="link" data-edit-tpl="${t.id}">${t.name}</button> · ${POWER[m.gpu].label} (${POWER[m.gpu].name} · ${POWER[m.gpu].mem})</span>
         <button class="link" data-act="tech" data-id="${m.id}">Technical details</button>
@@ -1183,14 +1210,21 @@ function cardHtml(m) {
       <div data-tech="${m.id}" hidden>${techHtml(m)}</div>`;
   } else if (s.state === "prep") {
     pill = `<span class="pill prep"><i></i><span data-f="pill">Getting ready · ${prepLeftText(m)}</span></span>`;
-    strip = `<div class="prep-strip">
+    const willAddr = m.port
+      ? `<button class="mini-copy" data-copy="localhost:${m.port}">localhost:${m.port}</button>`
+      : `<strong>cm ssh ${m.id}</strong>`;
+    strip = `<div class="m-strip">
+      <div class="m-kv"><span>Will be at</span>${willAddr}</div>
+      <div class="m-kv"><span>Waiting</span><strong>${s.users}</strong></div>
+      <div class="m-kv"><span>Turns off</span><strong>${tplOf(m).idle} min if idle, once ready</strong></div>
+    </div>
+    <div class="prep-strip">
       <div class="prep-top"><span>Step ${s.step + 1} of 4: ${STEPS[s.step]}</span><span data-f="eta">${prepLeftText(m)}</span></div>
       <div class="prep-steps" data-f="psteps">${prepStepsHtml(m)}</div>
     </div>`;
     acts = `
-      ${m.port ? `<span class="muted" style="font-size:13px">Will be at <button class="mini-copy" data-copy="localhost:${m.port}">localhost:${m.port}</button></span>` : ""}
       <button class="btn soft small" data-act="stop" data-id="${m.id}">Cancel</button>
-      <button class="toggle-det" data-toggle="${m.id}" aria-expanded="${open}">Details ${chev}</button>`;
+      <button class="toggle-det" data-toggle="${m.id}" aria-expanded="${open}">${open ? "Hide details" : "Details"} ${chev}</button>`;
     detBody = `<div class="det-grid">
       <div class="det-box"><span>Who's waiting</span><b>${s.users}</b></div>
       <div class="det-box"><span>Allocated VM</span><b>${POWER[m.gpu].name} (${POWER[m.gpu].mem})</b></div>
@@ -1224,25 +1258,18 @@ function cardHtml(m) {
 
 function offCardHtml(m) {
   const t = tplOf(m), lost = m.lastOutcome === "lost", miss = missingSecrets(t);
-  return `<div class="card off-card" data-id="${m.id}">
-    <div class="off-card-top">
-      ${iconHtml(t)}
-      <div style="flex:1;min-width:0">
-        <div class="off-name"><b>${m.id}</b>${lost ? `<span class="pill err"><i></i>Ended by Colab</span>` : `<span class="pill off"><i></i>Off</span>`}</div>
-        <small>${t.name} · ${POWER[m.gpu].name}</small>
-      </div>
+  return `<div class="off-row" data-id="${m.id}">
+    ${iconHtml(t, "sm")}
+    <div class="off-main">
+      <div class="off-name"><b>${m.id}</b>${lost ? `<span class="warn-inline">Ended by Colab</span>` : ""}${miss.length ? `<span class="warn-inline">Needs ${miss.join(", ")} <button class="link" data-go="secrets">Add</button></span>` : ""}</div>
+      <div class="off-sub">${t.name} · ${POWER[m.gpu].name} · <b>${m.backup}</b> saved · last run ${m.last[0].toLowerCase()}${m.last.slice(1)}</div>
     </div>
-    <div class="off-facts">
-      <div><span>Saved files</span><b>${m.backup}</b></div>
-      <div><span>Last run</span><b title="${m.last}">${m.last}</b></div>
-      <div><span>Spent so far</span><b>${m.total.toFixed(1)} cr</b></div>
-    </div>
-    ${miss.length ? `<div class="warn-line"><span>Needs <b>${miss.join(", ")}</b></span><button class="link" data-go="secrets" style="font-size:12.5px">Add secret</button></div>` : ""}
-    <div class="off-actions">
-      <button class="btn small" data-act="restart" data-id="${m.id}">
-        <svg width="11" height="12" viewBox="0 0 11 12" aria-hidden="true"><path d="M1.5 1.2v9.6L9.8 6z" fill="currentColor"/></svg>Start again</button>
-      <span class="muted" style="font-size:12.5px">~${ready(t)} min · ${r1(rate(m))} cr/h</span>
-      <button class="btn quiet-danger" data-act="delete" data-id="${m.id}">Delete</button>
+    <div class="off-side">
+      <span class="off-hint">~${ready(t)} min · ${r1(rate(m))} cr/h</span>
+      <button class="btn small outline" data-act="restart" data-id="${m.id}">
+        <svg width="11" height="12" viewBox="0 0 11 12" aria-hidden="true"><path d="M1.5 1.2v9.6L9.8 6z" fill="currentColor"/></svg>Start</button>
+      <button class="off-del" data-act="delete" data-id="${m.id}" title="Delete pod and its saved files" aria-label="Delete ${m.id}">
+        <svg width="12" height="12" viewBox="0 0 12 12" aria-hidden="true"><path d="M2 2l8 8M10 2l-8 8" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg></button>
     </div>
   </div>`;
 }
@@ -1519,7 +1546,6 @@ $("#choose-gpu").addEventListener("change", estimate);
 $("#m-name").addEventListener("input", e => { nameTouched = true; e.target.value = e.target.value.toLowerCase().replace(/[\s_]+/g, "-"); estimate(); });
 $("#m-name").addEventListener("keydown", e => { if (e.key === "Enter") { e.preventDefault(); if (!$("#dlg-ok").disabled) dlg.close("ok"); } });
 $("#start-btn").addEventListener("click", () => openDeploy());
-$("#start-btn-2").addEventListener("click", () => openDeploy());
 dlg.addEventListener("close", () => {
   if (dlg.returnValue !== "ok") return;
   const g = dlg.querySelector('input[name="gpu"]:checked')?.value;

@@ -1,0 +1,26 @@
+id: qwen4-vllm-tpu
+name: Qwen4 vLLM (TPU)
+description: OpenAI-compatible vLLM (vllm-torchtpu) server with quantized Qwen4-35B-A3B INT4 W4A16 on a single Colab TPU (v6e1); PLE table disk-offloaded
+icon: chat
+tint: blue
+hardware:
+- v6e1
+- v5e1
+high_mem: false
+user_folders: []
+secrets:
+- HF_TOKEN
+contract:
+  service: openai
+  local_port: 18082
+  vm_port: 8000
+  health: /health
+idle_minutes: 15
+budget_per_session: 40.0
+install_timeout_secs: 5400
+on_lost: notify
+typical_phases_secs:
+- 10
+- 60
+- 0
+- 10

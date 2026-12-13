@@ -1223,9 +1223,7 @@ async fn run(cli: Cli) -> Result<u8, CliFailure> {
                         .and_then(|v| v.as_u64())
                         .map(|p| format!(" port=:{p}"))
                         .unwrap_or_default();
-                    println!(
-                        "deployed pod '{pod_id}' from '{template}' (state={state}{port_str})"
-                    );
+                    println!("deployed pod '{pod_id}' from '{template}' (state={state}{port_str})");
                 }
                 Ok(EXIT_OK)
             }
@@ -2082,7 +2080,10 @@ async fn run_attach(
             if let Some(pv) = snap.pods.into_iter().find(|p| p.pod.id == template) {
                 let ep = pv.endpoint_url();
                 (pv.active_session, ep, pv.last_outcome, pv.last_stop_reason)
-            } else if let Some(tv) = snap.templates.into_iter().find(|t| t.template.id == template)
+            } else if let Some(tv) = snap
+                .templates
+                .into_iter()
+                .find(|t| t.template.id == template)
             {
                 let ep = tv.template.endpoint_url();
                 (tv.active_session, ep, tv.last_outcome, tv.last_stop_reason)
@@ -2196,7 +2197,10 @@ async fn run_attach(
         let (active_sess, last_stop_reason, last_outcome) =
             if let Some(pv) = snap.pods.into_iter().find(|p| p.pod.id == template) {
                 (pv.active_session, pv.last_stop_reason, pv.last_outcome)
-            } else if let Some(tv) = snap.templates.into_iter().find(|t| t.template.id == template)
+            } else if let Some(tv) = snap
+                .templates
+                .into_iter()
+                .find(|t| t.template.id == template)
             {
                 (tv.active_session, tv.last_stop_reason, tv.last_outcome)
             } else {
@@ -2231,15 +2235,14 @@ async fn run_attach(
         .await;
 
     if down_on_exit && let Ok(snap) = fetch_status(&shutdown_http, base_url).await {
-        let target_state =
-            if let Some(pv) = snap.pods.into_iter().find(|p| p.pod.id == template) {
-                pv.active_session.map(|s| (s, pv.leases))
-            } else {
-                snap.templates
-                    .into_iter()
-                    .find(|t| t.template.id == template)
-                    .and_then(|tv| tv.active_session.map(|s| (s, tv.leases)))
-            };
+        let target_state = if let Some(pv) = snap.pods.into_iter().find(|p| p.pod.id == template) {
+            pv.active_session.map(|s| (s, pv.leases))
+        } else {
+            snap.templates
+                .into_iter()
+                .find(|t| t.template.id == template)
+                .and_then(|tv| tv.active_session.map(|s| (s, tv.leases)))
+        };
         if let Some((sess, leases)) = target_state {
             let has_other_lease = leases
                 .iter()

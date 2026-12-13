@@ -37,8 +37,8 @@ name: Image studio
 description: Makes images with ComfyUI
 icon: image                 # UI icon: image | chat | term
 tint: warm                  # UI accent: warm | blue | sage
-hardware: [l4, a100, g4, t4]  # supported GPUs, preference order; one or more of
-                              # t4, l4, g4, a100, h100, cpu
+hardware: [l4, a100, g4, t4]  # supported hardware, preference order; one or more of
+                              # t4, l4, g4, a100, h100, v5e1, v6e1 (TPU), cpu
 high_mem: false             # request Colab's high-mem VM shape
 user_folders:
   - /content/ComfyUI/user   # backed up per pod between sessions (≤ 200 MiB total)
@@ -69,6 +69,10 @@ from a whole YAML file (`--from-yaml`).
   available for your account (`eligible_gpus` in `cm status --json`). There is
   **no automatic fallback**: if Colab has no free unit of that GPU, the session
   ends `failed` instead of silently switching hardware or price.
+- TPU tiers (`v5e1`, `v6e1`, allocated with `colab new --tpu ...`) are the
+  exception: Colab's eligibility report covers GPUs, not TPU entitlement, so
+  a template-supported TPU can always be chosen and an unentitled
+  account fails at allocation. See `examples/templates/qwen4-vllm-tpu/`.
 
 ## Script contracts
 

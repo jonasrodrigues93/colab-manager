@@ -1,17 +1,20 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use chrono::Utc;
+use chrono::{Duration, Utc};
 use cm_core::budget::{check_start_allowed, format_duration_secs, format_rate, rate_text};
 use cm_core::templates::gpu_is_eligible;
-use cm_core::{EventKind, GpuMeasurement, GpuRate, GpuTier, VmUsage, rate_for, PodView, SessionState, SetupPhase, Template, validate_pod_id};
+use cm_core::{
+    EventKind, GpuMeasurement, GpuRate, GpuTier, PodView, SessionState, SetupPhase, Template,
+    VmUsage, rate_for, validate_pod_id,
+};
 use topcoat::Result;
 use topcoat::context::{Cx, context};
 use topcoat::router::href;
 use topcoat::runtime::{Event, Signal, connected, procedure, record, shard, signal};
 use topcoat::view::{View, component, emit, live, view};
 
-use crate::history::{event_badge, spend_chart, tint_css_var};
+use crate::history::event_badge;
 use crate::manager::{ManagerState, format_bytes_short};
 use crate::templates::backup_now_proc;
 use crate::ui_icons::{chevron, play_icon, template_icon, template_icon_sm, trash_icon};
@@ -92,6 +95,8 @@ pub async fn home_page(
             toast: toast_for_live,
         )
 
+        crate::calibration::calibration_prompt()
+
         if let Some(msg) = cur_toast {
             <div class="toast" role="status" aria-live="polite">
                 (msg)
@@ -162,13 +167,6 @@ async fn home_live(
             let eligible = snap.eligible_gpus.clone();
             let hist = mgr.history_snapshot()?;
 
-            let month_name = Utc::now().format("%B").to_string();
-            let day_pct = ((snap.today_spent_cu / snap.limits.daily_limit_cu.max(1.0)) * 100.0)
-                .clamp(0.0, 100.0);
-            let month_pct = snap
-                .monthly_limit_cu
-                .map(|m| ((snap.month_spent_cu / m.max(1.0)) * 100.0).clamp(0.0, 100.0))
-                .unwrap_or(0.0);
             let has_templates = !snap.templates.is_empty();
 
             let active_pods: Vec<PodView> = snap
@@ -183,15 +181,6 @@ async fn home_live(
                 .filter(|pv| pv.active_session.is_none())
                 .cloned()
                 .collect();
-
-            let running_count = active_pods
-                .iter()
-                .filter(|pv| {
-                    pv.active_session
-                        .as_ref()
-                        .is_some_and(|s| s.state != SessionState::Stopping)
-                })
-                .count();
 
             let existing_pod_ids: HashSet<String> =
                 snap.pods.iter().map(|pv| pv.pod.id.clone()).collect();
@@ -314,12 +303,52 @@ async fn home_live(
                 name_touched: false,
             };
 
-            let max_share_spend = hist
-                .template_summaries
+            let summary = if active_pods.is_empty() {
+                "Nothing is running. Start a stopped pod or deploy a new one from a template."
+                    .to_owned()
+            } else {
+                format!(
+                    "{} pods on · spending {} credits/h · {} stopped (free)",
+                    active_pods.len(),
+                    format_rate(snap.live_rate_cu_h),
+                    stopped_pods.len()
+                )
+            };
+
+            // Daily spend totals for the last 14 days (oldest first), summed
+            // over templates — same aggregation as the history chart.
+            let daily_totals_14: Vec<f64> = {
+                let today = Utc::now().date_naive();
+                (0..14)
+                    .rev()
+                    .map(|offset| {
+                        let key = (today - Duration::days(offset))
+                            .format("%Y-%m-%d")
+                            .to_string();
+                        hist.daily_by_template
+                            .iter()
+                            .filter(|row| row.day == key)
+                            .map(|row| row.spent_cu)
+                            .sum()
+                    })
+                    .collect()
+            };
+            let spark_avg_daily = (daily_totals_14.iter().sum::<f64>() / 14.0).max(0.0);
+            let spark_max = daily_totals_14
                 .iter()
-                .map(|s| s.spent_cu)
+                .cloned()
                 .fold(0.0_f64, f64::max)
-                .max(1.0);
+                .max(10.0);
+            let spark_points = daily_totals_14
+                .iter()
+                .enumerate()
+                .map(|(i, v)| {
+                    let x = 3.0 + (i as f64) * (132.0 - 6.0) / 13.0;
+                    let y = 51.0 - (v / spark_max) * 48.0;
+                    format!("{x:.1},{y:.1}")
+                })
+                .collect::<Vec<_>>()
+                .join(" ");
 
             let token = emit! {
                 <section aria-label="Dashboard">
@@ -346,229 +375,73 @@ async fn home_live(
                         </div>
                     }
 
-                    <div class="kpi-grid">
-                        <div class="card kpi">
-                            <div>
-                                <div class="kpi-top">
-                                    <span class="eyebrow">"Available credits"</span>
+                    <div class="ph">
+                        <div>
+                            <h1>"Dashboard"</h1>
+                            <p>(summary)</p>
+                        </div>
+                        <button
+                            type="button"
+                            class="btn primary"
+                            @click=$(|_e| modal.set(open_deploy_modal.clone()))
+                        >
+                            "+ Deploy pod"
+                        </button>
+                    </div>
+
+                    <div class="grid">
+                        <div class="col">
+                            <div class="card panel">
+                                <div class="card-head">
+                                    <h2>
+                                        "Pods"
+                                        <span class="sub">
+                                            if !active_pods.is_empty() {
+                                                (active_pods.len()) " pods on"
+                                            }
+                                        </span>
+                                    </h2>
                                     <span class="muted" style="font-size:13px">
-                                        "Cycle day " (snap.limits.month_start_day)
+                                        if !stopped_pods.is_empty() {
+                                            (stopped_pods.len()) " pods stopped"
+                                        }
                                     </span>
                                 </div>
-                                <div class="kpi-big">
-                                    if let Some(bal) = snap.balance_cu {
-                                        <em>(format!("{bal:.1}"))</em>
-                                        <small>"credits"</small>
-                                    } else {
-                                        <em>"Unavailable"</em>
-                                    }
-                                </div>
-                                <div class="kpi-sub">
-                                    if snap.balance_cu.is_some() {
-                                        if let Some(hours) = snap.forecast_hours {
-                                            if hours >= 48.0 {
-                                                "Lasts about " ((hours / 24.0).round() as i64) " days at current pace"
-                                            } else {
-                                                "Lasts about " (hours.round().max(1.0) as i64) " hours at current pace"
-                                            }
-                                        } else {
-                                            "Nothing is running, balance untouched"
-                                        }
-                                    } else {
-                                        "Sign in or retry to fetch balance"
-                                    }
-                                </div>
-                            </div>
-                            <div class="kpi-bars">
-                                <div>
-                                    <div class="mini-bar-head">
-                                        <span>"Today's limit"</span>
-                                        <b>(format!("{:.1}", snap.today_spent_cu)) " / " (format!("{:.0}", snap.limits.daily_limit_cu))</b>
-                                    </div>
-                                    <div class="track">
-                                        <span style=(format!("width:{day_pct:.1}%;background:var(--warm)"))></span>
-                                    </div>
-                                </div>
-                                <div>
-                                    <div class="mini-bar-head">
-                                        <span>(month_name.clone()) " allowance"</span>
-                                        <b>
-                                            if let Some(m_lim) = snap.monthly_limit_cu {
-                                                (format!("{:.1}", snap.month_spent_cu)) " / " (format!("{m_lim:.0}"))
-                                            } else {
-                                                (format!("{:.1}", snap.month_spent_cu)) " / off"
-                                            }
-                                        </b>
-                                    </div>
-                                    <div class="track">
-                                        <span style=(format!("width:{month_pct:.1}%;background:var(--ink)"))></span>
-                                    </div>
-                                </div>
-                            </div>
-                        </div>
 
-                        <div class="card kpi">
-                            <div>
-                                <span class="eyebrow">"Spending right now"</span>
-                                <div class="kpi-big">
-                                    if snap.live_rate_cu_h > 0.0 {
-                                        (format_rate(snap.live_rate_cu_h))
-                                    } else {
-                                        "0"
-                                    }
-                                    <small>"credits / h"</small>
-                                </div>
-                                <div class="kpi-sub">
-                                    if running_count > 0 {
-                                        "Across " (running_count) " active pod" (if running_count > 1 { "s" } else { "" })
-                                    } else {
-                                        "All pods off"
-                                    }
-                                </div>
-                            </div>
-                            <div class="burn-list">
-                                if active_pods.is_empty() {
-                                    <div class="burn-item">
-                                        <span class="muted">"Start a stopped pod or deploy a new one."</span>
+                                if !has_templates {
+                                    <div class="empty">
+                                        "No templates registered yet. Create one in "
+                                        <a class="link" href=(href!(crate::templates::page))>"Templates"</a>
+                                        " or via "
+                                        <code>"cm template create"</code>
+                                        "."
+                                    </div>
+                                } else if active_pods.is_empty() {
+                                    <div class="empty">
+                                        "No pods are running. Start a stopped pod below, or deploy a new one from a template."
                                     </div>
                                 } else {
                                     #[key(pv.pod.id)]
                                     for pv in &active_pods {
-                                        if let Some(ref sess) = pv.active_session {
-                                            let dot_color = tint_css_var(&pv.template.tint);
-                                            <div class="burn-item">
-                                                <span class="name">
-                                                    <i class="dot" style=(format!("background:{dot_color}"))></i>
-                                                    (pv.pod.id.clone())
-                                                    " "
-                                                    <span class="muted">"(" (sess.gpu.display_name()) ")"</span>
-                                                </span>
-                                                <b>(rate_text(pv.rate_cu_h, "cr/h"))</b>
-                                            </div>
-                                        }
+                                        active_pod_card(
+                                            pv: pv.clone(),
+                                            card: CardState {
+                                                open: cur_open == pv.pod.id,
+                                                tech_open: cur_tech == pv.pod.id,
+                                                pod_host: args_pod_host.clone(),
+                                            },
+                                            open_card: open_card.clone(),
+                                            tech_card: tech_card.clone(),
+                                            toast: toast.clone(),
+                                        )
                                     }
                                 }
-                            </div>
-                        </div>
 
-                        <div class="card kpi">
-                            <div>
-                                <div class="kpi-top">
-                                    <span class="eyebrow">"Safety & limits"</span>
-                                    <a class="link" href=(href!(crate::settings::page)) style="font-size:13px">"Edit limits →"</a>
-                                </div>
-                                <div class="kpi-big" style="font-size:24px;margin-top:8px">
-                                    if snap.watchdog.connected { "Protected" } else { "Watchdog alert" }
-                                </div>
-                                <div class="kpi-sub">
-                                    if snap.watchdog.connected {
-                                        "Auto-shutoff after 5 min if disconnected"
-                                    } else {
-                                        (snap.watchdog.last_error.clone().unwrap_or_else(|| "Retrying keepalive".into()))
-                                    }
-                                </div>
-                            </div>
-                            <div class="guard-list">
-                                <div class="guard-row">
-                                    <span>"Minimum balance"</span>
-                                    <b>(format!("{:.0}", snap.limits.min_balance_cu)) " credits"</b>
-                                </div>
-                                <div class="guard-row">
-                                    <span>"Daily cap"</span>
-                                    <b>(format!("{:.0}", snap.limits.daily_limit_cu)) " credits / day"</b>
-                                </div>
-                                <div class="guard-row">
-                                    <span>"Monthly cap"</span>
-                                    <b>
-                                        if let Some(m_lim) = snap.monthly_limit_cu {
-                                            (format!("{m_lim:.0}")) " credits / mo"
-                                        } else {
-                                            "Off"
-                                        }
-                                    </b>
-                                </div>
-                                <div class="guard-row">
-                                    <span>"Secrets"</span>
-                                    <a class="link" href=(href!(crate::secrets::page)) style="font-size:13.5px">
-                                        (snap.secrets_count) " stored"
-                                        if !snap.missing_secrets.is_empty() {
-                                            " · "
-                                            <span style="color:var(--red)">(snap.missing_secrets.len()) " missing"</span>
-                                        }
-                                    </a>
-                                </div>
-                            </div>
-                        </div>
-                    </div>
-
-                    <div class="dash-grid">
-                        <div class="col">
-                            <div>
-                                <div class="sec">
-                                    <h2>
-                                        "Active pods"
-                                        <span class="sub">"(" (active_pods.len()) ")"</span>
-                                    </h2>
-                                    if has_templates {
-                                        <button
-                                            type="button"
-                                            class="btn small"
-                                            @click=$(|_e| modal.set(open_deploy_modal.clone()))
-                                        >
-                                            "+ Deploy pod"
-                                        </button>
-                                    }
-                                </div>
-
-                                <div class="list">
-                                    if !has_templates {
-                                        <div class="card empty">
-                                            "No templates registered yet. Create one in "
-                                            <a class="link" href=(href!(crate::templates::page))>"Templates"</a>
-                                            " or via "
-                                            <code>"cm template create"</code>
-                                            "."
-                                        </div>
-                                    } else if active_pods.is_empty() {
-                                        <div class="card empty">
-                                            "No pods are running right now. Start a stopped pod below, or deploy a new one from a template."
-                                        </div>
-                                    } else {
-                                        #[key(pv.pod.id)]
-                                        for pv in &active_pods {
-                                            active_pod_card(
-                                                pv: pv.clone(),
-                                                card: CardState {
-                                                    open: cur_open == pv.pod.id,
-                                                    tech_open: cur_tech == pv.pod.id,
-                                                    pod_host: args_pod_host.clone(),
-                                                },
-                                                open_card: open_card.clone(),
-                                                tech_card: tech_card.clone(),
-                                                toast: toast.clone(),
-                                            )
-                                        }
-                                    }
-                                </div>
-                            </div>
-
-                            <div>
-                                <div class="sec">
-                                    <h2>
-                                        "Stopped pods"
-                                        <span class="sub">"cost nothing while off · files kept locally"</span>
-                                    </h2>
-                                </div>
-                                <div class="off-grid">
-                                    if stopped_pods.is_empty() {
-                                        <div class="card empty" style="grid-column:1/-1;padding:18px">
-                                            if has_templates {
-                                                "No stopped pods yet. Pods you turn off stay here with their saved files, ready to start again or delete."
-                                            } else {
-                                                "Create a template first to deploy your first pod."
-                                            }
-                                        </div>
-                                    } else {
+                                if !stopped_pods.is_empty() {
+                                    <div class="grp">
+                                        "Stopped pods "
+                                        <span>"· free while off, files kept on this computer"</span>
+                                    </div>
                                         #[key(pv.pod.id)]
                                         for pv in &stopped_pods {
                                             let pid = pv.pod.id.clone();
@@ -593,130 +466,89 @@ async fn home_live(
                                                 .filter(|s| missing_set.contains(*s))
                                                 .cloned()
                                                 .collect();
-                                            <div class="card off-card">
-                                                <div class="off-card-top">
-                                                    template_icon(icon: pv.template.icon.clone(), tint: pv.template.tint.clone())
-                                                    <div style="flex:1;min-width:0">
-                                                        <div class="off-name">
+                                            let restart_modal = PodModal {
+                                                open: true,
+                                                mode: "restart".to_owned(),
+                                                template: String::new(),
+                                                pod_id: pid.clone(),
+                                                gpu: pref_gpu.as_str().to_owned(),
+                                                pod_name: String::new(),
+                                                name_touched: false,
+                                            };
+                                            <article class="pod is-off">
+                                                <div class="pod-head">
+                                                    template_icon_sm(icon: pv.template.icon.clone(), tint: pv.template.tint.clone())
+                                                    <div class="pod-title">
+                                                        <div class="pod-name">
                                                             <b>(pv.pod.id.clone())</b>
+                                                            <span class="pill gpu">(pref_gpu.display_name())</span>
                                                             if lost {
-                                                                <span class="pill err"><i></i>"Ended by Colab"</span>
-                                                            } else {
-                                                                <span class="pill off"><i></i>"Off"</span>
+                                                                <span class="warn-line">"Ended by Colab"</span>
+                                                            }
+                                                            if !pod_missing.is_empty() {
+                                                                <span class="warn-line">
+                                                                    "Needs "
+                                                                    <b>(pod_missing.join(", "))</b>
+                                                                    " "
+                                                                    <a class="link" href=(href!(crate::secrets::page))>"Add secret"</a>
+                                                                </span>
                                                             }
                                                         </div>
-                                                        <small>(pv.template.name.clone()) " · " (pref_gpu.display_name())</small>
+                                                        <div class="pod-sub">
+                                                            (pv.template.name.clone()) " · " (pref_gpu.display_name()) " · "
+                                                            <b>(backup_txt)</b>
+                                                            " saved · last run " (last_txt)
+                                                        </div>
+                                                    </div>
+                                                    <div class="off-side">
+                                                        <span class="off-hint">
+                                                            "~" (ready_m) " min · " (rate_text(rate_for(&gpu_rates, pref_gpu), "cr/h"))
+                                                        </span>
+                                                        <button
+                                                            type="button"
+                                                            class="btn ghost sm"
+                                                            disabled=(!startable)
+                                                            title=(if startable { "" } else { "No supported GPU is available on your Colab account" })
+                                                            @click=$(|_e| modal.set(restart_modal.clone()))
+                                                        >
+                                                            play_icon()
+                                                            "Start"
+                                                        </button>
+                                                        <button
+                                                            type="button"
+                                                            class="icon-btn"
+                                                            title="Delete pod and its saved files"
+                                                            aria-label=(format!("Delete {}", pv.pod.id))
+                                                            @click=$(|_e| delete_pod.set(pid_del.clone()))
+                                                        >
+                                                            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M6 6l12 12M18 6L6 18"></path></svg>
+                                                        </button>
                                                     </div>
                                                 </div>
-
-                                                <div class="off-facts">
-                                                    <div>
-                                                        <span>"Saved files"</span>
-                                                        <b>(backup_txt)</b>
-                                                    </div>
-                                                    <div>
-                                                        <span>"Last run"</span>
-                                                        <b title=(last_txt.clone())>(last_txt)</b>
-                                                    </div>
-                                                    <div>
-                                                        <span>"Spent so far"</span>
-                                                        <b>(format!("{:.1} cr", pv.pod.total_spent_cu))</b>
-                                                    </div>
-                                                </div>
-
-                                                if !pod_missing.is_empty() {
-                                                    <div class="warn-line">
-                                                        <span>"Needs " <b>(pod_missing.join(", "))</b></span>
-                                                        <a class="link" href=(href!(crate::secrets::page)) style="font-size:12.5px">"Add secret"</a>
-                                                    </div>
-                                                }
-
-                                                let restart_modal = PodModal {
-                                                    open: true,
-                                                    mode: "restart".to_owned(),
-                                                    template: String::new(),
-                                                    pod_id: pid.clone(),
-                                                    gpu: pref_gpu.as_str().to_owned(),
-                                                    pod_name: String::new(),
-                                                    name_touched: false,
-                                                };
-                                                <div class="off-actions">
-                                                    <button
-                                                        type="button"
-                                                        class="btn small"
-                                                        disabled=(!startable)
-                                                        title=(if startable { "" } else { "No supported GPU is available on your Colab account" })
-                                                        @click=$(|_e| modal.set(restart_modal.clone()))
-                                                    >
-                                                        play_icon()
-                                                        "Start again"
-                                                    </button>
-                                                    <span class="muted" style="font-size:12.5px">
-                                                        "~" (ready_m) " min · " (rate_text(rate_for(&gpu_rates, pref_gpu), "cr/h"))
-                                                    </span>
-                                                    <button
-                                                        type="button"
-                                                        class="btn quiet-danger"
-                                                        @click=$(|_e| delete_pod.set(pid_del.clone()))
-                                                    >
-                                                        "Delete"
-                                                    </button>
-                                                </div>
-                                            </div>
+                                            </article>
                                         }
-                                    }
-                                </div>
+                                }
                             </div>
                         </div>
 
                         <div class="col">
-                            credits_overview_card(
-                                month_name: month_name.clone(),
+                            usage_card(
                                 month_spent_cu: snap.month_spent_cu,
-                                balance_cu: snap.balance_cu,
-                                live_rate: snap.live_rate_cu_h,
+                                prev_month_spent_cu: hist.prev_month_spent_cu,
+                                today_spent_cu: snap.today_spent_cu,
+                                yesterday_spent_cu: hist.yesterday_spent_cu,
+                                avg_daily_spent_cu: spark_avg_daily,
+                                spark_points: spark_points.clone(),
                             )
 
-                            <div class="card side-card">
-                                <div class="side-head">
-                                    <h3>"This month by template"</h3>
-                                    <span class="muted" style="font-size:13px">
-                                        (format!("{:.1}", hist.month_spent_cu)) " total"
-                                    </span>
-                                </div>
-                                <div class="share-compact">
-                                    if hist.template_summaries.is_empty() {
-                                        <span class="muted" style="font-size:13px">"No templates configured yet."</span>
-                                    } else {
-                                        #[key(row.template_id)]
-                                        for row in &hist.template_summaries {
-                                            let pct = ((row.spent_cu / max_share_spend) * 100.0).clamp(0.0, 100.0);
-                                            let fill_color = tint_css_var(&row.tint);
-                                            <div class="sc-row">
-                                                <div class="sc-top">
-                                                    <div>
-                                                        <b>(row.template_name.clone())</b>
-                                                        <span>(row.sessions_count) " runs"</span>
-                                                    </div>
-                                                    <b>(format!("{:.1}", row.spent_cu)) " cr"</b>
-                                                </div>
-                                                <div class="track">
-                                                    <span style=(format!("width:{pct:.1}%;background:{fill_color}"))></span>
-                                                </div>
-                                            </div>
-                                        }
-                                    }
-                                </div>
-                            </div>
-
-                            <div class="card side-card">
-                                <div class="side-head">
-                                    <h3>"Recent activity"</h3>
-                                    <a class="link" href=(href!(crate::history::page))>"View all →"</a>
+                            <div class="card panel">
+                                <div class="card-head">
+                                    <h2>"Activity"</h2>
+                                    <a class="link quiet" href=(href!(crate::history::page))>"View all →"</a>
                                 </div>
                                 <div class="ev-mini">
                                     if hist.events.is_empty() {
-                                        <span class="muted" style="font-size:13px">"No events recorded yet."</span>
+                                        <span class="muted" style="display:block;padding:2px 20px 16px;font-size:13px">"No events recorded yet."</span>
                                     } else {
                                         #[key(ev.id)]
                                         for ev in hist.events.iter().take(4) {
@@ -1120,50 +952,80 @@ async fn home_live(
 }
 
 #[component]
-async fn credits_overview_card(
+async fn usage_card(
     cx: &Cx,
-    month_name: String,
     month_spent_cu: f64,
-    balance_cu: Option<f64>,
-    live_rate: f64,
+    prev_month_spent_cu: f64,
+    today_spent_cu: f64,
+    yesterday_spent_cu: f64,
+    avg_daily_spent_cu: f64,
+    spark_points: String,
 ) -> Result<impl View> {
-    let mini_chart_mode = signal(cx, || "daily".to_owned());
-    let cur_mode = mini_chart_mode.get();
+    let usage_period = signal(cx, || "month".to_owned());
+    let cur_mode = usage_period.get();
+    let is_day = cur_mode == "day";
+    let (total, prev) = if is_day {
+        (today_spent_cu, yesterday_spent_cu)
+    } else {
+        (month_spent_cu, prev_month_spent_cu)
+    };
+    let delta_pct = if prev > 0.0 {
+        Some((total - prev) / prev * 100.0)
+    } else {
+        None
+    };
 
     Ok(view! {
-        <div class="card side-card">
-            <div class="side-head">
-                <h3>"Credits overview"</h3>
-                <div class="seg" role="group" aria-label="Dashboard chart">
-                    <button
-                        type="button"
-                        aria-pressed=(if cur_mode == "daily" { "true" } else { "false" })
-                        @click=$(|_e| mini_chart_mode.set("daily".to_owned()))
-                    >
-                        "14 days"
-                    </button>
-                    <button
-                        type="button"
-                        aria-pressed=(if cur_mode == "balance" { "true" } else { "false" })
-                        @click=$(|_e| mini_chart_mode.set("balance".to_owned()))
-                    >
-                        "Forecast"
-                    </button>
+        <div class="card usage-card">
+            <div class="usage-top">
+                <div>
+                    <div class="seg usage-seg" role="group" aria-label="Spend period">
+                        <button
+                            type="button"
+                            aria-pressed=(if is_day { "true" } else { "false" })
+                            @click=$(|_e| usage_period.set("day".to_owned()))
+                        >
+                            "Day"
+                        </button>
+                        <button
+                            type="button"
+                            aria-pressed=(if is_day { "false" } else { "true" })
+                            @click=$(|_e| usage_period.set("month".to_owned()))
+                        >
+                            "Month"
+                        </button>
+                    </div>
+                    <div class="usage-big">(format!("{total:.1}"))<small>" cr"</small></div>
+                    <span class="usage-delta">
+                        if let Some(pct) = delta_pct {
+                            <b class=(if pct < 0.0 { "down" } else { "up" })>
+                                (format!("{} {:.1}%", if pct < 0.0 { "↓" } else { "↑" }, pct.abs()))
+                            </b>
+                            <span class="vs">
+                                "vs prev " (if is_day { "day" } else { "month" })
+                            </span>
+                        }
+                    </span>
                 </div>
+                <svg id="us-spark" viewBox="0 0 132 54" preserveAspectRatio="none" role="img" aria-label="Credits used per day, last 14 days">
+                    <polyline points=(spark_points) fill="none" stroke="var(--red)" stroke-width="1.8" stroke-linejoin="round" stroke-linecap="round"></polyline>
+                </svg>
             </div>
-            spend_chart(
-                mode: $(mini_chart_mode.get()),
-                days_window: 14,
-                is_mini: true,
-                balance_cu: balance_cu,
-                live_rate: live_rate,
-            )
-            <div class="side-foot">
+            <div class="usage-foot">
                 <span>
-                    (month_name) ": "
-                    <b style="color:var(--ink)">(format!("{month_spent_cu:.1}")) " cr"</b>
+                    if is_day {
+                        "Yesterday "
+                        <b>(format!("{yesterday_spent_cu:.1} cr"))</b>
+                        " · month "
+                        <b>(format!("{month_spent_cu:.1} cr"))</b>
+                    } else {
+                        "Today "
+                        <b>(format!("{today_spent_cu:.1} cr"))</b>
+                        " · avg "
+                        <b>(format!("{avg_daily_spent_cu:.1} cr/day"))</b>
+                    }
                 </span>
-                <a class="link" href=(href!(crate::history::page))>"Full history →"</a>
+                <a class="link quiet" href=(href!(crate::history::page))>"Full history →"</a>
             </div>
         </div>
     })
@@ -1250,10 +1112,22 @@ async fn active_pod_card(
     let local_port = pv.pod.local_port.or(pv.template.contract.local_port);
     let now = Utc::now();
     let up_secs = (now - sess.started_at).num_seconds();
-    let card_cls = if is_open {
-        "card m-card open"
+    let pod_state_cls = match sess.state {
+        SessionState::Ready | SessionState::Idle => "is-on",
+        SessionState::Creating | SessionState::Setup => "is-prep",
+        SessionState::Stopping => "is-stopping",
+        _ => "",
+    };
+    let pod_cls = if pod_state_cls.is_empty() {
+        if is_open {
+            "pod open".to_owned()
+        } else {
+            "pod".to_owned()
+        }
+    } else if is_open {
+        format!("pod {pod_state_cls} open")
     } else {
-        "card m-card"
+        format!("pod {pod_state_cls}")
     };
 
     let current_phase = sess.current_phase.unwrap_or(SetupPhase::Allocation);
@@ -1316,11 +1190,11 @@ async fn active_pod_card(
     };
 
     Ok(view! {
-        <div class=(card_cls)>
-            <div class="m-head">
+        <article class=(pod_cls)>
+            <div class="pod-head">
                 template_icon(icon: pv.template.icon.clone(), tint: pv.template.tint.clone())
-                <div class="m-title">
-                    <div class="m-title-row">
+                <div class="pod-title">
+                    <div class="pod-name">
                         <b>(pid.clone())</b>
                         <span class="pill gpu">(sess.gpu.display_name())</span>
                         match sess.state {
@@ -1350,46 +1224,73 @@ async fn active_pod_card(
                             _ => {}
                         }
                     </div>
-                    <div class="m-desc">(pv.template.name.clone()) " · " (pv.template.description.clone())</div>
+                    <div class="pod-sub">(pv.template.name.clone()) " · " (pv.template.description.clone())</div>
                 </div>
-                <div class="m-cost">
-                    <b>(format!("{:.1}", sess.spent_cu)) " cr"</b>
-                    <small>(rate_label.clone())</small>
-                </div>
+                if sess.state == SessionState::Stopping {
+                    <div class="pod-cost">
+                        <b>(format!("{:.1}", sess.spent_cu)) " cr"</b>
+                        <small>(rate_label.clone())</small>
+                    </div>
+                } else {
+                    let pid_stop = pid.clone();
+                    let stop_title = if sess.state.is_preparing() {
+                        "Cancel start"
+                    } else {
+                        "Turn off pod"
+                    };
+                    let stop_label = if sess.state.is_preparing() {
+                        format!("Cancel start of {pid}")
+                    } else {
+                        format!("Turn off {pid}")
+                    };
+                    <button
+                        type="button"
+                        class="pod-stop"
+                        title=(stop_title)
+                        aria-label=(stop_label)
+                        @click=$(async |_e| {
+                            let msg = stop_machine_proc(pid_stop.clone()).await;
+                            open_card.set("".to_owned());
+                            toast.set(Some(msg));
+                        })
+                    >
+                        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M12 3v8"></path><path d="M6.3 6.5a8 8 0 1 0 11.4 0"></path></svg>
+                    </button>
+                }
             </div>
 
             match sess.state {
                 SessionState::Ready | SessionState::Idle => {
-                    <div class="m-strip">
-                        <div class="m-kv">
-                            <span>"Open at"</span>
+                    <div class="pod-meta">
+                        <span class="addrwrap">
+                            if let Some(port) = local_port
+                                && pv.template.contract.service.as_str() == "comfyui"
+                            {
+                                let url = format!("http://{pod_host}:{port}");
+                                <a class="btn primary sm open-btn" href=(url) target="_blank" rel="noreferrer">
+                                    "Open"
+                                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M7 17L17 7M9.5 7H17v7.5"></path></svg>
+                                </a>
+                            }
                             if let Some(port) = local_port {
                                 let addr = format!("{pod_host}:{port}");
                                 let copied_msg = format!("Copied {pod_host}:{port}");
-                                <span class="inline-act">
-                                    <button
-                                        type="button"
-                                        class="mini-copy"
-                                        data-copy=(addr)
-                                        @click=$(|_e| {
-                                            toast.set(Some(copied_msg.clone()));
-                                        })
-                                    >
-                                        (pod_host.clone()) ":" (port)
-                                    </button>
-                                </span>
+                                <button
+                                    type="button"
+                                    class="addr"
+                                    data-copy=(addr)
+                                    @click=$(|_e| {
+                                        toast.set(Some(copied_msg.clone()));
+                                    })
+                                >
+                                    (pod_host.clone()) ":" (port)
+                                </button>
                             } else {
-                                <strong>"cm ssh " (pid.clone())</strong>
+                                <b>"cm ssh " (pid.clone())</b>
                             }
-                        </div>
-                        <div class="m-kv">
-                            <span>"Who's using it"</span>
-                            <strong>(users_label.clone())</strong>
-                        </div>
-                        <div class="m-kv">
-                            <span>"Auto turn-off"</span>
-                            <strong>(rule_label)</strong>
-                        </div>
+                        </span>
+                        <span>(users_label.clone())</span>
+                        <span>(rule_label)</span>
                     </div>
                     if let Some(ref u) = pv.usage {
                         let as_of = u.sampled_at.with_timezone(&chrono::Local).format("%H:%M").to_string();
@@ -1407,148 +1308,116 @@ async fn active_pod_card(
                             }
                         </div>
                     }
-                    <div class="m-foot">
-                        if let Some(port) = local_port
-                            && pv.template.contract.service.as_str() == "comfyui"
-                        {
-                            let url = format!("http://{pod_host}:{port}");
-                            <a class="btn small" href=(url) target="_blank" rel="noreferrer">
-                                "Open"
-                            </a>
-                        }
-                        let pid_ext = pid.clone();
-                        <button
-                            type="button"
-                            class="btn soft small"
-                            @click=$(async |_e| {
-                                let msg = extend_machine_proc(pid_ext.clone()).await;
-                                toast.set(Some(msg));
-                            })
-                        >
-                            "Keep +1h"
-                        </button>
-                        if !pv.template.user_folders.is_empty() {
-                            let pid_bk = pid.clone();
+                    <div class="pod-foot">
+                        <div class="budget">
+                            <span>
+                                <b>(format!("{:.1} cr", sess.spent_cu))</b>
+                                " of " (format!("{:.0}", cap)) " cr budget"
+                            </span>
+                            <div class="track">
+                                <span style=(format!("width:{cap_pct:.1}%;background:{}", if cap_pct >= 80.0 { "var(--amber)" } else { "var(--ink)" }))></span>
+                            </div>
+                            <span class="pod-rate">(rate_label.clone())</span>
+                        </div>
+                        <div class="acts">
+                            let pid_det = pid.clone();
                             <button
                                 type="button"
-                                class="btn soft small"
-                                @click=$(async |_e| {
-                                    let res = backup_now_proc(pid_bk.clone()).await;
-                                    if res.is_ok() {
-                                        toast.set(Some(res.unwrap()));
+                                class="toggle"
+                                aria-expanded=(if is_open { "true" } else { "false" })
+                                @click=$(|_e| {
+                                    if is_open {
+                                        open_card.set("".to_owned());
                                     } else {
-                                        toast.set(Some(res.unwrap_err()));
+                                        open_card.set(pid_det.clone());
                                     }
                                 })
                             >
-                                "Back up now"
+                                "Details "
+                                chevron()
                             </button>
-                        }
-                        let pid_stop = pid.clone();
-                        <button
-                            type="button"
-                            class="btn quiet-danger"
-                            @click=$(async |_e| {
-                                let msg = stop_machine_proc(pid_stop.clone()).await;
-                                open_card.set("".to_owned());
-                                toast.set(Some(msg));
-                            })
-                        >
-                            "Turn off"
-                        </button>
-                        let pid_det = pid.clone();
-                        <button
-                            type="button"
-                            class="toggle-det"
-                            aria-expanded=(if is_open { "true" } else { "false" })
-                            @click=$(|_e| {
-                                if is_open {
-                                    open_card.set("".to_owned());
-                                } else {
-                                    open_card.set(pid_det.clone());
-                                }
-                            })
-                        >
-                            "Details "
-                            chevron()
-                        </button>
+                        </div>
                     </div>
                 }
                 SessionState::Creating | SessionState::Setup => {
-                    <div class="prep-strip">
-                        <div class="prep-top">
-                            <span>"Step " (current_step_idx + 1) " of 4: " (current_phase.label())</span>
-                            <span>
-                                if left_mins < 1 {
-                                    "almost ready"
-                                } else {
-                                    "~" (left_mins) " min left"
-                                }
-                            </span>
-                        </div>
-                        <div class="prep-steps">
-                            #[key(phase.as_str())]
-                            for phase in SetupPhase::ALL {
-                                let idx = phase.index();
-                                let typ = pv.typical_phases_secs[idx].max(1);
-                                let pct = if idx < current_step_idx {
-                                    100.0
-                                } else if idx == current_step_idx {
-                                    ((phase_elapsed as f64 / typ as f64) * 100.0).clamp(5.0, 95.0)
-                                } else {
-                                    0.0
-                                };
-                                let cls = if idx < current_step_idx {
-                                    "prep-step done"
-                                } else if idx == current_step_idx {
-                                    "prep-step now"
-                                } else {
-                                    "prep-step"
-                                };
-                                <div class=(cls)>
-                                    <div class="prep-bar">
-                                        <i style=(format!("width:{pct:.0}%"))></i>
-                                    </div>
-                                    <span>(idx + 1) ". " (phase.label())</span>
-                                </div>
-                            }
-                        </div>
-                    </div>
-                    <div class="m-foot">
+                    <div class="pod-meta">
                         if let Some(port) = local_port {
-                            <span class="muted" style="font-size:13px">
-                                "Will be at "
-                                <span class="mini-copy">(pod_host.clone()) ":" (port)</span>
-                            </span>
+                            let addr = format!("{pod_host}:{port}");
+                            let copied_msg = format!("Copied {pod_host}:{port}");
+                            <button
+                                type="button"
+                                class="addr"
+                                data-copy=(addr)
+                                @click=$(|_e| {
+                                    toast.set(Some(copied_msg.clone()));
+                                })
+                            >
+                                (pod_host.clone()) ":" (port)
+                            </button>
+                        } else {
+                            <b>"cm ssh " (pid.clone())</b>
                         }
-                        let pid_cancel = pid.clone();
-                        <button
-                            type="button"
-                            class="btn soft small"
-                            @click=$(async |_e| {
-                                let msg = stop_machine_proc(pid_cancel.clone()).await;
-                                open_card.set("".to_owned());
-                                toast.set(Some(msg));
-                            })
-                        >
-                            "Cancel"
-                        </button>
-                        let pid_det = pid.clone();
-                        <button
-                            type="button"
-                            class="toggle-det"
-                            aria-expanded=(if is_open { "true" } else { "false" })
-                            @click=$(|_e| {
-                                if is_open {
-                                    open_card.set("".to_owned());
-                                } else {
-                                    open_card.set(pid_det.clone());
-                                }
-                            })
-                        >
-                            "Details "
-                            chevron()
-                        </button>
+                        <span>"Waiting: " <b>(users_label.clone())</b></span>
+                        <span>"Turns off after " (pv.template.idle_minutes) " min idle, once ready"</span>
+                    </div>
+                    <div class="prep-steps">
+                        #[key(phase.as_str())]
+                        for phase in SetupPhase::ALL {
+                            let idx = phase.index();
+                            let typ = pv.typical_phases_secs[idx].max(1);
+                            let pct = if idx < current_step_idx {
+                                100.0
+                            } else if idx == current_step_idx {
+                                ((phase_elapsed as f64 / typ as f64) * 100.0).clamp(5.0, 95.0)
+                            } else {
+                                0.0
+                            };
+                            let cls = if idx < current_step_idx {
+                                "prep-step done"
+                            } else if idx == current_step_idx {
+                                "prep-step now"
+                            } else {
+                                "prep-step"
+                            };
+                            <div class=(cls)>
+                                <div class="track">
+                                    <i style=(format!("width:{pct:.0}%"))></i>
+                                </div>
+                                <span>(idx + 1) ". " (phase.label())</span>
+                            </div>
+                        }
+                    </div>
+                    let eta = if left_mins < 1 {
+                        "almost ready".to_owned()
+                    } else {
+                        format!("~{left_mins} min left")
+                    };
+                    <div class="pod-foot">
+                        <div class="budget">
+                            "Step " (current_step_idx + 1) " of 4: " (current_phase.label()) " · "
+                            <b style="color:var(--accent-2)">(eta)</b>
+                            <span class="pod-rate">
+                                " · " <b>(format!("{:.1} cr", sess.spent_cu))</b> " · " (rate_label.clone())
+                            </span>
+                        </div>
+                        <div class="acts">
+                            let pid_det = pid.clone();
+                            <button
+                                type="button"
+                                class="toggle"
+                                aria-expanded=(if is_open { "true" } else { "false" })
+                                @click=$(|_e| {
+                                    if is_open {
+                                        open_card.set("".to_owned());
+                                    } else {
+                                        open_card.set(pid_det.clone());
+                                    }
+                                })
+                            >
+                                "Details "
+                                chevron()
+                            </button>
+                        </div>
                     </div>
                 }
                 _ => {}
@@ -1576,6 +1445,36 @@ async fn active_pod_card(
                                 </div>
                             </div>
                             <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap">
+                                <div class="acts" style="margin-left:0">
+                                    let pid_ext = pid.clone();
+                                    <button
+                                        type="button"
+                                        class="btn ghost sm"
+                                        @click=$(async |_e| {
+                                            let msg = extend_machine_proc(pid_ext.clone()).await;
+                                            toast.set(Some(msg));
+                                        })
+                                    >
+                                        "Keep +1h"
+                                    </button>
+                                    if !pv.template.user_folders.is_empty() {
+                                        let pid_bk = pid.clone();
+                                        <button
+                                            type="button"
+                                            class="btn ghost sm"
+                                            @click=$(async |_e| {
+                                                let res = backup_now_proc(pid_bk.clone()).await;
+                                                if res.is_ok() {
+                                                    toast.set(Some(res.unwrap()));
+                                                } else {
+                                                    toast.set(Some(res.unwrap_err()));
+                                                }
+                                            })
+                                        >
+                                            "Back up now"
+                                        </button>
+                                    }
+                                </div>
                                 <span>
                                     "From template "
                                     <a class="link" href=(href!(crate::templates::page).query([("id", tid.as_str()), ("edit", "1")]))>
@@ -1646,7 +1545,7 @@ async fn active_pod_card(
                     </div>
                 </div>
             </div>
-        </div>
+        </article>
     })
 }
 
@@ -1699,10 +1598,7 @@ pub async fn start_pod_proc(
 ) -> Result<Result<String, String>> {
     let mgr = context::<Arc<ManagerState>>(cx);
     let gpu = GpuTier::parse(&gpu);
-    match mgr
-        .start_pod(&pod_id, "You", gpu, None, 3600, false)
-        .await
-    {
+    match mgr.start_pod(&pod_id, "You", gpu, None, 3600, false).await {
         Ok(_) => Ok(Ok(format!("Starting pod {pod_id}."))),
         Err(e) => Ok(Err(e.to_string())),
     }
@@ -1724,7 +1620,9 @@ pub async fn stop_machine_proc(cx: &Cx, pod_id: String) -> Result<String> {
         .stop_pod(&pod_id, "Stopped from dashboard", EventKind::You)
         .await
     {
-        Ok(_) => Ok(format!("{pod_id} turned off. Files saved; start it again any time.")),
+        Ok(_) => Ok(format!(
+            "{pod_id} turned off. Files saved; start it again any time."
+        )),
         Err(e) => Ok(format!("Could not stop {pod_id}: {e}")),
     }
 }
@@ -1813,11 +1711,7 @@ fn usage_meters(u: &VmUsage) -> Vec<UsageMeter> {
         out.push(UsageMeter {
             label: "GPU",
             pct: f64::from(util.min(100)),
-            detail: u
-                .gpu_name
-                .trim_start_matches("NVIDIA ")
-                .trim()
-                .to_owned(),
+            detail: u.gpu_name.trim_start_matches("NVIDIA ").trim().to_owned(),
             color: "var(--blue)",
         });
     }
@@ -1878,7 +1772,7 @@ fn gpu_detail(gpu: GpuTier, measurements: &[GpuMeasurement], rates: &[GpuRate]) 
             m.measured_at.with_timezone(&chrono::Local).format("%b %-d")
         ),
         None => format!(
-            "Not measured yet: the manager reads it the first time a pod runs on {}.",
+            "Not measured yet: calibrate it in Settings, or it is read the first time a pod runs on {}.",
             gpu.display_name()
         ),
     };
@@ -1892,7 +1786,9 @@ fn gpu_detail(gpu: GpuTier, measurements: &[GpuMeasurement], rates: &[GpuRate]) 
             .map(|m| gb(m.vram_mb))
             .unwrap_or_else(unknown),
         ram: measured.map(|m| gb(m.ram_mb)).unwrap_or_else(unknown),
-        vcpus: measured.map(|m| m.vcpus.to_string()).unwrap_or_else(unknown),
+        vcpus: measured
+            .map(|m| m.vcpus.to_string())
+            .unwrap_or_else(unknown),
         disk: measured
             .map(|m| format!("{} GB", m.disk_gb))
             .unwrap_or_else(unknown),
@@ -1901,9 +1797,18 @@ fn gpu_detail(gpu: GpuTier, measurements: &[GpuMeasurement], rates: &[GpuRate]) 
             None => unknown(),
         },
         source,
-        note: gpu
-            .lacks_native_bf16()
-            .then(|| "No native bf16: models in bf16 run noticeably slower on this GPU.".to_owned()),
+        note: if gpu.is_tpu() {
+            Some(format!(
+                "TPU with {} GB HBM. The VM probe reads no GPU (nvidia-smi is \
+                 absent), so TPU utilisation is not shown and busy work does \
+                 not count as activity — bridge traffic does.",
+                gpu.hbm_gb().unwrap_or_default()
+            ))
+        } else if gpu.lacks_native_bf16() {
+            Some("No native bf16: models in bf16 run noticeably slower on this GPU.".to_owned())
+        } else {
+            None
+        },
     }
 }
 

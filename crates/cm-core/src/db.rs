@@ -7,8 +7,10 @@ use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::error::Result;
 use crate::models::{
-    DailyTemplateSpend, EventKind, EventRecord, GpuMeasurement, GpuRate, GpuTier, Lease, PodRecord, SessionRecord,
-    SessionState, SetupPhase, SpendingLimits, Template, TemplateSpendSummary, UsageSample, rate_for,
+    DEFAULT_ALLOC_TIMEOUT_SECS, MeasureSource,
+    DailyTemplateSpend, EventKind, EventRecord, GpuMeasurement, GpuRate, GpuTier, Lease, PodRecord,
+    SessionRecord, SessionState, SetupPhase, SpendingLimits, Template, TemplateSpendSummary,
+    UsageSample, rate_for,
 };
 
 #[derive(Clone)]
@@ -145,7 +147,9 @@ impl Database {
                 min_balance_cu REAL NOT NULL,
                 daily_limit_cu REAL NOT NULL,
                 monthly_limit_cu REAL NULL,
-                month_start_day INTEGER NOT NULL DEFAULT 1
+                month_start_day INTEGER NOT NULL DEFAULT 1,
+                alloc_timeout_secs INTEGER NOT NULL DEFAULT 600,
+                calibration_prompt_dismissed INTEGER NOT NULL DEFAULT 0
             );
             INSERT OR IGNORE INTO settings (id, min_balance_cu, daily_limit_cu)
             VALUES (1, 20.0, 15.0);
@@ -164,6 +168,28 @@ impl Database {
                 conn.execute_batch(
                     "ALTER TABLE settings ADD COLUMN month_start_day INTEGER NOT NULL DEFAULT 1;",
                 )?;
+            }
+            if !cols.iter().any(|c| c == "alloc_timeout_secs") {
+                conn.execute_batch(
+                    "ALTER TABLE settings ADD COLUMN alloc_timeout_secs INTEGER NOT NULL DEFAULT 600;",
+                )?;
+            }
+            if !cols.iter().any(|c| c == "calibration_prompt_dismissed") {
+                conn.execute_batch(
+                    "ALTER TABLE settings ADD COLUMN calibration_prompt_dismissed INTEGER NOT NULL DEFAULT 0;",
+                )?;
+            }
+        }
+
+        for table in ["gpu_measurements", "gpu_rates"] {
+            let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+            let cols: Vec<String> = stmt
+                .query_map([], |row| row.get::<_, String>(1))?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            if !cols.iter().any(|c| c == "source") {
+                conn.execute_batch(&format!(
+                    "ALTER TABLE {table} ADD COLUMN source TEXT NOT NULL DEFAULT 'run';"
+                ))?;
             }
         }
 
@@ -578,12 +604,13 @@ impl Database {
         let conn = self.conn.lock().unwrap();
         conn.execute(
             "INSERT INTO gpu_measurements
-               (gpu, gpu_name, vram_mb, ram_mb, vcpus, disk_gb, measured_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+               (gpu, gpu_name, vram_mb, ram_mb, vcpus, disk_gb, measured_at, source)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
              ON CONFLICT(gpu) DO UPDATE SET
                gpu_name = excluded.gpu_name, vram_mb = excluded.vram_mb,
                ram_mb = excluded.ram_mb, vcpus = excluded.vcpus,
-               disk_gb = excluded.disk_gb, measured_at = excluded.measured_at",
+               disk_gb = excluded.disk_gb, measured_at = excluded.measured_at,
+               source = excluded.source",
             params![
                 m.gpu.as_str(),
                 m.gpu_name,
@@ -591,7 +618,8 @@ impl Database {
                 m.ram_mb as i64,
                 m.vcpus as i64,
                 m.disk_gb as i64,
-                m.measured_at.to_rfc3339()
+                m.measured_at.to_rfc3339(),
+                m.source.as_str()
             ],
         )?;
         Ok(())
@@ -600,7 +628,7 @@ impl Database {
     pub fn gpu_measurements(&self) -> Result<Vec<GpuMeasurement>> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
-            "SELECT gpu, gpu_name, vram_mb, ram_mb, vcpus, disk_gb, measured_at
+            "SELECT gpu, gpu_name, vram_mb, ram_mb, vcpus, disk_gb, measured_at, source
              FROM gpu_measurements",
         )?;
         let rows = stmt.query_map([], |r| {
@@ -612,11 +640,12 @@ impl Database {
                 r.get::<_, i64>(4)?,
                 r.get::<_, i64>(5)?,
                 r.get::<_, String>(6)?,
+                r.get::<_, String>(7)?,
             ))
         })?;
         let mut out = Vec::new();
         for row in rows {
-            let (gpu, gpu_name, vram, ram, vcpus, disk, at) = row?;
+            let (gpu, gpu_name, vram, ram, vcpus, disk, at, source) = row?;
             let (Some(gpu), Ok(at)) = (GpuTier::parse(&gpu), DateTime::parse_from_rfc3339(&at))
             else {
                 continue;
@@ -629,36 +658,45 @@ impl Database {
                 vcpus: vcpus.max(0) as u32,
                 disk_gb: disk.max(0) as u64,
                 measured_at: at.with_timezone(&Utc),
+                source: MeasureSource::parse(&source),
             });
         }
         Ok(out)
     }
 
     /// Records Colab's hourly rate for a GPU.
-    pub fn upsert_gpu_rate(&self, gpu: GpuTier, rate_cu_h: f64) -> Result<()> {
+    pub fn upsert_gpu_rate(
+        &self,
+        gpu: GpuTier,
+        rate_cu_h: f64,
+        source: MeasureSource,
+    ) -> Result<()> {
         let conn = self.conn.lock().unwrap();
         conn.execute(
-            "INSERT INTO gpu_rates (gpu, rate_cu_h, measured_at) VALUES (?1, ?2, ?3)
+            "INSERT INTO gpu_rates (gpu, rate_cu_h, measured_at, source) VALUES (?1, ?2, ?3, ?4)
              ON CONFLICT(gpu) DO UPDATE SET
-               rate_cu_h = excluded.rate_cu_h, measured_at = excluded.measured_at",
-            params![gpu.as_str(), rate_cu_h, Utc::now().to_rfc3339()],
+               rate_cu_h = excluded.rate_cu_h, measured_at = excluded.measured_at,
+               source = excluded.source",
+            params![gpu.as_str(), rate_cu_h, Utc::now().to_rfc3339(), source.as_str()],
         )?;
         Ok(())
     }
 
     pub fn gpu_rates(&self) -> Result<Vec<GpuRate>> {
         let conn = self.conn.lock().unwrap();
-        let mut stmt = conn.prepare("SELECT gpu, rate_cu_h, measured_at FROM gpu_rates")?;
+        let mut stmt =
+            conn.prepare("SELECT gpu, rate_cu_h, measured_at, source FROM gpu_rates")?;
         let rows = stmt.query_map([], |r| {
             Ok((
                 r.get::<_, String>(0)?,
                 r.get::<_, f64>(1)?,
                 r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
             ))
         })?;
         let mut out = Vec::new();
         for row in rows {
-            let (gpu, rate_cu_h, at) = row?;
+            let (gpu, rate_cu_h, at, source) = row?;
             let (Some(gpu), Ok(at)) = (GpuTier::parse(&gpu), DateTime::parse_from_rfc3339(&at))
             else {
                 continue;
@@ -667,6 +705,7 @@ impl Database {
                 gpu,
                 rate_cu_h,
                 measured_at: at.with_timezone(&Utc),
+                source: MeasureSource::parse(&source),
             });
         }
         Ok(out)
@@ -750,11 +789,7 @@ impl Database {
         Ok(affected > 0)
     }
 
-    pub fn renew_lease(
-        &self,
-        lease_id: &str,
-        expires_at: DateTime<Utc>,
-    ) -> Result<Option<Lease>> {
+    pub fn renew_lease(&self, lease_id: &str, expires_at: DateTime<Utc>) -> Result<Option<Lease>> {
         let now = Utc::now().to_rfc3339();
         let conn = self.conn.lock().unwrap();
         conn.execute("DELETE FROM leases WHERE expires_at <= ?1", params![now])?;
@@ -891,6 +926,52 @@ impl Database {
                 limits.monthly_limit_cu,
                 i64::from(limits.month_start_day),
             ],
+        )?;
+        Ok(())
+    }
+
+    /// How long `colab new` may wait for Colab to allocate a VM.
+    pub fn alloc_timeout_secs(&self) -> Result<u64> {
+        let conn = self.conn.lock().unwrap();
+        let secs: Option<i64> = conn
+            .query_row(
+                "SELECT alloc_timeout_secs FROM settings WHERE id = 1",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(secs
+            .and_then(|s| u64::try_from(s).ok())
+            .filter(|&s| s > 0)
+            .unwrap_or(DEFAULT_ALLOC_TIMEOUT_SECS))
+    }
+
+    pub fn set_alloc_timeout_secs(&self, secs: u64) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE settings SET alloc_timeout_secs = ?1 WHERE id = 1",
+            params![secs as i64],
+        )?;
+        Ok(())
+    }
+
+    pub fn calibration_prompt_dismissed(&self) -> Result<bool> {
+        let conn = self.conn.lock().unwrap();
+        let v: Option<i64> = conn
+            .query_row(
+                "SELECT calibration_prompt_dismissed FROM settings WHERE id = 1",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(v.unwrap_or(0) != 0)
+    }
+
+    pub fn set_calibration_prompt_dismissed(&self, dismissed: bool) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE settings SET calibration_prompt_dismissed = ?1 WHERE id = 1",
+            params![i64::from(dismissed)],
         )?;
         Ok(())
     }
@@ -1234,9 +1315,7 @@ mod tests {
         };
         db.acquire_lease(&expired_lease).unwrap();
         assert!(
-            db.renew_lease("l-expired", new_exp)
-                .unwrap()
-                .is_none(),
+            db.renew_lease("l-expired", new_exp).unwrap().is_none(),
             "expired lease must return None"
         );
     }
@@ -1252,6 +1331,7 @@ mod tests {
             vcpus: 12,
             disk_gb: 236,
             measured_at: Utc::now(),
+            source: MeasureSource::Run,
         };
         db.upsert_gpu_measurement(&m).unwrap();
         m.vcpus = 8;
@@ -1260,11 +1340,10 @@ mod tests {
         assert_eq!((all.len(), all[0].vcpus), (1, 8));
 
         assert!(db.gpu_rates().unwrap().is_empty());
-        db.upsert_gpu_rate(GpuTier::G4, 2.5).unwrap();
-        db.upsert_gpu_rate(GpuTier::G4, 2.73).unwrap();
+        db.upsert_gpu_rate(GpuTier::G4, 2.5, MeasureSource::Run).unwrap();
+        db.upsert_gpu_rate(GpuTier::G4, 2.73, MeasureSource::Calibration).unwrap();
         let rates = db.gpu_rates().unwrap();
         assert_eq!(rate_for(&rates, GpuTier::G4), Some(2.73));
         assert_eq!(rate_for(&rates, GpuTier::L4), None);
     }
-
 }

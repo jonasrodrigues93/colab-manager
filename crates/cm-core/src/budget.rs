@@ -80,6 +80,16 @@ pub fn current_month_window(now: DateTime<Utc>, start_day: u8) -> (DateTime<Utc>
     )
 }
 
+/// The billing-cycle window immediately before `[start, end)`: same length,
+/// ending where the current cycle begins. Used for period-over-period deltas.
+pub fn prev_month_window(
+    start: DateTime<Utc>,
+    end: DateTime<Utc>,
+) -> (DateTime<Utc>, DateTime<Utc>) {
+    let len = end - start;
+    (start - len, start)
+}
+
 /// Check whether starting a new VM is allowed by global credit limits.
 pub fn check_start_allowed(
     balance_cu: Option<f64>,

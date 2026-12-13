@@ -1,0 +1,31 @@
+id: hardware-smoke-test
+name: Hardware smoke test
+description: No-install probe to test Colab VM creation on every hardware tier (t4, l4, g4, a100, h100, v5e1, v6e1, cpu)
+icon: term
+tint: sage
+hardware:
+- t4
+- l4
+- g4
+- a100
+- h100
+- v5e1
+- v6e1
+- cpu
+high_mem: false
+user_folders: []
+secrets: []
+contract:
+  service: shell
+  local_port: null
+  vm_port: null
+  health: null
+idle_minutes: 10
+budget_per_session: 5.0
+install_timeout_secs: 300
+on_lost: notify
+typical_phases_secs:
+- 10
+- 60
+- 0
+- 5

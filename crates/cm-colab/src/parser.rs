@@ -63,10 +63,14 @@ pub fn parse_usage_output(stdout: &str) -> Result<ColabUsage> {
 /// Extract `eligibleGpus` from `colab --logtostderr usage` stderr, where the
 /// CLI logs the raw ccu-info body, e.g.
 /// `{"currentBalance":359.7, ..., "eligibleGpus":["G4","A100","L4","T4"], ...}`.
-/// Unknown GPU names are skipped. Returns `None` if no body is found.
+/// `eligibleTpus`/`eligibleTPUs` entries, when present, are merged in.
+/// Unknown names are skipped. Returns `None` if no body is found.
 pub fn parse_eligible_gpus(stderr: &str) -> Option<Vec<GpuTier>> {
     for line in stderr.lines() {
-        if !line.contains("\"eligibleGpus\"") {
+        if !line.contains("\"eligibleGpus\"")
+            && !line.contains("\"eligibleTpus\"")
+            && !line.contains("\"eligibleTPUs\"")
+        {
             continue;
         }
         let (Some(start), Some(end)) = (line.find('{'), line.rfind('}')) else {
@@ -75,16 +79,27 @@ pub fn parse_eligible_gpus(stderr: &str) -> Option<Vec<GpuTier>> {
         let Ok(body) = serde_json::from_str::<serde_json::Value>(&line[start..=end]) else {
             continue;
         };
-        let Some(list) = body.get("eligibleGpus").and_then(|v| v.as_array()) else {
-            continue;
-        };
-        return Some(
-            list.iter()
+        let mut out: Vec<GpuTier> = Vec::new();
+        let mut found = false;
+        for key in ["eligibleGpus", "eligibleTpus", "eligibleTPUs"] {
+            let Some(list) = body.get(key).and_then(|v| v.as_array()) else {
+                continue;
+            };
+            found = true;
+            for tier in list
+                .iter()
                 .filter_map(|v| v.as_str())
                 .filter_map(GpuTier::parse)
                 .filter(|g| *g != GpuTier::Cpu)
-                .collect(),
-        );
+            {
+                if !out.contains(&tier) {
+                    out.push(tier);
+                }
+            }
+        }
+        if found {
+            return Some(out);
+        }
     }
     None
 }
@@ -173,5 +188,16 @@ mod tests {
             Some(vec![GpuTier::G4, GpuTier::A100, GpuTier::L4, GpuTier::T4])
         );
         assert_eq!(parse_eligible_gpus("no body here"), None);
+    }
+
+    #[test]
+    fn parses_eligible_tpus_alongside_gpus() {
+        let stderr = "{\"eligibleGpus\":[\"L4\"], \"eligibleTpus\":[\"V6E1\", \"V5E1\", \"X9\"]}\n";
+        assert_eq!(
+            parse_eligible_gpus(stderr),
+            Some(vec![GpuTier::L4, GpuTier::V6E1, GpuTier::V5E1])
+        );
+        let tpu_only = "{\"eligibleTPUs\":[\"V6E1\"]}\n";
+        assert_eq!(parse_eligible_gpus(tpu_only), Some(vec![GpuTier::V6E1]));
     }
 }

@@ -10,16 +10,20 @@ pub enum GpuTier {
     G4,
     A100,
     H100,
+    V5E1,
+    V6E1,
     Cpu,
 }
 
 impl GpuTier {
-    pub const ALL: [GpuTier; 6] = [
+    pub const ALL: [GpuTier; 8] = [
         GpuTier::T4,
         GpuTier::L4,
         GpuTier::G4,
         GpuTier::A100,
         GpuTier::H100,
+        GpuTier::V5E1,
+        GpuTier::V6E1,
         GpuTier::Cpu,
     ];
 
@@ -30,6 +34,8 @@ impl GpuTier {
             GpuTier::G4 => "g4",
             GpuTier::A100 => "a100",
             GpuTier::H100 => "h100",
+            GpuTier::V5E1 => "v5e1",
+            GpuTier::V6E1 => "v6e1",
             GpuTier::Cpu => "cpu",
         }
     }
@@ -41,6 +47,8 @@ impl GpuTier {
             GpuTier::G4 => "G4",
             GpuTier::A100 => "A100",
             GpuTier::H100 => "H100",
+            GpuTier::V5E1 => "TPU v5e-1",
+            GpuTier::V6E1 => "TPU v6e-1",
             GpuTier::Cpu => "CPU",
         }
     }
@@ -52,6 +60,8 @@ impl GpuTier {
             GpuTier::G4 => "Mid GPU",
             GpuTier::A100 => "Strong GPU",
             GpuTier::H100 => "Strongest GPU",
+            GpuTier::V5E1 => "TPU (16 GB HBM)",
+            GpuTier::V6E1 => "TPU (32 GB HBM)",
             GpuTier::Cpu => "No GPU",
         }
     }
@@ -61,7 +71,21 @@ impl GpuTier {
         self == GpuTier::T4
     }
 
-    /// Flag value passed to `colab new --gpu ...`, or `None` for CPU.
+    pub fn is_tpu(self) -> bool {
+        matches!(self, Self::V5E1 | Self::V6E1)
+    }
+
+    /// TPU HBM in GiB, for display / fit warnings. `None` for GPU and CPU
+    /// (GPU memory varies by assignment and is measured on a running VM).
+    pub fn hbm_gb(self) -> Option<u64> {
+        match self {
+            Self::V5E1 => Some(16),
+            Self::V6E1 => Some(32),
+            _ => None,
+        }
+    }
+
+    /// Flag value passed to `colab new --gpu ...`, or `None` for CPU and TPU.
     pub fn colab_gpu_flag(self) -> Option<&'static str> {
         match self {
             GpuTier::T4 => Some("T4"),
@@ -69,7 +93,16 @@ impl GpuTier {
             GpuTier::G4 => Some("G4"),
             GpuTier::A100 => Some("A100"),
             GpuTier::H100 => Some("H100"),
-            GpuTier::Cpu => None,
+            GpuTier::V5E1 | GpuTier::V6E1 | GpuTier::Cpu => None,
+        }
+    }
+
+    /// Flag value passed to `colab new --tpu ...`, or `None` for GPU and CPU.
+    pub fn colab_tpu_flag(self) -> Option<&'static str> {
+        match self {
+            GpuTier::V5E1 => Some("V5E1"),
+            GpuTier::V6E1 => Some("V6E1"),
+            _ => None,
         }
     }
 
@@ -80,6 +113,8 @@ impl GpuTier {
             "g4" => Some(Self::G4),
             "a100" => Some(Self::A100),
             "h100" => Some(Self::H100),
+            "v5e1" | "v5e-1" | "tpu-v5e1" | "tpu_v5e1" => Some(Self::V5E1),
+            "v6e1" | "v6e-1" | "tpu-v6e1" | "tpu_v6e1" => Some(Self::V6E1),
             "cpu" | "none" => Some(Self::Cpu),
             _ => None,
         }
@@ -440,6 +475,12 @@ pub struct EventRecord {
     pub detail: String,
 }
 
+/// Default, minimum and maximum time (seconds) to wait for Colab to allocate
+/// a VM. Busy accelerators (A100, G4) can take several minutes.
+pub const DEFAULT_ALLOC_TIMEOUT_SECS: u64 = 600;
+pub const MIN_ALLOC_TIMEOUT_SECS: u64 = 60;
+pub const MAX_ALLOC_TIMEOUT_SECS: u64 = 3600;
+
 /// Global credit protection limits.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 pub struct SpendingLimits {
@@ -574,6 +615,12 @@ pub struct StatusSnapshot {
     /// Hourly rates measured per GPU; a GPU without one has no known rate.
     #[serde(default)]
     pub gpu_rates: Vec<GpuRate>,
+    /// Hardware calibration progress.
+    #[serde(default)]
+    pub calibration: CalibrationStatus,
+    /// The user closed the first-run calibration prompt.
+    #[serde(default)]
+    pub calibration_prompt_dismissed: bool,
     pub limits: SpendingLimits,
     pub watchdog: WatchdogStatus,
     #[serde(default)]
@@ -591,6 +638,96 @@ pub struct GpuRate {
     pub gpu: GpuTier,
     pub rate_cu_h: f64,
     pub measured_at: DateTime<Utc>,
+    #[serde(default)]
+    pub source: MeasureSource,
+}
+
+/// Where a hardware or rate reading came from.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MeasureSource {
+    /// Read on a pod the user ran.
+    #[default]
+    Run,
+    /// Read by a calibration run (one short VM per type).
+    Calibration,
+}
+
+impl MeasureSource {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            MeasureSource::Run => "run",
+            MeasureSource::Calibration => "calibration",
+        }
+    }
+
+    pub fn parse(s: &str) -> Self {
+        if s == "calibration" {
+            MeasureSource::Calibration
+        } else {
+            MeasureSource::Run
+        }
+    }
+}
+
+/// Progress of one accelerator in a calibration run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CalibStep {
+    Waiting,
+    Allocating,
+    Probing,
+    ReadingRate,
+    Stopping,
+    Done,
+    /// Colab had no capacity (503, rejected or allocation timeout).
+    Unavailable,
+    Failed,
+    /// Not attempted: the run was cancelled or interrupted.
+    Skipped,
+}
+
+impl CalibStep {
+    pub fn is_final(self) -> bool {
+        matches!(
+            self,
+            CalibStep::Done | CalibStep::Unavailable | CalibStep::Failed | CalibStep::Skipped
+        )
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            CalibStep::Waiting => "Waiting",
+            CalibStep::Allocating => "Allocating VM",
+            CalibStep::Probing => "Reading hardware",
+            CalibStep::ReadingRate => "Reading cost",
+            CalibStep::Stopping => "Turning off",
+            CalibStep::Done => "Measured",
+            CalibStep::Unavailable => "Unavailable",
+            CalibStep::Failed => "Failed",
+            CalibStep::Skipped => "Skipped",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CalibItem {
+    pub gpu: GpuTier,
+    pub step: CalibStep,
+    #[serde(default)]
+    pub detail: String,
+}
+
+/// State of the hardware calibration (one short VM per accelerator type).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct CalibrationStatus {
+    pub running: bool,
+    #[serde(default)]
+    pub cancel_requested: bool,
+    #[serde(default)]
+    pub items: Vec<CalibItem>,
+    pub started_at: Option<DateTime<Utc>>,
+    pub finished_at: Option<DateTime<Utc>>,
 }
 
 /// Measured hourly rate of `gpu`, if the manager has seen one.
@@ -665,10 +802,12 @@ pub struct GpuMeasurement {
     pub vcpus: u32,
     pub disk_gb: u64,
     pub measured_at: DateTime<Utc>,
+    #[serde(default)]
+    pub source: MeasureSource,
 }
 
 impl GpuMeasurement {
-    pub fn from_usage(gpu: GpuTier, u: &VmUsage) -> Self {
+    pub fn from_usage(gpu: GpuTier, u: &VmUsage, source: MeasureSource) -> Self {
         GpuMeasurement {
             gpu,
             gpu_name: u.gpu_name.clone(),
@@ -677,6 +816,7 @@ impl GpuMeasurement {
             vcpus: u.vcpus,
             disk_gb: u.disk_total_mb / 1024,
             measured_at: u.sampled_at,
+            source,
         }
     }
 }
@@ -685,6 +825,12 @@ impl GpuMeasurement {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HistorySnapshot {
     pub month_spent_cu: f64,
+    /// Spend in the billing cycle before the current one (delta reference).
+    #[serde(default)]
+    pub prev_month_spent_cu: f64,
+    /// Spend yesterday, local calendar day (delta reference for the day view).
+    #[serde(default)]
+    pub yesterday_spent_cu: f64,
     pub daily_by_template: Vec<DailyTemplateSpend>,
     pub template_summaries: Vec<TemplateSpendSummary>,
     pub usage_samples: Vec<UsageSample>,
@@ -702,10 +848,13 @@ mod tests {
                    disk_used_mb=40000\ndisk_total_mb=241000\n";
         let u = parse_vm_probe(out, now).unwrap();
         assert_eq!(u.gpu_name, "NVIDIA L4");
-        assert_eq!((u.vram_used_mb, u.vram_total_mb, u.gpu_util_pct), (1200, 23034, Some(37)));
+        assert_eq!(
+            (u.vram_used_mb, u.vram_total_mb, u.gpu_util_pct),
+            (1200, 23034, Some(37))
+        );
         assert_eq!(u.cpu_util_pct, Some(12));
         assert_eq!((u.ram_used_mb, u.ram_total_mb, u.vcpus), (4000, 54234, 12));
-        let m = GpuMeasurement::from_usage(GpuTier::L4, &u);
+        let m = GpuMeasurement::from_usage(GpuTier::L4, &u, MeasureSource::Run);
         assert_eq!((m.vram_mb, m.ram_mb, m.disk_gb), (23034, 54234, 235));
         // Missing system fields: no reading.
         assert!(parse_vm_probe("gpu_name=NVIDIA L4\n", now).is_none());
@@ -716,6 +865,29 @@ mod tests {
         )
         .unwrap();
         assert_eq!((cpu.vram_total_mb, cpu.gpu_util_pct), (0, None));
+    }
+
+    #[test]
+    fn tpu_tiers_parse_serialize_and_map_to_colab_flags() {
+        for (input, tier, flag) in [
+            ("v5e1", GpuTier::V5E1, "V5E1"),
+            ("V5E-1", GpuTier::V5E1, "V5E1"),
+            ("v6e1", GpuTier::V6E1, "V6E1"),
+            ("tpu-v6e1", GpuTier::V6E1, "V6E1"),
+        ] {
+            assert_eq!(GpuTier::parse(input), Some(tier), "parse {input}");
+            assert_eq!(tier.colab_tpu_flag(), Some(flag));
+            assert_eq!(tier.colab_gpu_flag(), None);
+            assert!(tier.is_tpu());
+            // serde rename_all="lowercase" round-trips through as_str.
+            let json = serde_json::to_string(&tier).unwrap();
+            assert_eq!(json, format!("\"{}\"", tier.as_str()));
+            assert_eq!(serde_json::from_str::<GpuTier>(&json).unwrap(), tier);
+        }
+        assert_eq!(GpuTier::V5E1.hbm_gb(), Some(16));
+        assert_eq!(GpuTier::V6E1.hbm_gb(), Some(32));
+        assert_eq!(GpuTier::L4.hbm_gb(), None);
+        assert_eq!(GpuTier::parse("v6e4"), None);
     }
 
     use super::*;

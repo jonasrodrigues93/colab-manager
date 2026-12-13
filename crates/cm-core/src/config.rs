@@ -83,7 +83,8 @@ impl AppPaths {
     /// SSH control socket of a session's tunnel. Colab allows one SSH
     /// connection per runtime, so `cm ssh` multiplexes over the tunnel's.
     pub fn ssh_control_path(&self, colab_session_name: &str) -> PathBuf {
-        self.session_ssh_dir(colab_session_name).join("control.sock")
+        self.session_ssh_dir(colab_session_name)
+            .join("control.sock")
     }
 
     /// Create a fresh key pair for a session (ed25519, no passphrase, mode
