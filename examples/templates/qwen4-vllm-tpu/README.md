@@ -40,6 +40,14 @@ or loads the table into HBM, startup fails/OOMs immediately in
   (`vllm-torchtpu[extra-quant]`) with an unverified TPU dequant path;
   NVFP4 checkpoints are NVIDIA-only. Neither is defaulted.
 
+**Python 3.12 is required.** `vllm-torchtpu` publishes CPython 3.12 wheels
+only (its `-core` package requires `>=3.12,<3.13`); on any other interpreter
+pip falls back to building the sdist and fails with the opaque
+"Getting requirements to build wheel did not run successfully" — the exact
+failure this template first hit in Colab, hidden by `pip -q`. `install.sh`
+now logs all versions, selects or apt-installs `python3.12`, installs into
+`/content/venv`, and `start.sh` serves from that venv.
+
 Defaults that assume the tight HBM budget: `--max-model-len 32768`,
 `--max-num-seqs 1`, FP8 KV cache. Override with `QWEN4_MAX_MODEL_LEN`,
 `QWEN4_MAX_NUM_SEQS`, and `QWEN4_EXTRA_ARGS` (see `start.sh`).

@@ -51,8 +51,15 @@ fn shipped_qwen4_vllm_tpu_example_loads_and_validates() {
     // verify the downloaded repo really is 4-bit before serving.
     assert!(install.contains("Tech2wild/Qwen4-35B-A3B-W4A16-FP8PLE"));
     assert!(install.contains("quantization_config"));
+    // Regression guard for the observed install failure: torchtpu wheels
+    // are cp312-only, so install must select Python 3.12 (never a bare
+    // system pip) and must not hide pip output behind -q again.
+    assert!(install.contains("python3.12"));
+    assert!(!install.contains("pip install -q"));
+    assert!(install.contains("/content/venv"));
     let start = read_script(&templates_dir, "qwen4-vllm-tpu", ScriptKind::Start)
         .unwrap()
         .unwrap();
     assert!(start.contains("--engram-config.disk_offload true"));
+    assert!(start.contains("/content/venv/bin/python"));
 }

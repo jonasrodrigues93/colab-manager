@@ -55,10 +55,54 @@ echo "warning: $MODEL_REPO — expect ~24 GiB core weights on the accelerator" >
 echo "with the 20.5 GB PLE table disk-offloaded (start.sh default). That fits" >&2
 echo "a v6e-1 (32 GB HBM) only; a v5e-1 (16 GB) will OOM." >&2
 
+# Environment report first: the previous failure was an opaque pip build
+# error with `-q` hiding every version involved. Never suppress pip again.
+echo "== versions =="
+python3 --version || true
+python3 -m pip --version || true
+uname -m || true
+ldd --version 2>/dev/null | head -n 1 || true
+
+# vllm-torchtpu publishes wheels ONLY for CPython 3.12 (every release so
+# far: cp312 manylinux; vllm-torchtpu-core requires >=3.12,<3.13). On any
+# other interpreter pip falls back to the sdist and dies building it
+# ("Getting requirements to build wheel did not run successfully"), which
+# is exactly the failure this template hit on a non-3.12 Colab image.
+# Select (or apt-install) a 3.12 interpreter and build /content/venv with
+# it; start.sh serves from that venv.
+PY312=""
+for cand in python3.12 python3; do
+  command -v "$cand" >/dev/null 2>&1 || continue
+  ver="$("$cand" -c 'import sys; print(f"{sys.version_info.major}.{sys.version_info.minor}")' 2>/dev/null || true)"
+  if [ "$ver" = "3.12" ]; then PY312="$cand"; break; fi
+done
+if [ -z "$PY312" ] && command -v apt-get >/dev/null 2>&1; then
+  echo "no Python 3.12 found; trying apt-get install python3.12 python3.12-venv"
+  DEBIAN_FRONTEND=noninteractive apt-get update -qq || true
+  DEBIAN_FRONTEND=noninteractive apt-get install -y -qq python3.12 python3.12-venv || true
+  command -v python3.12 >/dev/null 2>&1 && PY312=python3.12
+fi
+if [ -z "$PY312" ]; then
+  echo "error: vllm-torchtpu needs CPython 3.12 (cp312 wheels only; core requires <3.13)" >&2
+  echo "but this VM only provides: $(python3 --version 2>&1). Install python3.12-venv on the image or use a 3.12 runtime." >&2
+  exit 1
+fi
+echo "using $PY312 ($("$PY312" --version 2>&1)) for /content/venv"
+
+VENV=/content/venv
+rm -rf "$VENV"
+if ! "$PY312" -m venv "$VENV"; then
+  DEBIAN_FRONTEND=noninteractive apt-get update -qq || true
+  DEBIAN_FRONTEND=noninteractive apt-get install -y -qq python3.12-venv python3-venv || true
+  "$PY312" -m venv "$VENV"
+fi
+PY="$VENV/bin/python"
+
 # vLLM TPU backend. Fail fast if the package is unavailable for this
 # Python/platform instead of falling back to a backend that cannot use the TPU.
-pip install -q -U vllm-torchtpu "huggingface_hub[cli]" hf_xet
-python3 - <<'PY'
+# No -q: a silent pip is how the last failure hid its own cause.
+"$PY" -m pip install -U vllm-torchtpu "huggingface_hub[cli]" hf_xet
+"$PY" - <<'PY'
 import importlib.metadata as md
 
 version = md.version("vllm-torchtpu")  # raises PackageNotFoundError if missing
@@ -69,11 +113,13 @@ print(f"vllm {vllm.__version__}")
 PY
 
 # Model download (fresh VM on every start; nothing persists).
-hf download "$MODEL_REPO" --local-dir "$MODEL_DIR"
+HF_BIN="$VENV/bin/hf"
+[ -x "$HF_BIN" ] || HF_BIN=hf
+"$HF_BIN" download "$MODEL_REPO" --local-dir "$MODEL_DIR"
 
 # Fail fast if the downloaded checkpoint is not actually INT4-quantized:
 # an FP8/BF16 repo here would OOM later with a far less clear error.
-python3 - "$MODEL_DIR/config.json" <<'PY'
+"$PY" - "$MODEL_DIR/config.json" <<'PY'
 import json, sys
 
 cfg = json.load(open(sys.argv[1]))
