@@ -58,7 +58,7 @@ shows, posted to `/api/v1/auth/complete` (the same flow as `cm login`).
 | `~/.config/colab-manager/` | Config dir (`CM_CONFIG_DIR`): `templates/<id>/` and the managed Google ADC file `colab-adc.json` (mode `0600`). |
 | `~/.local/share/colab-manager/` | Data dir (`CM_DATA_DIR`): `state.db` (SQLite), `logs/`, `userdata/<pod>/` backups, `ssh/<session>/` per-session key pairs, `colab-managerd.pid`, `colab-managerd.log`. |
 | `~/.config/colab-cli/sessions.json` | Session list written by `google-colab-cli` (`COLAB_CLI_SESSIONS_FILE` overrides). The daemon reads it for endpoints and runtime proxy info. |
-| OS keyring, service `colab-manager` | Template secret values (`cm secret set`). |
+| OS keyring, service `colab-manager` | Template secret values (`cm secret set`); in `state.db`, unencrypted, with `CM_SECRETS_BACKEND=sqlite` (the Docker default). |
 
 The SQLite database holds everything the UI and history show: templates are on
 disk, but sessions, pods, per-phase setup timings, spend samples, usage samples,

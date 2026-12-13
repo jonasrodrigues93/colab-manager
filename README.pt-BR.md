@@ -55,8 +55,8 @@ desliga quando você sai, e todo reinício começa com o disco vazio.
 - 🏠 **Roda onde você quiser.** Na sua estação de trabalho, ou em Docker num
   servidor doméstico / NAS, com dashboard e pods disponíveis para toda a rede.
 - 🔐 **Privado por padrão.** Tudo fica na sua máquina: estado em SQLite,
-  credenciais num arquivo `0600`, segredos no keyring do sistema, mascarados em
-  todos os logs.
+  credenciais num arquivo `0600`, segredos no keyring do sistema (ou no banco
+  local, no Docker), mascarados em todos os logs.
 
 ## Feito para
 

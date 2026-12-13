@@ -32,7 +32,8 @@ Google Colab API (via google-colab-cli)
 Starting a pod runs four recorded phases — **allocation → install → restore →
 health check** — then the service is live on a fixed local port. Stopping backs
 up the template's user folders and destroys the VM. Everything (sessions, spend,
-history, leases) is stored locally in SQLite; secrets live in your OS keyring.
+history, leases) is stored locally in SQLite; secrets live in your OS keyring
+(or in SQLite with `CM_SECRETS_BACKEND=sqlite`, the Docker default).
 
 Full details: [PROJECT.md](PROJECT.md) (architecture),
 [TEMPLATES.md](TEMPLATES.md) (template authoring),
@@ -86,7 +87,8 @@ To build the image yourself: `docker build -t colab-manager .`.
 > Neither the dashboard nor the pod ports have authentication. Publish them
 > only on a trusted network, bind them to one interface
 > (`-p 192.168.1.10:3840:3840`), or put them behind a reverse proxy / VPN.
-> Template secrets need an OS keyring, which the container does not have yet.
+> Template secrets are kept unencrypted in `state.db` on the `/data` volume
+> (`CM_SECRETS_BACKEND=sqlite`): protect that volume like a password file.
 
 ### From source (workstation)
 
@@ -96,7 +98,8 @@ Requirements:
 - **Rust** — the toolchain is pinned by `rust-toolchain.toml` (edition 2024).
 - **`google-colab-cli`** (the official Colab CLI) providing a `colab` binary on
   `PATH` or at `~/.local/bin/colab`. Override with `COLAB_BIN`.
-- An **OS keyring** (Secret Service) if you want to use template secrets.
+- An **OS keyring** (Secret Service) for template secrets, or set
+  `CM_SECRETS_BACKEND=sqlite` to keep them in the local database instead.
 
 ```bash
 cargo build --release --workspace
@@ -164,7 +167,7 @@ model, the VM shuts down. You pay only for what you use.
 | `cm pull <pod> <remote> [local]` | Download artifacts before the VM dies |
 | `cm backup` / `cm attach` | Manual user-folder backup / supervised foreground use |
 | `cm lease list\|acquire\|release` | Leases that keep a VM from idling out |
-| `cm secret set\|list\|delete` | OS-keyring secrets injected into VM scripts |
+| `cm secret set\|list\|delete` | Secrets (OS keyring or SQLite) injected into VM scripts |
 | `cm limits show\|set` | Minimum balance, daily/monthly caps, billing day |
 | `cm usage [--refresh]` | Balance, rate, forecast |
 | `cm skill` | Print the bundled agent guide |
@@ -231,8 +234,10 @@ The binaries also run directly on a machine without a desktop (needs `ssh`,
   exactly what you publish with `-p` / `ports:`.
 - Google credentials are an *authorized-user* ADC file with mode `0600`, written
   outside the repository; `cm logout` removes it.
-- Template secrets never touch YAML, SQLite or logs: they live in the OS keyring
-  and are injected into VM scripts as environment variables
+- Template secrets never touch YAML or logs. They live in the OS keyring by
+  default; with `CM_SECRETS_BACKEND=sqlite` (the Docker default, for hosts
+  without a keyring) they are stored unencrypted in `state.db`, so that file
+  and its volume must stay private. Either way they are injected into VM scripts as environment variables
   (`/content/cm/secrets.env`, mode `0600`), and are redacted (`***`) from every
   log line and error message.
 - Caveat worth knowing: a Colab VM is a **shared Google-hosted machine**. Anything

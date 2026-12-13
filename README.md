@@ -53,8 +53,8 @@ down when you walk away, and every restart begins from a blank disk.
 - 🏠 **Runs where you want.** On your workstation, or in Docker on a home
   server / NAS, with the dashboard and pods available to your whole network.
 - 🔐 **Private by design.** Everything stays on your machine: SQLite state,
-  credentials in a `0600` file, secrets in your OS keyring, redacted from every
-  log.
+  credentials in a `0600` file, secrets in your OS keyring (or the local
+  database in Docker), redacted from every log.
 
 ## Made for
 

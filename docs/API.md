@@ -74,8 +74,9 @@ will not idle-shutdown.
 
 ## Secrets
 
-Values are stored in the OS keyring (service `colab-manager`), never in the DB,
-YAML or logs. `PUT` also records which templates may use the secret.
+Values are stored in the OS keyring (service `colab-manager`), or in the
+database when the daemon runs with `CM_SECRETS_BACKEND=sqlite`; never in YAML
+or logs. `PUT` also records which templates may use the secret.
 
 | Method & path | Description |
 |---|---|
