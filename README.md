@@ -37,7 +37,7 @@ down when you walk away, and every restart begins from a blank disk.
 
 - 🚀 **Pods in one click.** Reusable templates (hardware + `install.sh` +
   `start.sh`) become named pods you start, stop and redeploy at will — pick the
-  GPU (T4, L4, A100, H100, TPU…) per start,.
+  GPU (T4, L4, A100, H100, TPU…) each time you start.
 - 🔌 **Local-feeling services.** Every pod is bridged to a fixed port over SSH,
   so ComfyUI or an OpenAI-compatible endpoint works like it runs on
   your own machine.
