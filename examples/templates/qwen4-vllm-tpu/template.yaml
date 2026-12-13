@@ -18,6 +18,7 @@ contract:
 idle_minutes: 15
 budget_per_session: 40.0
 install_timeout_secs: 5400
+health_timeout_secs: 1800
 on_lost: notify
 typical_phases_secs:
 - 10

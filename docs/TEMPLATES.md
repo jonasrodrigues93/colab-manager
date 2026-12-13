@@ -52,6 +52,7 @@ contract:
 idle_minutes: 15            # auto-stop after this much inactivity
 budget_per_session: 20      # max credits this pod may spend before being stopped
 install_timeout_secs: 3600  # upper bound for install.sh (60..=7200)
+health_timeout_secs: 600  # how long to wait for `health` after start.sh (30..=7200)
 on_lost: notify             # notify | recreate — what to do if Colab kills the VM
 typical_phases_secs: [10, 60, 0, 10]  # UI hints for allocation/install/restore/health
 ```

@@ -1218,10 +1218,15 @@ impl ManagerState {
                 && let Some(ref health_path) = template.contract.health
             {
                 self.append_log(&pod_id, format!("waiting for health check {health_path}"));
+                let timeout = Duration::from_secs(template.health_timeout_secs);
+                let deadline = tokio::time::Instant::now() + timeout;
                 let mut healthy = false;
-                for _ in 0..60 {
+                loop {
                     if check_http_health(local_port, health_path).await {
                         healthy = true;
+                        break;
+                    }
+                    if tokio::time::Instant::now() >= deadline {
                         break;
                     }
                     tokio::time::sleep(Duration::from_secs(2)).await;
@@ -1230,7 +1235,10 @@ impl ManagerState {
                     self.fail_session(
                         &mut session,
                         &template,
-                        format!("health check {health_path} did not pass in time"),
+                        format!(
+                            "health check {health_path} did not pass within {}s (health_timeout_secs)",
+                            template.health_timeout_secs
+                        ),
                     )
                     .await;
                     return;

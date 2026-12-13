@@ -201,6 +201,7 @@ mod tests {
             idle_minutes: 10,
             budget_per_session: 50.0,
             install_timeout_secs: 1800,
+            health_timeout_secs: 600,
             on_lost: crate::models::OnLost::Notify,
             typical_phases_secs: [10, 60, 0, 10],
         };

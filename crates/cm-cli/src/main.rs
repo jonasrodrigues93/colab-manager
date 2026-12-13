@@ -218,6 +218,9 @@ enum TemplateAction {
         /// Install script timeout in seconds (60..=7200)
         #[arg(long, default_value_t = 1800)]
         install_timeout: u64,
+        /// Seconds to wait for the health check after start.sh (30..=7200)
+        #[arg(long, default_value_t = 600)]
+        health_timeout: u64,
         /// Action when Colab terminates the session externally (notify or recreate)
         #[arg(long, default_value = "notify")]
         on_lost: String,
@@ -259,6 +262,9 @@ enum TemplateAction {
         budget: Option<f64>,
         #[arg(long)]
         install_timeout: Option<u64>,
+        /// Seconds to wait for the health check after start.sh (30..=7200)
+        #[arg(long)]
+        health_timeout: Option<u64>,
         /// Action when Colab terminates the session externally (notify or recreate)
         #[arg(long)]
         on_lost: Option<String>,
@@ -914,6 +920,7 @@ async fn run(cli: Cli) -> Result<u8, CliFailure> {
                 idle_minutes,
                 budget,
                 install_timeout,
+                health_timeout,
                 on_lost,
                 install_file,
                 start_file,
@@ -968,6 +975,7 @@ async fn run(cli: Cli) -> Result<u8, CliFailure> {
                         idle_minutes,
                         budget_per_session: budget,
                         install_timeout_secs: install_timeout,
+                        health_timeout_secs: health_timeout,
                         on_lost: on_lost_val,
                         typical_phases_secs: [10, 60, 0, 10],
                     }
@@ -1030,6 +1038,7 @@ async fn run(cli: Cli) -> Result<u8, CliFailure> {
                 idle_minutes,
                 budget,
                 install_timeout,
+                health_timeout,
                 on_lost,
                 install_file,
                 start_file,
@@ -1096,6 +1105,9 @@ async fn run(cli: Cli) -> Result<u8, CliFailure> {
                 }
                 if let Some(v) = install_timeout {
                     tpl.install_timeout_secs = v;
+                }
+                if let Some(v) = health_timeout {
+                    tpl.health_timeout_secs = v;
                 }
                 if let Some(v) = on_lost {
                     tpl.on_lost = OnLost::parse(&v).ok_or_else(|| {

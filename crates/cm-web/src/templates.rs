@@ -225,6 +225,7 @@ impl TemplateDraft {
             idle_minutes,
             budget_per_session: cap,
             install_timeout_secs,
+            health_timeout_secs: base.health_timeout_secs,
             on_lost,
             typical_phases_secs: base.typical_phases_secs,
         })
@@ -474,6 +475,7 @@ pub async fn page(cx: &Cx) -> Result<impl View> {
             idle_minutes: 10,
             budget_per_session: 5.0,
             install_timeout_secs: 1800,
+            health_timeout_secs: 600,
             on_lost: OnLost::Notify,
             typical_phases_secs: [10, 60, 0, 10],
         };
@@ -1669,6 +1671,7 @@ async fn yaml_preview(
             idle_minutes: 10,
             budget_per_session: 5.0,
             install_timeout_secs: 1800,
+            health_timeout_secs: 600,
             on_lost: OnLost::Notify,
             typical_phases_secs: [10, 60, 0, 10],
         }
@@ -1869,6 +1872,7 @@ pub async fn create_template_proc(cx: &Cx, draft: TemplateDraft) -> Result<Resul
         idle_minutes: 10,
         budget_per_session: 5.0,
         install_timeout_secs: 1800,
+        health_timeout_secs: 600,
         on_lost: OnLost::Notify,
         typical_phases_secs: [10, 60, 0, 10],
     };

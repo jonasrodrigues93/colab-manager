@@ -206,6 +206,9 @@ pub struct Template {
     pub budget_per_session: f64,
     #[serde(default = "default_install_timeout")]
     pub install_timeout_secs: u64,
+    /// How long to poll `contract.health` after start.sh before failing.
+    #[serde(default = "default_health_timeout")]
+    pub health_timeout_secs: u64,
     #[serde(default)]
     pub on_lost: OnLost,
     #[serde(default = "default_typical_phases")]
@@ -222,6 +225,10 @@ fn default_tint() -> String {
 
 fn default_install_timeout() -> u64 {
     1800
+}
+
+fn default_health_timeout() -> u64 {
+    600
 }
 
 fn default_typical_phases() -> [u64; 4] {

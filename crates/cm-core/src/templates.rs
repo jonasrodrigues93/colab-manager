@@ -141,6 +141,12 @@ pub fn validate_template(template: &Template) -> Result<()> {
             template.install_timeout_secs
         )));
     }
+    if !(30..=7200).contains(&template.health_timeout_secs) {
+        return Err(CmError::Validation(format!(
+            "health_timeout_secs ({}) must be between 30 and 7200",
+            template.health_timeout_secs
+        )));
+    }
     validate_user_folders(&template.user_folders)?;
     for secret in &template.secrets {
         validate_secret_name(secret)?;
@@ -406,6 +412,10 @@ pub fn render_template_yaml_lines(template: &Template) -> Vec<(String, Option<St
             "install_timeout_secs".into(),
             Some(template.install_timeout_secs.to_string()),
         ),
+        (
+            "health_timeout_secs".into(),
+            Some(template.health_timeout_secs.to_string()),
+        ),
         ("on_lost".into(), Some(template.on_lost.as_str().to_owned())),
     ]
 }
@@ -440,6 +450,7 @@ pub fn ensure_default_templates(templates_dir: &Path) -> Result<()> {
                 idle_minutes: 10,
                 budget_per_session: 20.0,
                 install_timeout_secs: 1800,
+                health_timeout_secs: 600,
                 on_lost: OnLost::Notify,
                 typical_phases_secs: [8, 120, 90, 15],
             },
@@ -466,6 +477,7 @@ pub fn ensure_default_templates(templates_dir: &Path) -> Result<()> {
                 idle_minutes: 15,
                 budget_per_session: 40.0,
                 install_timeout_secs: 1800,
+                health_timeout_secs: 600,
                 on_lost: OnLost::Notify,
                 typical_phases_secs: [20, 120, 210, 15],
             },
@@ -492,6 +504,7 @@ pub fn ensure_default_templates(templates_dir: &Path) -> Result<()> {
                 idle_minutes: 10,
                 budget_per_session: 2.0,
                 install_timeout_secs: 1800,
+                health_timeout_secs: 600,
                 on_lost: OnLost::Notify,
                 typical_phases_secs: [8, 30, 0, 5],
             },
@@ -553,6 +566,7 @@ mod tests {
             idle_minutes: 10,
             budget_per_session: 5.0,
             install_timeout_secs: 1800,
+            health_timeout_secs: 600,
             on_lost: OnLost::Notify,
             typical_phases_secs: [10, 60, 0, 10],
         }
