@@ -7,8 +7,8 @@ use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::error::Result;
 use crate::models::{
-    DailyTemplateSpend, EventKind, EventRecord, GpuTier, Lease, PodRecord, SessionRecord,
-    SessionState, SetupPhase, SpendingLimits, Template, TemplateSpendSummary, UsageSample,
+    DailyTemplateSpend, EventKind, EventRecord, GpuMeasurement, GpuRate, GpuTier, Lease, PodRecord, SessionRecord,
+    SessionState, SetupPhase, SpendingLimits, Template, TemplateSpendSummary, UsageSample, rate_for,
 };
 
 #[derive(Clone)]
@@ -123,6 +123,22 @@ impl Database {
             );
             CREATE INDEX IF NOT EXISTS idx_events_ts
                 ON events(ts DESC);
+
+            CREATE TABLE IF NOT EXISTS gpu_measurements (
+                gpu TEXT PRIMARY KEY,
+                gpu_name TEXT NOT NULL,
+                vram_mb INTEGER NOT NULL,
+                ram_mb INTEGER NOT NULL,
+                vcpus INTEGER NOT NULL,
+                disk_gb INTEGER NOT NULL,
+                measured_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS gpu_rates (
+                gpu TEXT PRIMARY KEY,
+                rate_cu_h REAL NOT NULL,
+                measured_at TEXT NOT NULL
+            );
 
             CREATE TABLE IF NOT EXISTS settings (
                 id INTEGER PRIMARY KEY CHECK (id = 1),
@@ -557,6 +573,105 @@ impl Database {
         Ok(())
     }
 
+    /// Stores the hardware measured on a VM with this GPU.
+    pub fn upsert_gpu_measurement(&self, m: &GpuMeasurement) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO gpu_measurements
+               (gpu, gpu_name, vram_mb, ram_mb, vcpus, disk_gb, measured_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT(gpu) DO UPDATE SET
+               gpu_name = excluded.gpu_name, vram_mb = excluded.vram_mb,
+               ram_mb = excluded.ram_mb, vcpus = excluded.vcpus,
+               disk_gb = excluded.disk_gb, measured_at = excluded.measured_at",
+            params![
+                m.gpu.as_str(),
+                m.gpu_name,
+                m.vram_mb as i64,
+                m.ram_mb as i64,
+                m.vcpus as i64,
+                m.disk_gb as i64,
+                m.measured_at.to_rfc3339()
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn gpu_measurements(&self) -> Result<Vec<GpuMeasurement>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT gpu, gpu_name, vram_mb, ram_mb, vcpus, disk_gb, measured_at
+             FROM gpu_measurements",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, i64>(2)?,
+                r.get::<_, i64>(3)?,
+                r.get::<_, i64>(4)?,
+                r.get::<_, i64>(5)?,
+                r.get::<_, String>(6)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (gpu, gpu_name, vram, ram, vcpus, disk, at) = row?;
+            let (Some(gpu), Ok(at)) = (GpuTier::parse(&gpu), DateTime::parse_from_rfc3339(&at))
+            else {
+                continue;
+            };
+            out.push(GpuMeasurement {
+                gpu,
+                gpu_name,
+                vram_mb: vram.max(0) as u64,
+                ram_mb: ram.max(0) as u64,
+                vcpus: vcpus.max(0) as u32,
+                disk_gb: disk.max(0) as u64,
+                measured_at: at.with_timezone(&Utc),
+            });
+        }
+        Ok(out)
+    }
+
+    /// Records Colab's hourly rate for a GPU.
+    pub fn upsert_gpu_rate(&self, gpu: GpuTier, rate_cu_h: f64) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO gpu_rates (gpu, rate_cu_h, measured_at) VALUES (?1, ?2, ?3)
+             ON CONFLICT(gpu) DO UPDATE SET
+               rate_cu_h = excluded.rate_cu_h, measured_at = excluded.measured_at",
+            params![gpu.as_str(), rate_cu_h, Utc::now().to_rfc3339()],
+        )?;
+        Ok(())
+    }
+
+    pub fn gpu_rates(&self) -> Result<Vec<GpuRate>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare("SELECT gpu, rate_cu_h, measured_at FROM gpu_rates")?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, f64>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (gpu, rate_cu_h, at) = row?;
+            let (Some(gpu), Ok(at)) = (GpuTier::parse(&gpu), DateTime::parse_from_rfc3339(&at))
+            else {
+                continue;
+            };
+            out.push(GpuRate {
+                gpu,
+                rate_cu_h,
+                measured_at: at.with_timezone(&Utc),
+            });
+        }
+        Ok(out)
+    }
+
     pub fn latest_usage_sample(&self) -> Result<Option<UsageSample>> {
         let conn = self.conn.lock().unwrap();
         conn.query_row(
@@ -844,6 +959,7 @@ impl Database {
         start: DateTime<Utc>,
         end: DateTime<Utc>,
     ) -> Result<Vec<TemplateSpendSummary>> {
+        let rates = self.gpu_rates()?;
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare("SELECT template_id, started_at, spent_cu FROM sessions")?;
         let rows = stmt.query_map([], |row| {
@@ -875,7 +991,7 @@ impl Database {
                     tint: t.tint.clone(),
                     sessions_count,
                     spent_cu,
-                    rate_cu_h: t.primary_hardware().rate_cu_per_hour(),
+                    rate_cu_h: rate_for(&rates, t.primary_hardware()),
                 }
             })
             .collect();
@@ -1124,4 +1240,31 @@ mod tests {
             "expired lease must return None"
         );
     }
+
+    #[test]
+    fn gpu_measurements_and_rates_upsert() {
+        let db = Database::open_in_memory().unwrap();
+        let mut m = GpuMeasurement {
+            gpu: GpuTier::L4,
+            gpu_name: "NVIDIA L4".into(),
+            vram_mb: 23034,
+            ram_mb: 54234,
+            vcpus: 12,
+            disk_gb: 236,
+            measured_at: Utc::now(),
+        };
+        db.upsert_gpu_measurement(&m).unwrap();
+        m.vcpus = 8;
+        db.upsert_gpu_measurement(&m).unwrap();
+        let all = db.gpu_measurements().unwrap();
+        assert_eq!((all.len(), all[0].vcpus), (1, 8));
+
+        assert!(db.gpu_rates().unwrap().is_empty());
+        db.upsert_gpu_rate(GpuTier::G4, 2.5).unwrap();
+        db.upsert_gpu_rate(GpuTier::G4, 2.73).unwrap();
+        let rates = db.gpu_rates().unwrap();
+        assert_eq!(rate_for(&rates, GpuTier::G4), Some(2.73));
+        assert_eq!(rate_for(&rates, GpuTier::L4), None);
+    }
+
 }

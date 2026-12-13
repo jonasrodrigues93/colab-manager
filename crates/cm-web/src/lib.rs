@@ -27,6 +27,17 @@ use crate::ui_home::home_page;
 
 const STYLES_CSS: &str = include_str!("styles.css");
 
+/// Changes whenever the stylesheet does, so browsers drop their cached copy.
+fn styles_version() -> &'static str {
+    static VERSION: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    VERSION.get_or_init(|| {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        STYLES_CSS.hash(&mut h);
+        format!("{:x}", h.finish() & 0xffff_ffff)
+    })
+}
+
 /// Ensure the `assets/` bundle exists beside the executable, then load it.
 pub fn ensure_asset_bundle() -> std::io::Result<AssetBundle> {
     let exe = std::env::current_exe()?;
@@ -118,7 +129,7 @@ async fn root_layout(cx: &Cx, slot: Slot<'_>) -> Result<impl View> {
                     href="https://fonts.googleapis.com/css2?family=Figtree:wght@400..700&display=swap"
                     rel="stylesheet"
                 >
-                <link rel="stylesheet" href="/app.css?v=4">
+                <link rel="stylesheet" href=(format!("/app.css?v={}", styles_version()))>
                 <script defer="" src=(href!(app_js))></script>
                 topcoat::runtime::script()
             </head>

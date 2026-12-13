@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use chrono::{Duration, Utc};
-use cm_core::budget::{format_duration_secs, format_rate};
+use cm_core::budget::{format_duration_secs, format_rate, rate_text};
 use cm_core::{EventKind, Template};
 use topcoat::Result;
 use topcoat::context::{Cx, context};
@@ -182,8 +182,7 @@ pub async fn page(cx: &Cx) -> Result<impl View> {
                                             <small>
                                                 (row.sessions_count)
                                                 " sessions, "
-                                                (format_rate(row.rate_cu_h))
-                                                " credits/h"
+                                                (rate_text(row.rate_cu_h, "credits/h"))
                                             </small>
                                             <div class="share-bar">
                                                 <span style=(format!("width:{pct:.1}%;background:{fill_color}"))></span>

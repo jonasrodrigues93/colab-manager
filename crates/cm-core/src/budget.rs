@@ -1,7 +1,7 @@
 use chrono::{DateTime, Datelike, NaiveDate, TimeZone, Utc};
 
 use crate::error::{CmError, Result};
-use crate::models::{GpuTier, SessionRecord, SpendingLimits, Template};
+use crate::models::{SessionRecord, SpendingLimits, Template};
 
 /// Compute forecast hours remaining at the given hourly burn rate.
 pub fn forecast_hours(balance_cu: f64, live_rate_cu_h: f64) -> Option<f64> {
@@ -11,6 +11,14 @@ pub fn forecast_hours(balance_cu: f64, live_rate_cu_h: f64) -> Option<f64> {
         Some(0.0)
     } else {
         None
+    }
+}
+
+/// A rate with its unit, or a note that it has not been measured yet.
+pub fn rate_text(rate: Option<f64>, unit: &str) -> String {
+    match rate {
+        Some(r) => format!("{} {unit}", format_rate(r)),
+        None => "cost not measured yet".to_owned(),
     }
 }
 
@@ -103,12 +111,12 @@ pub fn check_start_allowed(
     Ok(())
 }
 
-/// Estimate session cost delta over `elapsed_secs` at `gpu` rate.
-pub fn accrue_cost(gpu: GpuTier, elapsed_secs: f64) -> f64 {
-    if elapsed_secs <= 0.0 {
+/// Session cost over `elapsed_secs` at `rate_cu_h`.
+pub fn accrue_cost(rate_cu_h: f64, elapsed_secs: f64) -> f64 {
+    if elapsed_secs <= 0.0 || rate_cu_h <= 0.0 {
         return 0.0;
     }
-    gpu.rate_cu_per_hour() * (elapsed_secs / 3600.0)
+    rate_cu_h * (elapsed_secs / 3600.0)
 }
 
 /// Check if an active session exceeded its per-session cap, daily cap, or monthly cap.
@@ -144,7 +152,7 @@ pub fn session_budget_exceeded(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::models::{ServiceContract, ServiceKind, SessionState};
+    use crate::models::{GpuTier, ServiceContract, ServiceKind, SessionState};
 
     #[test]
     fn budget_guard_blocks_low_balance_daily_and_monthly_limit() {

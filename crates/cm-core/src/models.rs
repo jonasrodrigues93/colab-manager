@@ -56,16 +56,9 @@ impl GpuTier {
         }
     }
 
-    /// Estimated Colab compute units per hour.
-    pub fn rate_cu_per_hour(self) -> f64 {
-        match self {
-            GpuTier::T4 => 1.8,
-            GpuTier::L4 => 4.8,
-            GpuTier::G4 => 4.8,
-            GpuTier::A100 => 11.8,
-            GpuTier::H100 => 18.0,
-            GpuTier::Cpu => 0.08,
-        }
+    /// GPUs without native bfloat16: bf16 models run noticeably slower.
+    pub fn lacks_native_bf16(self) -> bool {
+        self == GpuTier::T4
     }
 
     /// Flag value passed to `colab new --gpu ...`, or `None` for CPU.
@@ -487,7 +480,8 @@ pub struct TemplateSpendSummary {
     pub tint: String,
     pub sessions_count: u64,
     pub spent_cu: f64,
-    pub rate_cu_h: f64,
+    /// Measured rate of the template's first GPU, if known.
+    pub rate_cu_h: Option<f64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -501,6 +495,13 @@ pub struct WatchdogStatus {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PodView {
     pub pod: PodRecord,
+    /// Latest resource reading of the running VM.
+    #[serde(default)]
+    pub usage: Option<VmUsage>,
+    /// Hourly rate of the running session: measured for its GPU, else
+    /// Colab's live rate shared among running VMs. `None` when unknown.
+    #[serde(default)]
+    pub rate_cu_h: Option<f64>,
     pub template: Template,
     pub active_session: Option<SessionRecord>,
     pub leases: Vec<Lease>,
@@ -567,6 +568,12 @@ pub struct StatusSnapshot {
     /// `None` when unknown. CPU is always allowed and never listed.
     #[serde(default)]
     pub eligible_gpus: Option<Vec<GpuTier>>,
+    /// Hardware measured on past sessions, one entry per GPU.
+    #[serde(default)]
+    pub gpu_measurements: Vec<GpuMeasurement>,
+    /// Hourly rates measured per GPU; a GPU without one has no known rate.
+    #[serde(default)]
+    pub gpu_rates: Vec<GpuRate>,
     pub limits: SpendingLimits,
     pub watchdog: WatchdogStatus,
     #[serde(default)]
@@ -576,6 +583,102 @@ pub struct StatusSnapshot {
     pub secrets_count: usize,
     #[serde(default)]
     pub missing_secrets: Vec<String>,
+}
+
+/// Colab's hourly rate for a GPU, read while it was the only VM running.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GpuRate {
+    pub gpu: GpuTier,
+    pub rate_cu_h: f64,
+    pub measured_at: DateTime<Utc>,
+}
+
+/// Measured hourly rate of `gpu`, if the manager has seen one.
+pub fn rate_for(rates: &[GpuRate], gpu: GpuTier) -> Option<f64> {
+    rates.iter().find(|r| r.gpu == gpu).map(|r| r.rate_cu_h)
+}
+
+/// One reading of a VM's resources (see the VM probe in the manager).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct VmUsage {
+    pub gpu_name: String,
+    pub vram_used_mb: u64,
+    pub vram_total_mb: u64,
+    pub gpu_util_pct: Option<u32>,
+    pub cpu_util_pct: Option<u32>,
+    pub ram_used_mb: u64,
+    pub ram_total_mb: u64,
+    pub vcpus: u32,
+    pub disk_used_mb: u64,
+    pub disk_total_mb: u64,
+    pub sampled_at: DateTime<Utc>,
+}
+
+/// Parses the `key=value` output of the VM probe. GPU fields stay empty on
+/// VMs without `nvidia-smi`; RAM, CPU and disk are required.
+pub fn parse_vm_probe(output: &str, now: DateTime<Utc>) -> Option<VmUsage> {
+    let mut gpu_name = String::new();
+    let (mut vram_used, mut vram_total, mut util, mut cpu) = (0u64, 0u64, None, None);
+    let (mut ram_used, mut ram_total, mut vcpus, mut disk_used, mut disk_total) =
+        (None, None, None, None, None);
+    for line in output.lines() {
+        let Some((k, v)) = line.trim().split_once('=') else {
+            continue;
+        };
+        let v = v.trim();
+        match k {
+            "gpu_name" => gpu_name = v.to_owned(),
+            "vram_used_mb" => vram_used = v.parse().unwrap_or(0),
+            "vram_total_mb" => vram_total = v.parse().unwrap_or(0),
+            "gpu_util" => util = v.parse().ok(),
+            "cpu_util" => cpu = v.parse().ok(),
+            "ram_used_mb" => ram_used = v.parse().ok(),
+            "ram_total_mb" => ram_total = v.parse().ok(),
+            "vcpus" => vcpus = v.parse().ok(),
+            "disk_used_mb" => disk_used = v.parse().ok(),
+            "disk_total_mb" => disk_total = v.parse().ok(),
+            _ => {}
+        }
+    }
+    Some(VmUsage {
+        gpu_name,
+        vram_used_mb: vram_used,
+        vram_total_mb: vram_total,
+        gpu_util_pct: util,
+        cpu_util_pct: cpu,
+        ram_used_mb: ram_used?,
+        ram_total_mb: ram_total?,
+        vcpus: vcpus?,
+        disk_used_mb: disk_used?,
+        disk_total_mb: disk_total?,
+        sampled_at: now,
+    })
+}
+
+/// Hardware of a Colab VM with a given GPU, measured on a real session.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GpuMeasurement {
+    pub gpu: GpuTier,
+    pub gpu_name: String,
+    pub vram_mb: u64,
+    pub ram_mb: u64,
+    pub vcpus: u32,
+    pub disk_gb: u64,
+    pub measured_at: DateTime<Utc>,
+}
+
+impl GpuMeasurement {
+    pub fn from_usage(gpu: GpuTier, u: &VmUsage) -> Self {
+        GpuMeasurement {
+            gpu,
+            gpu_name: u.gpu_name.clone(),
+            vram_mb: u.vram_total_mb,
+            ram_mb: u.ram_total_mb,
+            vcpus: u.vcpus,
+            disk_gb: u.disk_total_mb / 1024,
+            measured_at: u.sampled_at,
+        }
+    }
 }
 
 /// History payload for the History page and `/api/v1/history`.
@@ -591,6 +694,30 @@ pub struct HistorySnapshot {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn parses_vm_probe_output() {
+        let now = Utc::now();
+        let out = "gpu_name=NVIDIA L4\nvram_used_mb=1200\nvram_total_mb=23034\ngpu_util=37\ncpu_util=12\n\
+                   ram_used_mb=4000\nram_total_mb=54234\nvcpus=12\n\
+                   disk_used_mb=40000\ndisk_total_mb=241000\n";
+        let u = parse_vm_probe(out, now).unwrap();
+        assert_eq!(u.gpu_name, "NVIDIA L4");
+        assert_eq!((u.vram_used_mb, u.vram_total_mb, u.gpu_util_pct), (1200, 23034, Some(37)));
+        assert_eq!(u.cpu_util_pct, Some(12));
+        assert_eq!((u.ram_used_mb, u.ram_total_mb, u.vcpus), (4000, 54234, 12));
+        let m = GpuMeasurement::from_usage(GpuTier::L4, &u);
+        assert_eq!((m.vram_mb, m.ram_mb, m.disk_gb), (23034, 54234, 235));
+        // Missing system fields: no reading.
+        assert!(parse_vm_probe("gpu_name=NVIDIA L4\n", now).is_none());
+        // No nvidia-smi output still records the machine.
+        let cpu = parse_vm_probe(
+            "ram_used_mb=1\nram_total_mb=12000\nvcpus=2\ndisk_used_mb=1\ndisk_total_mb=100000",
+            now,
+        )
+        .unwrap();
+        assert_eq!((cpu.vram_total_mb, cpu.gpu_util_pct), (0, None));
+    }
+
     use super::*;
 
     #[test]

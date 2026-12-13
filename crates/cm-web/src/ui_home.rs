@@ -2,9 +2,9 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use chrono::Utc;
-use cm_core::budget::{check_start_allowed, format_duration_secs, format_rate};
+use cm_core::budget::{check_start_allowed, format_duration_secs, format_rate, rate_text};
 use cm_core::templates::gpu_is_eligible;
-use cm_core::{EventKind, GpuTier, PodView, SessionState, SetupPhase, Template, validate_pod_id};
+use cm_core::{EventKind, GpuMeasurement, GpuRate, GpuTier, VmUsage, rate_for, PodView, SessionState, SetupPhase, Template, validate_pod_id};
 use topcoat::Result;
 use topcoat::context::{Cx, context};
 use topcoat::router::href;
@@ -247,6 +247,9 @@ async fn home_live(
                 .find(|(g, ok)| *ok && g.as_str() == preferred_gpu_str)
                 .or_else(|| gpu_choices.iter().find(|(_, ok)| *ok))
                 .map(|(g, _)| *g);
+            let gpu_measurements = snap.gpu_measurements.clone();
+            let gpu_rates = snap.gpu_rates.clone();
+            let chosen_detail = chosen_gpu.map(|g| gpu_detail(g, &gpu_measurements, &gpu_rates));
 
             let effective_pod_name = if cur_modal.name_touched {
                 cur_modal
@@ -440,7 +443,7 @@ async fn home_live(
                                                     " "
                                                     <span class="muted">"(" (sess.gpu.display_name()) ")"</span>
                                                 </span>
-                                                <b>(format_rate(sess.gpu.rate_cu_per_hour())) "/h"</b>
+                                                <b>(rate_text(pv.rate_cu_h, "cr/h"))</b>
                                             </div>
                                         }
                                     }
@@ -649,7 +652,7 @@ async fn home_live(
                                                         "Start again"
                                                     </button>
                                                     <span class="muted" style="font-size:12.5px">
-                                                        "~" (ready_m) " min · " (format_rate(pref_gpu.rate_cu_per_hour())) " cr/h"
+                                                        "~" (ready_m) " min · " (rate_text(rate_for(&gpu_rates, pref_gpu), "cr/h"))
                                                     </span>
                                                     <button
                                                         type="button"
@@ -849,7 +852,7 @@ async fn home_live(
                                                     <b>(g.display_name())</b>
                                                     <small>
                                                         if ok {
-                                                            (format_rate(g.rate_cu_per_hour())) " cr/h"
+                                                            (rate_text(rate_for(&gpu_rates, g), "cr/h"))
                                                         } else {
                                                             "Not on your plan"
                                                         }
@@ -858,6 +861,40 @@ async fn home_live(
                                             </label>
                                         }
                                     </div>
+                                    if let Some(ref d) = chosen_detail {
+                                        <div class="gpu-spec">
+                                            <div class="m-strip">
+                                                <div class="m-kv">
+                                                    <span>"GPU"</span>
+                                                    <strong title=(d.chip.clone())>(d.chip.clone())</strong>
+                                                </div>
+                                                <div class="m-kv">
+                                                    <span>"GPU memory"</span>
+                                                    <strong>(d.vram.clone())</strong>
+                                                </div>
+                                                <div class="m-kv">
+                                                    <span>"Cost"</span>
+                                                    <strong>(d.rate.clone())</strong>
+                                                </div>
+                                                <div class="m-kv">
+                                                    <span>"RAM"</span>
+                                                    <strong>(d.ram.clone())</strong>
+                                                </div>
+                                                <div class="m-kv">
+                                                    <span>"CPUs"</span>
+                                                    <strong>(d.vcpus.clone())</strong>
+                                                </div>
+                                                <div class="m-kv">
+                                                    <span>"Disk"</span>
+                                                    <strong>(d.disk.clone())</strong>
+                                                </div>
+                                            </div>
+                                            <p class="hint">(d.source.clone())</p>
+                                            if let Some(ref note) = d.note {
+                                                <p class="hint bad">(note.clone())</p>
+                                            }
+                                        </div>
+                                    }
                                 }
 
                                 if !is_restart_mode && picked_tpl.is_some() {
@@ -886,7 +923,7 @@ async fn home_live(
                                         if let Some(ref err) = pod_name_err {
                                             <p class="hint bad">(err.clone())</p>
                                         } else if let Some(port) = preview_port {
-                                            <p class="hint">"Reachable at localhost:" (port) " once ready."</p>
+                                            <p class="hint">"Reachable at " (args_pod_host.clone()) ":" (port) " once ready."</p>
                                         } else {
                                             <p class="hint">"Open a shell with cm ssh " (effective_pod_name.clone()) "."</p>
                                         }
@@ -908,7 +945,8 @@ async fn home_live(
                                         </div>
                                     }
                                     (Some(tpl), Ok(())) => {
-                                        let r = chosen_gpu.map(|g| g.rate_cu_per_hour()).unwrap_or(0.0);
+                                        let chosen_rate = chosen_gpu.and_then(|g| rate_for(&gpu_rates, g));
+                                        let r = chosen_rate.unwrap_or(0.0);
                                         let total_rate = snap.live_rate_cu_h + r;
                                         let ready_min = tpl.typical_ready_minutes();
                                         let est_cls = if modal_missing_secrets.is_empty() {
@@ -917,11 +955,18 @@ async fn home_live(
                                             "estimate caution"
                                         };
                                         <div class=(est_cls)>
-                                            "Costs "
-                                            <b>(format_rate(r)) " credits/hour"</b>
-                                            " and is usually ready in "
+                                            if chosen_rate.is_some() {
+                                                "Costs "
+                                                <b>(format_rate(r)) " credits/hour"</b>
+                                                " and is usually"
+                                            } else {
+                                                "Cost not measured yet for this GPU; it is usually"
+                                            }
+                                            " ready in "
                                             <b>"~" (ready_min) " min"</b>
-                                            if let Some(bal) = snap.balance_cu {
+                                            if let Some(bal) = snap.balance_cu
+                                                && chosen_rate.is_some()
+                                            {
                                                 let hours = if total_rate > 0.0 { bal / total_rate } else { 0.0 };
                                                 ". With it on, your credits last "
                                                 if hours >= 48.0 {
@@ -1255,8 +1300,11 @@ async fn active_pod_card(
 
     let cap = pv.template.budget_per_session.max(1.0);
     let cap_pct = ((sess.spent_cu / cap) * 100.0).clamp(0.0, 100.0);
-    let rate_cu_h = sess.gpu.rate_cu_per_hour().max(0.01);
-    let cap_rem_secs = (((cap - sess.spent_cu).max(0.0) / rate_cu_h) * 3600.0).round() as i64;
+    let cap_rem_secs = pv
+        .rate_cu_h
+        .filter(|r| *r > 0.0)
+        .map(|r| (((cap - sess.spent_cu).max(0.0) / r) * 3600.0).round() as i64);
+    let rate_label = rate_text(pv.rate_cu_h, "cr/h");
     let backup_summary = if pv.template.user_folders.is_empty() {
         "No user folders configured".to_owned()
     } else {
@@ -1306,7 +1354,7 @@ async fn active_pod_card(
                 </div>
                 <div class="m-cost">
                     <b>(format!("{:.1}", sess.spent_cu)) " cr"</b>
-                    <small>(format_rate(sess.gpu.rate_cu_per_hour())) " cr/h"</small>
+                    <small>(rate_label.clone())</small>
                 </div>
             </div>
 
@@ -1343,6 +1391,22 @@ async fn active_pod_card(
                             <strong>(rule_label)</strong>
                         </div>
                     </div>
+                    if let Some(ref u) = pv.usage {
+                        let as_of = u.sampled_at.with_timezone(&chrono::Local).format("%H:%M").to_string();
+                        <div class="meters" title=(format!("Read from the VM at {as_of}; updates every minute."))>
+                            #[key(m.label)]
+                            for m in usage_meters(u) {
+                                <div class="meter">
+                                    <span class="meter-label">(m.label)</span>
+                                    <b class="meter-pct">(format!("{:.0}", m.pct)) <small>"%"</small></b>
+                                    <div class="meter-bar">
+                                        <i style=(format!("width:{:.1}%;background:{}", m.pct.max(1.5), m.color))></i>
+                                    </div>
+                                    <span class="meter-sub">(m.detail.clone())</span>
+                                </div>
+                            }
+                        </div>
+                    }
                     <div class="m-foot">
                         if let Some(port) = local_port
                             && pv.template.contract.service.as_str() == "comfyui"
@@ -1502,7 +1566,9 @@ async fn active_pod_card(
                                     <div class="track" style="margin:6px 0 4px;background:#fff">
                                         <span style=(format!("width:{cap_pct:.1}%;background:var(--warm)"))></span>
                                     </div>
-                                    <b>"~" (format_duration_secs(cap_rem_secs)) " remaining before cap"</b>
+                                    if let Some(secs) = cap_rem_secs {
+                                        <b>"~" (format_duration_secs(secs)) " remaining before cap"</b>
+                                    }
                                 </div>
                                 <div class="det-box">
                                     <span>"Saved files on this computer"</span>
@@ -1538,7 +1604,7 @@ async fn active_pod_card(
                                     <div>
                                         "Running on "
                                         <b>(sess.gpu.display_name())</b>
-                                        " (" (format_rate(sess.gpu.rate_cu_per_hour())) " credits/h)"
+                                        " (" (rate_label.clone()) ")"
                                         if let (Some(lp), Some(vp)) = (local_port, pv.template.contract.vm_port) {
                                             " · Bridged " <b>"localhost:" (lp) " → vm:" (vp)</b>
                                         }
@@ -1713,6 +1779,134 @@ pub async fn logout_proc(cx: &Cx) -> Result<String> {
 
 /// The template's supported GPUs, each paired with whether the Colab account
 /// can allocate it (unknown eligibility counts as available).
+/// One resource meter of a running pod: a percentage, a bar and the
+/// absolute figures underneath.
+struct UsageMeter {
+    label: &'static str,
+    pct: f64,
+    detail: String,
+    color: &'static str,
+}
+
+/// Meters in a fixed order: compute first (GPU, CPU), then memory, then disk.
+fn usage_meters(u: &VmUsage) -> Vec<UsageMeter> {
+    let gb = |mb: u64| mb as f64 / 1024.0;
+    let pct = |used: u64, total: u64| {
+        if total == 0 {
+            0.0
+        } else {
+            (used as f64 / total as f64 * 100.0).clamp(0.0, 100.0)
+        }
+    };
+    // Loads are not warnings when high; capacity turns warm, then red.
+    let capacity = |p: f64| {
+        if p >= 90.0 {
+            "var(--red)"
+        } else if p >= 75.0 {
+            "var(--warm)"
+        } else {
+            "var(--sage)"
+        }
+    };
+    let mut out = Vec::new();
+    if let Some(util) = u.gpu_util_pct {
+        out.push(UsageMeter {
+            label: "GPU",
+            pct: f64::from(util.min(100)),
+            detail: u
+                .gpu_name
+                .trim_start_matches("NVIDIA ")
+                .trim()
+                .to_owned(),
+            color: "var(--blue)",
+        });
+    }
+    if u.vram_total_mb > 0 {
+        let p = pct(u.vram_used_mb, u.vram_total_mb);
+        out.push(UsageMeter {
+            label: "VRAM",
+            pct: p,
+            detail: format!("{:.1} / {:.0} GB", gb(u.vram_used_mb), gb(u.vram_total_mb)),
+            color: capacity(p),
+        });
+    }
+    if let Some(cpu) = u.cpu_util_pct {
+        out.push(UsageMeter {
+            label: "CPU",
+            pct: f64::from(cpu.min(100)),
+            detail: format!("{} vCPUs", u.vcpus),
+            color: "var(--blue)",
+        });
+    }
+    let p = pct(u.ram_used_mb, u.ram_total_mb);
+    out.push(UsageMeter {
+        label: "RAM",
+        pct: p,
+        detail: format!("{:.1} / {:.0} GB", gb(u.ram_used_mb), gb(u.ram_total_mb)),
+        color: capacity(p),
+    });
+    let p = pct(u.disk_used_mb, u.disk_total_mb);
+    out.push(UsageMeter {
+        label: "Disk",
+        pct: p,
+        detail: format!("{:.0} / {:.0} GB", gb(u.disk_used_mb), gb(u.disk_total_mb)),
+        color: capacity(p),
+    });
+    out
+}
+
+/// What the start dialog shows about the selected GPU.
+struct GpuDetail {
+    chip: String,
+    vram: String,
+    ram: String,
+    vcpus: String,
+    disk: String,
+    rate: String,
+    source: String,
+    note: Option<String>,
+}
+
+fn gpu_detail(gpu: GpuTier, measurements: &[GpuMeasurement], rates: &[GpuRate]) -> GpuDetail {
+    let measured = measurements.iter().find(|m| m.gpu == gpu);
+    let unknown = || "—".to_owned();
+    let gb = |mb: u64| format!("{:.0} GB", mb as f64 / 1024.0);
+    let source = match measured {
+        Some(m) => format!(
+            "Measured on a {} VM on {}.",
+            gpu.display_name(),
+            m.measured_at.with_timezone(&chrono::Local).format("%b %-d")
+        ),
+        None => format!(
+            "Not measured yet: the manager reads it the first time a pod runs on {}.",
+            gpu.display_name()
+        ),
+    };
+    GpuDetail {
+        chip: measured
+            .map(|m| m.gpu_name.clone())
+            .filter(|n| !n.is_empty())
+            .unwrap_or_else(|| gpu.display_name().to_owned()),
+        vram: measured
+            .filter(|m| m.vram_mb > 0)
+            .map(|m| gb(m.vram_mb))
+            .unwrap_or_else(unknown),
+        ram: measured.map(|m| gb(m.ram_mb)).unwrap_or_else(unknown),
+        vcpus: measured.map(|m| m.vcpus.to_string()).unwrap_or_else(unknown),
+        disk: measured
+            .map(|m| format!("{} GB", m.disk_gb))
+            .unwrap_or_else(unknown),
+        rate: match rate_for(rates, gpu) {
+            Some(r) => format!("{} cr/h", format_rate(r)),
+            None => unknown(),
+        },
+        source,
+        note: gpu
+            .lacks_native_bf16()
+            .then(|| "No native bf16: models in bf16 run noticeably slower on this GPU.".to_owned()),
+    }
+}
+
 fn gpu_options(template: &Template, eligible: Option<&[GpuTier]>) -> Vec<(GpuTier, bool)> {
     template
         .hardware

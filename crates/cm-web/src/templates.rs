@@ -2,12 +2,13 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use chrono::Utc;
-use cm_core::budget::{format_duration_secs, format_rate};
+use cm_core::budget::{format_duration_secs, rate_text};
 use cm_core::templates::{
     ScriptKind, gpu_is_eligible, render_template_yaml_lines, validate_template_id,
     validate_user_folders,
 };
 use cm_core::{
+    rate_for,
     GpuTier, OnLost, PodView, ServiceContract, ServiceKind, SessionState, SetupPhase, Template,
 };
 use topcoat::Result;
@@ -352,7 +353,7 @@ pub async fn page(cx: &Cx) -> Result<impl View> {
                                 <div class="prof-stats">
                                     <div class="prof-stat">
                                         <span>"GPUs & cost"</span>
-                                        <b>(hw_chain) " · " (format_rate(first_gpu.rate_cu_per_hour())) " cr/h"</b>
+                                        <b>(hw_chain) " · " (rate_text(rate_for(&snap.gpu_rates, first_gpu), "cr/h"))</b>
                                     </div>
                                     <div class="prof-stat">
                                         <span>"Typical startup"</span>
@@ -1332,7 +1333,7 @@ async fn editor_facts(cx: &Cx, ready_min: u64, draft: TemplateDraft) -> Result<i
         .split(',')
         .find_map(GpuTier::parse)
         .unwrap_or(GpuTier::Cpu);
-    let rate = first_gpu.rate_cu_per_hour().max(0.01);
+    let rate = measured_rate(cx, first_gpu);
     let cap = draft.cap_str.trim().parse::<f64>().unwrap_or(1.0).max(1.0);
     let idle = draft
         .idle_str
@@ -1340,14 +1341,14 @@ async fn editor_facts(cx: &Cx, ready_min: u64, draft: TemplateDraft) -> Result<i
         .parse::<f64>()
         .unwrap_or(10.0)
         .max(1.0);
-    let max_secs = ((cap / rate) * 3600.0).round() as i64;
-    let worst_idle = rate * idle / 60.0;
+    let max_secs = rate.map(|r| ((cap / r) * 3600.0).round() as i64);
+    let worst_idle = rate.map(|r| r * idle / 60.0);
 
     Ok(view! {
         <div class="facts2">
             <div class="fact">
                 <span>"Cost"</span>
-                <b>(format_rate(first_gpu.rate_cu_per_hour())) " cr/h"</b>
+                <b>(rate_text(rate, "cr/h"))</b>
             </div>
             <div class="fact">
                 <span>"Ready in"</span>
@@ -1355,11 +1356,11 @@ async fn editor_facts(cx: &Cx, ready_min: u64, draft: TemplateDraft) -> Result<i
             </div>
             <div class="fact">
                 <span>"Max session"</span>
-                <b>(format_duration_secs(max_secs))</b>
+                <b>(max_secs.map(format_duration_secs).unwrap_or_else(|| "—".to_owned()))</b>
             </div>
             <div class="fact">
                 <span>"Worst idle"</span>
-                <b>(format!("{worst_idle:.2} cr"))</b>
+                <b>(worst_idle.map(|w| format!("{w:.2} cr")).unwrap_or_else(|| "—".to_owned()))</b>
             </div>
         </div>
     })
@@ -1374,7 +1375,8 @@ async fn hardware_picker(
 ) -> Result<impl View> {
     let picked: Vec<GpuTier> = hardware_csv.split(',').filter_map(GpuTier::parse).collect();
     let first = picked.first().copied().unwrap_or(GpuTier::Cpu);
-    let hours_200 = (200.0 / first.rate_cu_per_hour()).round() as i64;
+    let rates = context::<Arc<ManagerState>>(cx).db.gpu_rates().unwrap_or_default();
+    let hours_200 = rate_for(&rates, first).map(|r| (200.0 / r).round() as i64);
 
     Ok(view! {
         <div class="power">
@@ -1424,19 +1426,21 @@ async fn hardware_picker(
                         })
                     >
                     <b>(tier.friendly_label())</b>
-                    <span>(tier.display_name()) " · " (format_rate(tier.rate_cu_per_hour())) " credits/h"</span>
+                    <span>(tier.display_name()) " · " (rate_text(rate_for(&rates, tier), "credits/h"))</span>
                 </label>
             }
         </div>
-        <p class="f hint" style="margin-top:10px">
-            "With "
-            (first.display_name())
-            " ("
-            (first.friendly_label().to_lowercase())
-            "), 200 monthly credits cover about "
-            (hours_200)
-            " hours."
-        </p>
+        if let Some(hours_200) = hours_200 {
+            <p class="f hint" style="margin-top:10px">
+                "With "
+                (first.display_name())
+                " ("
+                (first.friendly_label().to_lowercase())
+                "), 200 monthly credits cover about "
+                (hours_200)
+                " hours."
+            </p>
+        }
     })
 }
 
@@ -1625,6 +1629,12 @@ async fn cap_stepper(
     })
 }
 
+/// Measured hourly rate of `gpu`, if the manager has seen one.
+fn measured_rate(cx: &Cx, gpu: GpuTier) -> Option<f64> {
+    let rates = context::<Arc<ManagerState>>(cx).db.gpu_rates().unwrap_or_default();
+    rate_for(&rates, gpu)
+}
+
 #[shard]
 async fn cap_hint(cx: &Cx, draft: TemplateDraft) -> Result<impl View> {
     let first = draft
@@ -1633,11 +1643,13 @@ async fn cap_hint(cx: &Cx, draft: TemplateDraft) -> Result<impl View> {
         .find_map(GpuTier::parse)
         .unwrap_or(GpuTier::Cpu);
     let cap = draft.cap_str.trim().parse::<f64>().unwrap_or(1.0).max(1.0);
-    let secs = ((cap / first.rate_cu_per_hour()) * 3600.0).round() as i64;
+    let secs = measured_rate(cx, first).map(|r| ((cap / r) * 3600.0).round() as i64);
     Ok(view! {
-        <p class="hint">
-            "That's about " (format_duration_secs(secs)) " on " (first.display_name()) "."
-        </p>
+        if let Some(secs) = secs {
+            <p class="hint">
+                "That's about " (format_duration_secs(secs)) " on " (first.display_name()) "."
+            </p>
+        }
     })
 }
 

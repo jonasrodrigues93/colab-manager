@@ -11,6 +11,7 @@ use cm_core::budget::{
     accrue_cost, check_start_allowed, current_month_window, forecast_hours, format_duration_secs,
     session_budget_exceeded,
 };
+use cm_core::models::{GpuMeasurement, VmUsage, parse_vm_probe, rate_for};
 use cm_core::secrets::{
     SecretInfo, delete_secret, format_secrets_env, get_secret, list_missing_secrets, list_secrets,
     redact, redact_credentials, set_secret,
@@ -30,6 +31,30 @@ use tracing::{error, info, warn};
 const WATCHDOG_TIMEOUT_SECS: u64 = 300;
 const WATCHDOG_CHECK_SECS: u64 = 15;
 const KEEPALIVE_INTERVAL_SECS: u64 = 60;
+/// Prints the VM's resources as `key=value` lines (see `parse_vm_probe`).
+/// GPU load is the highest of several samples over ~4 s, so short gaps
+/// between steps of a job do not read as idle; CPU load is the average
+/// over the same window, from `/proc/stat`.
+const VM_PROBE_SCRIPT: &str = r#"cpu_ticks() { awk '/^cpu / {t=0; for (i=2; i<=NF; i++) t+=$i; print t, $5+$6}' /proc/stat; }
+read t1 i1 <<< "$(cpu_ticks)"
+nvidia-smi --query-gpu=name,memory.used,memory.total --format=csv,noheader,nounits 2>/dev/null | head -1 | awk -F', ' '{print "gpu_name=" $1; print "vram_used_mb=" $2; print "vram_total_mb=" $3}'
+g=""
+for n in 1 2 3 4 5; do
+  u=$(nvidia-smi --query-gpu=utilization.gpu --format=csv,noheader,nounits 2>/dev/null | head -1 | tr -dc '0-9')
+  if [ -n "$u" ] && { [ -z "$g" ] || [ "$u" -gt "$g" ]; }; then g=$u; fi
+  sleep 0.8
+done
+[ -n "$g" ] && echo "gpu_util=$g"
+read t2 i2 <<< "$(cpu_ticks)"
+dt=$((t2 - t1)); [ "$dt" -gt 0 ] && echo "cpu_util=$(( 100 * (dt - (i2 - i1)) / dt ))"
+awk '/^MemTotal:/ {t=$2} /^MemAvailable:/ {a=$2} END {print "ram_total_mb=" int(t/1024); print "ram_used_mb=" int((t-a)/1024)}' /proc/meminfo
+echo "vcpus=$(nproc)"
+df -BM --output=used,size /content | tail -1 | tr -d 'M' | awk '{print "disk_used_mb=" $1; print "disk_total_mb=" $2}'
+"#;
+/// GPU load (%) at or above which a running job counts as use of the pod.
+const GPU_BUSY_PCT: u32 = 10;
+/// How often running VMs are probed for the usage bars.
+const VM_PROBE_INTERVAL_SECS: u64 = 60;
 /// Attempts to reopen a ready pod's tunnel after a daemon restart.
 const REATTACH_ATTEMPTS: u32 = 5;
 const USAGE_SAMPLE_INTERVAL_SECS: u64 = 180;
@@ -92,6 +117,8 @@ pub struct ManagerState {
     logs: Mutex<HashMap<String, LogChannel>>,
     backup_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     failed_keepalives: Mutex<HashSet<String>>,
+    /// Latest resource reading per session id.
+    vm_usage: Mutex<HashMap<String, VmUsage>>,
     watchdog: Mutex<WatchdogStatus>,
     auth_status: Mutex<AuthStatus>,
     pending_login: Mutex<Option<PendingOAuthLogin>>,
@@ -135,6 +162,7 @@ impl ManagerState {
                 detail: None,
             }),
             pending_login: Mutex::new(None),
+            vm_usage: Mutex::new(HashMap::new()),
             last_usage_error: Mutex::new(None),
             eligible_gpus: Mutex::new(None),
             last_tick: Mutex::new(Utc::now()),
@@ -489,11 +517,9 @@ impl ManagerState {
         let missing_sec =
             list_missing_secrets(&self.paths.config_dir, &templates).unwrap_or_default();
 
-        let live_rate_cu_h: f64 = active_sessions
-            .iter()
-            .filter(|s| s.state != SessionState::Stopping)
-            .map(|s| s.gpu.rate_cu_per_hour())
-            .sum();
+        let session_rates = self.session_rates(&active_sessions);
+        let live_rate_cu_h: f64 = session_rates.values().sum();
+        let vm_usage = self.vm_usage.lock().unwrap().clone();
 
         let format_last_used = |prev: &SessionRecord| -> String {
             let dur = prev
@@ -534,8 +560,16 @@ impl ManagerState {
             let recent_logs = self.recent_logs(&pod.id, 12);
             let (last_backup_at, last_backup_bytes) = self.backup_metadata(&pod.id);
 
+            let usage = active_session
+                .as_ref()
+                .and_then(|s| vm_usage.get(&s.id).cloned());
+            let rate_cu_h = active_session
+                .as_ref()
+                .and_then(|s| session_rates.get(&s.id).copied());
             pod_views.push(PodView {
                 pod: pod.clone(),
+                usage,
+                rate_cu_h,
                 template: tpl,
                 active_session,
                 leases: pod_leases,
@@ -618,6 +652,8 @@ impl ManagerState {
             monthly_limit_cu: limits.monthly_limit_cu,
             forecast_hours,
             eligible_gpus: self.eligible_gpus.lock().unwrap().clone(),
+            gpu_measurements: self.db.gpu_measurements().unwrap_or_default(),
+            gpu_rates: self.db.gpu_rates().unwrap_or_default(),
             limits,
             watchdog,
             pods: pod_views,
@@ -683,11 +719,7 @@ impl ManagerState {
                     },
                     Some(&template.id),
                     &format!("Deployed pod {} from {}.", pod.id, template.name),
-                    &format!(
-                        "{} · {:.1} credits/h.",
-                        pod.preferred_gpu.display_name(),
-                        pod.preferred_gpu.rate_cu_per_hour()
-                    ),
+                    &format!("{}.", pod.preferred_gpu.display_name()),
                 );
                 self.notify_ui();
                 Ok((pod, session))
@@ -813,12 +845,7 @@ impl ManagerState {
             kind,
             Some(&template.id),
             &title,
-            &format!(
-                "{} template · {} ({:.1} credits/h).",
-                template.name,
-                gpu.display_name(),
-                gpu.rate_cu_per_hour()
-            ),
+            &format!("{} template · {}.", template.name, gpu.display_name()),
         )?;
 
         self.append_log(
@@ -1153,6 +1180,92 @@ impl ManagerState {
             format!("ready in {}", format_duration_secs(ready_secs)),
         );
         self.notify_ui();
+        self.probe_vm(&session).await;
+    }
+
+    /// Reads a running VM's resources: feeds the usage bars and the
+    /// hardware shown when choosing a GPU.
+    async fn probe_vm(&self, sess: &SessionRecord) {
+        match self
+            .colab
+            .exec_bash_timeout(&sess.colab_session_name, VM_PROBE_SCRIPT, Duration::from_secs(30))
+            .await
+        {
+            Ok(out) => match parse_vm_probe(&out, Utc::now()) {
+                Some(usage) => {
+                    let _ = self
+                        .db
+                        .upsert_gpu_measurement(&GpuMeasurement::from_usage(sess.gpu, &usage));
+                    // Work on the GPU counts as use, like traffic on the bridge.
+                    if usage.gpu_util_pct.is_some_and(|u| u >= GPU_BUSY_PCT) {
+                        self.mark_session_used(&sess.id);
+                    }
+                    self.vm_usage.lock().unwrap().insert(sess.id.clone(), usage);
+                    self.notify_ui();
+                }
+                None => warn!(session = %sess.colab_session_name, "VM probe returned no data"),
+            },
+            Err(e) => warn!(
+                session = %sess.colab_session_name,
+                "VM probe failed: {}",
+                redact_credentials(&e.to_string())
+            ),
+        }
+    }
+
+    /// Probes every ready VM (see [`Self::probe_vm`]).
+    pub async fn probe_all_vms(&self) {
+        let Ok(sessions) = self.db.active_sessions() else {
+            return;
+        };
+        let live: HashSet<String> = sessions.iter().map(|s| s.id.clone()).collect();
+        self.vm_usage.lock().unwrap().retain(|id, _| live.contains(id));
+        for sess in sessions
+            .iter()
+            .filter(|s| matches!(s.state, SessionState::Ready | SessionState::Idle))
+        {
+            self.probe_vm(sess).await;
+        }
+    }
+
+    /// Hourly rate of each running session (by session id): the measured
+    /// rate of its GPU, else Colab's live rate minus the known ones, shared
+    /// among the sessions without a measured rate. Absent when unknown.
+    fn session_rates(&self, sessions: &[SessionRecord]) -> HashMap<String, f64> {
+        let rates = self.db.gpu_rates().unwrap_or_default();
+        let colab_rate = self
+            .db
+            .latest_usage_sample()
+            .ok()
+            .flatten()
+            .map(|u| u.burn_rate_cu_h);
+        let running: Vec<&SessionRecord> = sessions
+            .iter()
+            .filter(|s| s.state != SessionState::Stopping)
+            .collect();
+        let mut out = HashMap::new();
+        let mut known_sum = 0.0;
+        let mut unknown = Vec::new();
+        for s in &running {
+            match rate_for(&rates, s.gpu) {
+                Some(r) => {
+                    known_sum += r;
+                    out.insert(s.id.clone(), r);
+                }
+                None => unknown.push(s.id.clone()),
+            }
+        }
+        if let Some(total) = colab_rate
+            && !unknown.is_empty()
+        {
+            let share = (total - known_sum).max(0.0) / unknown.len() as f64;
+            if share > 0.0 {
+                for id in unknown {
+                    out.insert(id, share);
+                }
+            }
+        }
+        out
     }
 
     async fn upload_secrets(&self, session: &str, pairs: &[(String, String)]) -> Result<()> {
@@ -1813,6 +1926,19 @@ impl ManagerState {
         Ok(lease)
     }
 
+    /// Resets a session's idle timer (it was used just now).
+    fn mark_session_used(&self, session_id: &str) {
+        if let Ok(active) = self.db.active_sessions()
+            && let Some(mut session) = active.into_iter().find(|s| s.id == session_id)
+        {
+            session.last_use_at = Utc::now();
+            if session.state == SessionState::Idle {
+                session.state = SessionState::Ready;
+            }
+            let _ = self.db.update_session(&session);
+        }
+    }
+
     pub fn record_bridge_activity(&self, pod_id: &str, note: &str) {
         if let Ok(active) = self.db.active_sessions()
             && let Some(mut session) = active
@@ -1857,11 +1983,13 @@ impl ManagerState {
         let (win_start, win_end) = current_month_window(now, limits.month_start_day);
         let mut month_spent = self.db.spend_between_cu(win_start, win_end).unwrap_or(0.0);
 
+        let session_rates = self.session_rates(&sessions);
         for mut sess in sessions {
             if sess.state == SessionState::Stopping {
                 continue;
             }
-            let delta_cu = accrue_cost(sess.gpu, elapsed_secs);
+            let rate = session_rates.get(&sess.id).copied().unwrap_or(0.0);
+            let delta_cu = accrue_cost(rate, elapsed_secs);
             sess.spent_cu += delta_cu;
             today_spent += delta_cu;
             month_spent += delta_cu;
@@ -1963,6 +2091,15 @@ impl ManagerState {
             Ok(usage) => {
                 *self.last_usage_error.lock().unwrap() = None;
                 *self.eligible_gpus.lock().unwrap() = usage.eligible_gpus.clone();
+                // With a single VM running, Colab's rate is that GPU's rate.
+                if usage.assignments_count == 1
+                    && usage.rate_cu_h > 0.0
+                    && let Ok(active) = self.db.active_sessions()
+                    && let [only] = active.as_slice()
+                    && matches!(only.state, SessionState::Ready | SessionState::Idle)
+                {
+                    let _ = self.db.upsert_gpu_rate(only.gpu, usage.rate_cu_h);
+                }
                 let _ = self.db.record_usage_sample(
                     usage.balance_cu,
                     usage.rate_cu_h,
@@ -2195,6 +2332,15 @@ pub fn spawn_background_loops(state: Arc<ManagerState>) {
         loop {
             interval.tick().await;
             s2.send_all_keepalives().await;
+        }
+    });
+
+    let s_probe = Arc::clone(&state);
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(Duration::from_secs(VM_PROBE_INTERVAL_SECS));
+        loop {
+            interval.tick().await;
+            s_probe.probe_all_vms().await;
         }
     });
 
@@ -2629,6 +2775,58 @@ mod tests {
         assert!(lines[0].ends_with("  first line"), "{lines:?}");
         assert_eq!(lines[1].len(), "HH:MM:SS  second line".len(), "{lines:?}");
         assert!(state.recent_logs("unknown-tpl", 10).is_empty());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn session_rates_use_measured_rates_then_colab_share() {
+        let root = std::env::temp_dir().join(format!("cm-mgr-test-{}", uuid::Uuid::new_v4()));
+        let paths = AppPaths {
+            config_dir: root.join("config"),
+            templates_dir: root.join("config/templates"),
+            data_dir: root.join("data"),
+            userdata_dir: root.join("data/userdata"),
+            db_path: root.join("data/state.db"),
+            logs_dir: root.join("data/logs"),
+            colab_adc_file: root.join("config/colab-adc.json"),
+            colab_sessions_file: root.join("colab-sessions.json"),
+            daemon_host: "127.0.0.1".to_owned(),
+            daemon_port: 0,
+        };
+        let db = Database::open(&paths.db_path).unwrap();
+        let state =
+            ManagerState::new(paths, db, Arc::new(MockColabClient::default()), false).unwrap();
+        let sess = |id: &str, gpu: GpuTier| SessionRecord {
+            id: id.to_owned(),
+            pod_id: id.to_owned(),
+            template_id: id.to_owned(),
+            colab_session_name: format!("cm-{id}"),
+            endpoint: None,
+            gpu,
+            state: SessionState::Ready,
+            current_phase: None,
+            phase_started_at: None,
+            started_at: Utc::now(),
+            ready_at: None,
+            stopped_at: None,
+            last_use_at: Utc::now(),
+            extended_until: None,
+            spent_cu: 0.0,
+            stop_reason: None,
+            error_message: None,
+            initiator: "cli".to_owned(),
+        };
+        let sessions = vec![sess("a", GpuTier::L4), sess("b", GpuTier::G4), sess("c", GpuTier::T4)];
+
+        // Nothing known: no rate at all.
+        assert!(state.session_rates(&sessions).is_empty());
+
+        // Colab's total is shared among GPUs without a measured rate.
+        state.db.upsert_gpu_rate(GpuTier::L4, 4.8).unwrap();
+        state.db.record_usage_sample(300.0, 10.0, 3).unwrap();
+        let rates = state.session_rates(&sessions);
+        assert_eq!(rates.get("a"), Some(&4.8));
+        assert!((rates["b"] - 2.6).abs() < 1e-9 && (rates["c"] - 2.6).abs() < 1e-9);
         let _ = std::fs::remove_dir_all(root);
     }
 
