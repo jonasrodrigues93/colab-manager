@@ -158,7 +158,7 @@ cm template delete image-studio --json
 
 ## Auth & account
 
-- `cm login` prints a Google URL; the user opens it and pastes the code back (or use the Web UI's sign-in, which redirects automatically).
+- `cm login` prints a Google URL; the user opens it and pastes the code back (or use the Web UI's sign-in, which redirects automatically on `localhost` and asks for the code when the daemon is on another machine).
 - `cm status --json` reports `auth_authenticated` and `eligible_gpus`; `cm usage --refresh` refreshes balance/rate.
 - `cm logout` clears the managed credentials file.
 

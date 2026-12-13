@@ -378,9 +378,27 @@ pub fn pod_link_host(host_header: Option<&str>) -> String {
     }
 }
 
+/// Whether the browser reached the daemon through a loopback address.
+/// Google's installed-app OAuth client only redirects to loopback, so any
+/// other host (a NAS on the LAN) needs the copy-paste code flow.
+pub fn is_loopback_host(host_header: Option<&str>) -> bool {
+    let host = pod_link_host(host_header);
+    host.starts_with("127.") || host == "[::1]"
+}
+
 #[cfg(test)]
 mod pod_link_host_tests {
-    use super::pod_link_host;
+    use super::{is_loopback_host, pod_link_host};
+
+    #[test]
+    fn detects_loopback_hosts() {
+        assert!(is_loopback_host(Some("127.0.0.1:3840")));
+        assert!(is_loopback_host(Some("localhost:3840")));
+        assert!(is_loopback_host(Some("[::1]:3840")));
+        assert!(is_loopback_host(None));
+        assert!(!is_loopback_host(Some("nas.lan:3840")));
+        assert!(!is_loopback_host(Some("192.168.1.20:3840")));
+    }
 
     #[test]
     fn derives_link_host_from_request_host() {

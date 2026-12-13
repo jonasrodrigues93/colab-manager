@@ -1,0 +1,25 @@
+# Example: run colab-manager on a server (NAS, home server) with Docker.
+#
+#   docker compose -f deploy/docker-compose.yml up -d
+#   open http://<server>:3840 and sign in with Google
+#
+# Only the dashboard port and the pod port range are published. Neither has
+# authentication: keep them on a trusted network, or bind them to one
+# interface (e.g. "192.168.1.10:3840:3840").
+services:
+  colab-manager:
+    image: ghcr.io/jonasrodrigues93/colab-manager:latest
+    restart: unless-stopped
+    environment:
+      # Pods get bridge ports from this range. Keep it in sync with `ports`.
+      CM_PORT_RANGE: "18000-18019"
+      TZ: UTC
+    ports:
+      - "3840:3840"
+      - "18000-18019:18000-18019"
+    volumes:
+      # Google credential, templates, SQLite state, backups and logs.
+      - colab-manager-data:/data
+
+volumes:
+  colab-manager-data:

@@ -21,6 +21,7 @@ fn temp_paths() -> (std::path::PathBuf, AppPaths) {
         colab_sessions_file: root.join("colab-sessions.json"),
         daemon_host: "127.0.0.1".to_owned(),
         daemon_port: 0,
+        pod_port_range: None,
     };
     (root, paths)
 }
@@ -308,6 +309,18 @@ async fn empty_state_has_no_fake_templates_or_balance() {
         .unwrap();
     assert_eq!(cb_redir.status(), 303);
     assert_eq!(cb_redir.headers()["location"].to_str().unwrap(), "/");
+
+    // Reached from the LAN (headless server): copy-paste code page, no redirect.
+    let remote_login = no_redirect
+        .get(format!("{base_url}/auth/login"))
+        .header("Host", "nas.lan:3840")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(remote_login.status(), 200);
+    let page = remote_login.text().await.unwrap();
+    assert!(page.contains("accounts.google.com"));
+    assert!(page.contains("/api/v1/auth/complete"));
 
     handle.abort();
     let _ = std::fs::remove_dir_all(root);

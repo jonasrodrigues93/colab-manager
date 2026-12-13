@@ -143,13 +143,20 @@ impl ManagerState {
     ) -> Result<Arc<Self>> {
         paths.ensure_dirs()?;
         remove_stale_ssh_keys(&paths, &db);
+        // Bridges follow the daemon's listen address (CM_BRIDGE_HOST
+        // overrides it): on a headless server bound to 0.0.0.0, pod ports
+        // are reachable from the LAN like the dashboard.
+        let bridge_host = std::env::var("CM_BRIDGE_HOST")
+            .ok()
+            .filter(|h| !h.trim().is_empty())
+            .unwrap_or_else(|| paths.daemon_host.clone());
 
         let (ui_events, _) = broadcast::channel(64);
         Ok(Arc::new(Self {
             paths,
             db,
             colab,
-            bridges: BridgeManager::new(),
+            bridges: BridgeManager::with_bind_host(bridge_host),
             tunnels: Mutex::new(HashMap::new()),
             logs: Mutex::new(HashMap::new()),
             backup_locks: Mutex::new(HashMap::new()),
@@ -451,7 +458,13 @@ impl ManagerState {
         }
     }
 
-    pub fn allocate_local_port(&self, template: &Template) -> Result<Option<u16>> {
+    /// Pick a bridge port for a pod of `template`, ignoring the port held by
+    /// `for_pod` (the pod being re-assigned).
+    pub fn allocate_local_port(
+        &self,
+        template: &Template,
+        for_pod: Option<&str>,
+    ) -> Result<Option<u16>> {
         let Some(base) = template.contract.local_port else {
             return Ok(None);
         };
@@ -459,15 +472,18 @@ impl ManagerState {
             .db
             .list_pods()?
             .into_iter()
+            .filter(|p| for_pod != Some(p.id.as_str()))
             .filter_map(|p| p.local_port)
             .collect();
-        let mut port = base;
-        while used.contains(&port) {
-            port = port
-                .checked_add(1)
-                .ok_or_else(|| CmError::Validation("no available local port".to_owned()))?;
-        }
-        Ok(Some(port))
+        pick_local_port(base, &used, self.paths.pod_port_range).map(Some)
+    }
+
+    /// Whether a pod's saved port must be replaced: outside the configured
+    /// range (e.g. created before `CM_PORT_RANGE` was set).
+    fn port_outside_range(&self, port: u16) -> bool {
+        self.paths
+            .pod_port_range
+            .is_some_and(|(lo, hi)| !(lo..=hi).contains(&port))
     }
 
     pub fn create_pod(
@@ -491,7 +507,7 @@ impl ManagerState {
 
         let eligible = self.eligible_gpus.lock().unwrap().clone();
         let preferred_gpu = resolve_start_gpu(&template, gpu, eligible.as_deref())?;
-        let local_port = self.allocate_local_port(&template)?;
+        let local_port = self.allocate_local_port(&template, None)?;
         let pod = PodRecord {
             id: pod_id,
             template_id: template.id.clone(),
@@ -839,12 +855,14 @@ impl ManagerState {
             resolved_secrets.push((sec_name.clone(), val));
         }
 
-        if pod.preferred_gpu != gpu
-            || (pod.local_port.is_none() && template.contract.local_port.is_some())
-        {
+        let needs_port = template.contract.local_port.is_some()
+            && pod
+                .local_port
+                .is_none_or(|p| self.port_outside_range(p));
+        if pod.preferred_gpu != gpu || needs_port {
             pod.preferred_gpu = gpu;
-            if pod.local_port.is_none() && template.contract.local_port.is_some() {
-                pod.local_port = self.allocate_local_port(&template)?;
+            if needs_port {
+                pod.local_port = self.allocate_local_port(&template, Some(&pod.id))?;
             }
             self.db.update_pod(&pod)?;
         }
@@ -2672,6 +2690,53 @@ fn extract_pull_archive(archive_path: &Path, dest_dir: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Choose a bridge port. Without a range: `preferred`, or the next free port
+/// above it. With a range: `preferred` if it is inside and free, otherwise
+/// the first free port of the range.
+fn pick_local_port(
+    preferred: u16,
+    used: &HashSet<u16>,
+    range: Option<(u16, u16)>,
+) -> Result<u16> {
+    match range {
+        None => {
+            let mut port = preferred;
+            while used.contains(&port) {
+                port = port
+                    .checked_add(1)
+                    .ok_or_else(|| CmError::Validation("no available local port".to_owned()))?;
+            }
+            Ok(port)
+        }
+        Some((lo, hi)) => {
+            if (lo..=hi).contains(&preferred) && !used.contains(&preferred) {
+                return Ok(preferred);
+            }
+            (lo..=hi).find(|p| !used.contains(p)).ok_or_else(|| {
+                CmError::Validation(format!(
+                    "no free port in {lo}-{hi} (CM_PORT_RANGE): delete a pod or widen the range"
+                ))
+            })
+        }
+    }
+}
+
+#[cfg(test)]
+mod port_tests {
+    use super::pick_local_port;
+    use std::collections::HashSet;
+
+    #[test]
+    fn picks_ports_with_and_without_range() {
+        let used: HashSet<u16> = [18082, 18000].into_iter().collect();
+        assert_eq!(pick_local_port(18082, &used, None).unwrap(), 18083);
+        assert_eq!(pick_local_port(18005, &used, Some((18000, 18019))).unwrap(), 18005);
+        assert_eq!(pick_local_port(18082, &used, Some((18000, 18019))).unwrap(), 18001);
+        let full: HashSet<u16> = (18000..=18001).collect();
+        assert!(pick_local_port(18000, &full, Some((18000, 18001))).is_err());
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2812,6 +2877,7 @@ mod tests {
             colab_sessions_file: root.join("colab-sessions.json"),
             daemon_host: "127.0.0.1".to_owned(),
             daemon_port: 0,
+            pod_port_range: None,
         };
         {
             let db = Database::open(&paths.db_path).unwrap();
@@ -2857,6 +2923,7 @@ mod tests {
             colab_sessions_file: root.join("colab-sessions.json"),
             daemon_host: "127.0.0.1".to_owned(),
             daemon_port: 0,
+            pod_port_range: None,
         };
         let db = Database::open(&paths.db_path).unwrap();
         let state =
@@ -2916,6 +2983,7 @@ mod tests {
             colab_sessions_file: root.join("colab-sessions.json"),
             daemon_host: "127.0.0.1".to_owned(),
             daemon_port: 0,
+            pod_port_range: None,
         };
         let db = Database::open(&paths.db_path).unwrap();
         let mock = Arc::new(MockColabClient::default());

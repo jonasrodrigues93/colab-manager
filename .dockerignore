@@ -1,0 +1,9 @@
+target
+**/assets
+.git
+.github
+docs/screenshots
+*.db
+*.db-shm
+*.db-wal
+.env

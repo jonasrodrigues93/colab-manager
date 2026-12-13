@@ -20,6 +20,10 @@ struct Args {
     /// Listen port (overrides CM_PORT / PORT)
     #[arg(long)]
     port: Option<u16>,
+    /// Bundle the web assets next to the binary and exit (used when building
+    /// container images, where the crate sources are only present at build time).
+    #[arg(long)]
+    bundle_assets: bool,
 }
 
 #[tokio::main]
@@ -35,6 +39,11 @@ async fn main() -> anyhow::Result<()> {
         .init();
 
     let args = Args::parse();
+    if args.bundle_assets {
+        ensure_asset_bundle()?;
+        info!("web assets bundled");
+        return Ok(());
+    }
     let mut paths = AppPaths::resolve();
     if let Some(h) = args.host {
         paths.daemon_host = h;

@@ -791,6 +791,7 @@ mod tests {
             colab_sessions_file: root.join("colab-sessions.json"),
             daemon_host: "127.0.0.1".to_owned(),
             daemon_port: 0,
+            pod_port_range: None,
         };
         paths.ensure_dirs().unwrap();
         let db = Database::open(&paths.db_path).unwrap();

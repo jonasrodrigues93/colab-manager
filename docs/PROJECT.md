@@ -24,6 +24,33 @@ your Colab sessions.
 (`CM_HOST`/`CM_PORT` or `HOST`/`PORT`, or `--host`/`--port` override). The CLI
 finds it via `CM_DAEMON_URL` / `--daemon-url`.
 
+Pod bridges listen on the daemon's address (`CM_BRIDGE_HOST` overrides it).
+With `CM_PORT_RANGE=START-END`, every pod's local port is taken from that
+range: the template's `local_port` when it is inside and free, otherwise the
+first free port; a pod holding a port outside the range gets a new one on its
+next start. Without it, the template's port is used, bumped to the next free one.
+
+### Container image
+
+The `Dockerfile` builds both binaries on `rust:*-slim` and runs them on
+`python:*-slim` with `openssh-client`, `tini` and `google-colab-cli` in
+`/opt/colab`. Web assets are bundled at build time
+(`colab-managerd --bundle-assets`) because the bundler reads crate sources that
+only exist in the build stage. The image runs as user `cm` (uid 1000) with
+`HOME=/data`, so config and data dirs both land in the `/data` volume; it sets
+`CM_HOST=0.0.0.0` and `CM_PORT_RANGE=18000-18019`. The
+`.github/workflows/docker.yml` workflow runs the tests and publishes a
+multi-arch image (amd64, arm64) to `ghcr.io` on pushes to the default branch and
+on `v*` tags.
+
+### Sign-in from another machine
+
+Google's installed-app OAuth client only redirects to loopback. `/auth/login`
+therefore checks the request `Host`: on `localhost`/`127.*`/`[::1]` it redirects
+to Google with `http://<host>/auth/callback`; on any other host (a server on the
+LAN) it serves a page with the Google link and a field for the code Google
+shows, posted to `/api/v1/auth/complete` (the same flow as `cm login`).
+
 ## Storage layout
 
 | Path | Contents |

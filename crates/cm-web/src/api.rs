@@ -808,6 +808,21 @@ pub async fn browser_auth_login(cx: &Cx) -> Result<Response> {
             .map(ToOwned::to_owned)
     }
     .unwrap_or_else(|| format!("{}:{}", mgr.paths.daemon_host, mgr.paths.daemon_port));
+    // Google only redirects back to loopback. Reached from another machine
+    // (daemon on a headless server), fall back to the copy-paste code flow.
+    if !crate::is_loopback_host(Some(&host)) {
+        return match mgr.begin_login(None).await {
+            Ok(auth_url) => Ok(Response::builder()
+                .status(StatusCode::OK)
+                .header("Content-Type", "text/html; charset=utf-8")
+                .header("Cache-Control", "no-store")
+                .body(Body::from(remote_login_page(&auth_url)))?),
+            Err(e) => {
+                tracing::error!("GET /auth/login (remote) failed: {e}");
+                Err(api_err(e))
+            }
+        };
+    }
     let redirect_uri = format!("http://{host}/auth/callback");
     match mgr.begin_login(Some(&redirect_uri)).await {
         Ok(auth_url) => see_other(auth_url).into_response(cx),
@@ -816,6 +831,55 @@ pub async fn browser_auth_login(cx: &Cx) -> Result<Response> {
             Err(api_err(e))
         }
     }
+}
+
+/// Sign-in page for a daemon reached over the network: open Google's page,
+/// then paste the code it shows. Posts to `/api/v1/auth/complete`.
+fn remote_login_page(auth_url: &str) -> String {
+    let href = auth_url
+        .replace('&', "&amp;")
+        .replace('"', "&quot;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;");
+    format!(
+        r#"<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Sign in · colab-manager</title>
+<style>
+body{{font:15px/1.5 system-ui,sans-serif;max-width:560px;margin:60px auto;padding:0 20px;color:#1d1d1f}}
+h1{{font-size:20px;margin-bottom:6px}} ol{{padding-left:20px}} li{{margin:10px 0}}
+a.btn,button{{display:inline-block;background:#1d1d1f;color:#fff;border:0;border-radius:8px;padding:9px 16px;font:inherit;text-decoration:none;cursor:pointer}}
+input{{width:100%;box-sizing:border-box;padding:9px 12px;border:1px solid #ccc;border-radius:8px;font:13px ui-monospace,Menlo,monospace;margin:8px 0}}
+#err{{color:#b3261e;white-space:pre-wrap}} .muted{{color:#666;font-size:13px}}
+</style></head><body>
+<h1>Connect your Google Colab account</h1>
+<p class="muted">This daemon runs on another machine, so Google cannot send you back here automatically.</p>
+<ol>
+<li><a class="btn" href="{href}" target="_blank" rel="noopener">Open Google Sign-In</a></li>
+<li>Approve access, then copy the authorization code Google shows.</li>
+<li><form id="f"><input id="code" autocomplete="off" placeholder="Paste the authorization code" required>
+<button type="submit">Connect</button></form></li>
+</ol>
+<p id="err"></p>
+<script>
+document.getElementById("f").addEventListener("submit", async (e) => {{
+  e.preventDefault();
+  const err = document.getElementById("err");
+  err.textContent = "";
+  const r = await fetch("/api/v1/auth/complete", {{
+    method: "POST",
+    headers: {{"Content-Type": "application/json"}},
+    body: JSON.stringify({{code: document.getElementById("code").value.trim()}})
+  }});
+  if (r.ok) {{ location.href = "/"; return; }}
+  let msg = "Sign-in failed (" + r.status + ")";
+  try {{ const j = await r.json(); if (j.error) msg = j.error; }} catch (_) {{}}
+  err.textContent = msg;
+}});
+</script>
+</body></html>"#
+    )
 }
 
 #[route(GET "/auth/callback")]

@@ -13,6 +13,16 @@ pub struct AppPaths {
     pub colab_sessions_file: PathBuf,
     pub daemon_host: String,
     pub daemon_port: u16,
+    /// Inclusive range pod bridges must use (`CM_PORT_RANGE=18000-18019`).
+    /// `None` keeps the template's port, bumped to the next free one.
+    pub pod_port_range: Option<(u16, u16)>,
+}
+
+/// Parse `START-END` (inclusive, START <= END).
+pub fn parse_port_range(raw: &str) -> Option<(u16, u16)> {
+    let (a, b) = raw.trim().split_once('-')?;
+    let (a, b) = (a.trim().parse::<u16>().ok()?, b.trim().parse::<u16>().ok()?);
+    (a > 0 && a <= b).then_some((a, b))
 }
 
 impl AppPaths {
@@ -44,6 +54,17 @@ impl AppPaths {
             .and_then(|s| s.parse::<u16>().ok())
             .unwrap_or(3840);
 
+        let pod_port_range = std::env::var("CM_PORT_RANGE")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .and_then(|s| {
+                let parsed = parse_port_range(&s);
+                if parsed.is_none() {
+                    eprintln!("ignoring invalid CM_PORT_RANGE={s:?} (expected START-END)");
+                }
+                parsed
+            });
+
         Self {
             templates_dir: config_dir.join("templates"),
             userdata_dir: data_dir.join("userdata"),
@@ -55,6 +76,7 @@ impl AppPaths {
             colab_sessions_file,
             daemon_host,
             daemon_port,
+            pod_port_range,
         }
     }
 
@@ -122,7 +144,29 @@ impl AppPaths {
         let _ = std::fs::remove_dir_all(self.session_ssh_dir(colab_session_name));
     }
 
+    /// URL a local client uses to reach the daemon. A wildcard listen
+    /// address (`0.0.0.0`, `::`) is reached through loopback.
     pub fn daemon_base_url(&self) -> String {
-        format!("http://{}:{}", self.daemon_host, self.daemon_port)
+        let host = match self.daemon_host.as_str() {
+            "0.0.0.0" | "" => "127.0.0.1",
+            "::" | "[::]" => "[::1]",
+            h => h,
+        };
+        format!("http://{}:{}", host, self.daemon_port)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_port_range;
+
+    #[test]
+    fn parses_port_ranges() {
+        assert_eq!(parse_port_range("18000-18019"), Some((18000, 18019)));
+        assert_eq!(parse_port_range(" 9000 - 9000 "), Some((9000, 9000)));
+        assert_eq!(parse_port_range("18019-18000"), None);
+        assert_eq!(parse_port_range("0-10"), None);
+        assert_eq!(parse_port_range("18000"), None);
+        assert_eq!(parse_port_range("a-b"), None);
     }
 }

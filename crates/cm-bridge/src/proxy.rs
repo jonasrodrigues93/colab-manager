@@ -25,14 +25,31 @@ impl BridgeHandle {
 }
 
 /// Manages active local port bridges for running templates.
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct BridgeManager {
     bridges: Arc<Mutex<HashMap<String, BridgeHandle>>>,
+    bind_host: String,
+}
+
+impl Default for BridgeManager {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl BridgeManager {
+    /// Bridges listening on loopback only.
     pub fn new() -> Self {
-        Self::default()
+        Self::with_bind_host("127.0.0.1")
+    }
+
+    /// Bridges listening on `bind_host` (an IP or hostname, e.g. `0.0.0.0`
+    /// to reach pods from the LAN when the daemon runs on a server).
+    pub fn with_bind_host(bind_host: impl Into<String>) -> Self {
+        Self {
+            bridges: Arc::default(),
+            bind_host: bind_host.into(),
+        }
     }
 
     pub async fn start_bridge(
@@ -44,10 +61,14 @@ impl BridgeManager {
     ) -> Result<()> {
         self.stop_bridge(&template_id);
 
-        let bind_addr: SocketAddr = ([127, 0, 0, 1], local_port).into();
-        let listener = TcpListener::bind(bind_addr).await.map_err(|e| {
-            CmError::Bridge(format!("failed to bind {bind_addr} for {template_id}: {e}"))
-        })?;
+        let bind_host = self.bind_host.trim_start_matches('[').trim_end_matches(']');
+        let listener = TcpListener::bind((bind_host, local_port))
+            .await
+            .map_err(|e| {
+                CmError::Bridge(format!(
+                    "failed to bind {bind_host}:{local_port} for {template_id}: {e}"
+                ))
+            })?;
 
         let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
         let handle = BridgeHandle {

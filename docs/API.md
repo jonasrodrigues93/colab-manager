@@ -94,7 +94,7 @@ YAML or logs. `PUT` also records which templates may use the secret.
 
 | Method & path | Description |
 |---|---|
-| `GET /auth/login` | Browser flow: redirects to Google; callback returns to `/auth/callback`. |
+| `GET /auth/login` | Browser flow. On a loopback host it redirects to Google and the callback returns to `/auth/callback`; on any other host (daemon on a server) it serves a page to paste the code Google shows. |
 | `GET /auth/callback` | OAuth callback (used by the Web UI). |
 | `POST /api/v1/auth/start` | Headless flow: returns `{auth_url, state, code_verifier, redirect_uri}`. |
 | `POST /api/v1/auth/complete` | Exchange a pasted code: `{"code"}`. |
