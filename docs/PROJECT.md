@@ -1,147 +1,235 @@
-# colab-manager
+# Architecture & how it works
 
-Local manager for Google Colab VMs created with the official Colab CLI
-(`google-colab-cli`). Goal: use the monthly Colab compute units (CU) without
-wasting them on idle VMs.
+`colab-manager` is a local manager for Google Colab VMs created with the official
+Colab CLI (`google-colab-cli`). Goal: use the monthly Colab compute units (CU)
+without wasting them on idle VMs, and expose every running service to you and to
+your agents on a fixed local port.
 
-## Context
+Everything runs on your machine. The only remote party is Google Colab, reached
+through the official CLI. The Web UI, the JSON API and the CLI never talk to
+Colab directly — they talk to the local daemon, which is the single owner of
+your Colab sessions.
 
-- Colab plan: 200 CU/month. Colab VMs are ephemeral: no persistent disk, no
-  snapshots, no custom images. A stopped VM costs nothing.
-- Personal Colab has no configurable idle shutdown (only Colab Enterprise has).
-  An idle GPU VM keeps burning CU until `colab stop`.
-- Persistence options: Google Drive (`colab drivemount`) and Hugging Face for models.
+## Components
 
-## Validated in the POC (`~/Projects/colab-manager-poc`)
-
-- **VM fallback (dead-man switch):** a watchdog process on the VM releases the
-  VM if the local manager sends no keepalive for 5 min. Validated: release
-  happened 5m18s after the last keepalive.
-- **How the VM releases itself:** Colab's `/tun/m/unassign/{endpoint}` endpoint
-  (GET for an XSRF token, then POST), the same call `colab stop` makes.
-  `google.colab.runtime.unassign()` does not work with CLI sessions.
-- **Token sent to the VM:** a short-lived access token (≤1 h) with only the
-  `colaboratory` + `userinfo.email` scopes. `colaboratory` alone gets a 401. No
-  refresh token, Drive or Cloud access ever reaches the VM.
-- **Keepalive transport:** `colab upload` of a heartbeat JSON file (~1–3 s each).
-- **Paths:** `colab upload` paths are relative to `/` (use `content/...`).
-- **Watchdog process:** started from the kernel with `start_new_session`; it
-  runs on its own, with nothing connected.
-- **CU cost:** a CPU VM costs ~0.08 CU/h.
-
-## Features
-
-### CLI to start/stop a template
-
-The most important resource of the manager. Whit a cli interface models can start and use a template to execute tasks. 
-
-Each template has a contract communication. The contract is the real endpoints of service. For example: confyUI, llama.cpp. The manager start a VM and return or bridge the communication (need analyze) 
-
-**Proposed details**
-
-- Every command accepts `--json` and returns stable exit codes.
-- Session states: `creating → setup → ready → idle → stopping → stopped`, plus `failed`.
-- `cm template show X --json` returns the template's contract (see *Communication*).
-- `cm wait-ready X --timeout N` blocks until the health check passes, so agents
-  do not have to poll.
-
-### UI/UX with dashboards, history use credit and consumption/hour by running VM
-
-All template should save your costs and it will show as costs/hour. The user can see used credit history, actual balance and use by hour (for running VM) with prevision of how many hours have with actual consumption.
-
-**Proposed details**
-
-- `colab usage` only gives the balance and the current rate. The daemon samples
-  it every N minutes and stores the samples to build the history.
-- Cost per template = measured rate × running time, saved per session.
-- Forecast = balance ÷ current rate (hours left at this pace).
-- The UI is a local web dashboard served by the daemon. It uses the same API as
-  the CLI, so they never disagree.
-
-### UI Templates
-
-User can see the templates setup, with history use and configurations. User can change the VM setup in interface without need edit any file.
-
-User can start/stop each time a new VM. 
-
-### Agent first management
-
-Agents is the principal user for: create templates, start/stop templates. The specs/docs should clear for agents.
-
-When a VM is starting (setup, downloading, not ready) the agents receive this information. We save statistics of setup time and return to agent, then he can test if VM is done.
-
-**Proposed details**
-
-- Setup is recorded per phase, with its duration: VM allocation, setup script,
-  model download, health check.
-- Status returns the current phase and the estimated time left, based on the
-  template's history.
-- An agent skill/doc file ships with the project, like the Colab CLI's own.
-
-## Communication (agents, opencode, UI)
-
-The manager exposes each running template on a fixed local port. Clients never
-talk to Colab directly.
-
-```
-opencode / agent / browser
-      │  http://localhost:18080/v1   (llama.cpp, OpenAI API)
-      │  http://localhost:18188      (ComfyUI UI + API + websocket)
-      ▼
-colab-manager (local bridge)  ──tunnel──►  Colab VM :8080 / :8188
-```
-
-- **Contract per template:** service name, VM port, local port, health check
-  (`/health` for llama.cpp, `/system_stats` for ComfyUI) and protocol
-  (`openai`, `comfyui`).
-- **Activity signal:** the bridge sees every request, so "no request in N
-  minutes" is the main idle rule. It is simpler and more reliable than GPU usage.
-- **llama-swap integration:** a Colab template can be a llama-swap entry whose
-  `cmd` runs `cm up` and points at the local port. opencode asks for a model
-  such as `colab/qwen-72b`; the VM starts on the first request and stops when
-  idle (scale to zero).
-
-**Tunnel options (to validate in a POC):**
-
-1. SSH port forwarding through `colab ssh --proxy-mode`. Standard, supports
-   websockets. Unknown: whether Colab's SSH allows `-L`.
-2. Colab's own runtime proxy: `https://<port>-<endpoint>...colab.dev?colab-runtime-proxy-token=...`.
-   The token carries `port: 8080`, so other ports may need their own token.
-3. cloudflared / ngrok from the VM. Works, but exposes the service to the
-   internet and needs auth. Last resort.
-
-## Candidate features (from other cloud services)
-
-| Feature | Inspired by | Why |
+| Crate | Binary | Role |
 |---|---|---|
-| Leases: each agent holds a lease; the VM stops only with no leases and no traffic | SkyPilot, k8s | Several agents share one VM safely |
-| Budget limits: per session, day, month, plus a minimum balance to start | Vast.ai, RunPod | Protects the monthly CU |
-| Estimate before start: CU/h, setup time, hours left | RunPod | The agent decides with numbers |
-| Supported GPU list per template, e.g. `hardware: [l4, t4]`; one is chosen at start, GPUs the account can't get are greyed out, no automatic fallback | — | Predictable cost and hardware |
-| Hooks: `on_ready`, `pre_stop` (sync outputs to Drive); periodic sync | RunPod, Modal | The disk is wiped, also on watchdog shutdown |
-| Environment cache: `.tar` on Drive, rebuilt when setup changes | Modal image cache | Faster setup |
-| Secrets in the keyring, injected only into the VM | RunPod secrets | HF tokens etc. |
-| Recovery: recreate the VM if Colab kills it mid-task (optional) | SkyPilot managed jobs | Colab has a max session length |
-| `cm logs X -f` | all | Debugging setup |
+| `cm-core` | — | Domain models, SQLite database, YAML template loading, budget math, keyring secrets, credential redaction, path resolution. |
+| `cm-colab` | — | Adapter around `google-colab-cli`: session create/stop, `exec`, upload/download, usage parsing, Google OAuth login, watchdog bootstrap, and the embedded `vm_watchdog.py`. Also defines the `ColabClient` trait and a deterministic in-memory mock used by tests. |
+| `cm-bridge` | — | The SSH tunnel (`ssh -L` with `ProxyCommand=colab ssh --proxy-mode`) and the local TCP bridge that forwards `127.0.0.1:<local_port>` to the tunnel and reports every connection as "activity". |
+| `cm-web` | `colab-managerd` | The local daemon: Topcoat server-rendered Web UI, `/api/v1/*` JSON+SSE API, background loops (supervisor, keepalives, usage sampling, VM probes, periodic backups), session lifecycle. |
+| `cm-cli` | `cm` | Agent-first CLI. Talks to the daemon over HTTP; auto-starts the daemon when needed; `--json` on every command; stable exit codes. |
 
-## Design
+`colab-managerd` listens on `http://127.0.0.1:3840` by default
+(`CM_HOST`/`CM_PORT` or `HOST`/`PORT`, or `--host`/`--port` override). The CLI
+finds it via `CM_DAEMON_URL` / `--daemon-url`.
 
-`docs/design.html` is a clickable prototype of the UI (sample data). Concept:
-the house at dusk. Each room type is a floor, a running VM is a lit window.
+## Storage layout
 
-### Vocabulary (interface → technical)
+| Path | Contents |
+|---|---|
+| `~/.config/colab-manager/` | Config dir (`CM_CONFIG_DIR`): `templates/<id>/` and the managed Google ADC file `colab-adc.json` (mode `0600`). |
+| `~/.local/share/colab-manager/` | Data dir (`CM_DATA_DIR`): `state.db` (SQLite), `logs/`, `userdata/<pod>/` backups, `ssh/<session>/` per-session key pairs, `colab-managerd.pid`, `colab-managerd.log`. |
+| `~/.config/colab-cli/sessions.json` | Session list written by `google-colab-cli` (`COLAB_CLI_SESSIONS_FILE` overrides). The daemon reads it for endpoints and runtime proxy info. |
+| OS keyring, service `colab-manager` | Template secret values (`cm secret set`). |
 
-| In the interface | Meaning | Behind the scenes |
+The SQLite database holds everything the UI and history show: templates are on
+disk, but sessions, pods, per-phase setup timings, spend samples, usage samples,
+events ("what happened"), leases and spending limits live in the DB.
+
+## The Colab adapter
+
+`cm-colab` shells out to the `colab` binary (found on `PATH`, at
+`~/.local/bin/colab`, or via `COLAB_BIN`):
+
+- `colab new -s <session> [--gpu T4|L4|G4|A100|H100] [--high-mem]` — allocate a VM;
+- `colab stop -s <session>` — destroy it (the same call the VM's watchdog makes
+  internally through Colab's unassign endpoint);
+- `colab exec -s <session> --timeout 0` — run Python or `%bash` code on the VM
+  (`--timeout 0` disables the *idle* limit; the overall timeout is enforced by
+  the daemon and `kill_on_drop` kills a hung child);
+- `colab upload` / `colab download` — file transfer, used for scripts, secrets,
+  heartbeats and user-folder backups;
+- `colab sessions` / `colab usage` — list runtimes and read the CU balance/rate
+  (plus `eligibleGpus` from the debug log, which is never surfaced).
+
+Every command has a hard timeout and its stderr is run through
+`redact_credentials` before it can reach a log or an error: Colab's CLI can echo
+request URLs that contain runtime proxy tokens.
+
+### Authentication
+
+Three modes, in order of preference:
+
+1. **Managed ADC** — `~/.config/colab-manager/colab-adc.json`, written by
+   `cm login` (Google OAuth2 with PKCE; the Web UI redirects straight back to
+   `/auth/callback`, the CLI uses Google's copy-paste landing page) or imported
+   from a JSON key. Mode `0600`; removed by `cm logout`.
+2. **Keyring** — whatever `google-colab-cli` itself saved.
+3. **gcloud ADC** — `google.auth.default()` outside Compute Engine.
+
+The token sent *to the VM* is a short-lived access token with only the
+`colaboratory` + `userinfo.email` scopes; no refresh token, Drive or Cloud
+access ever reaches the VM.
+
+## Templates and pods
+
+A **template** is a directory on disk (`docs/TEMPLATES.md`): metadata, hardware
+list, `install.sh`, `start.sh`, service contract and limits. A **pod** is a
+persistent record (`id`, `template_id`, `preferred_gpu`, `local_port`,
+`total_spent_cu`) that owns the VM lifecycle: each pod gets its own Colab
+session name (`cm-<pod-id>`), its own local port and its own user-folder
+backup. `cm up <template>` starts the pod named after the template, creating it
+on first use.
+
+### Session states
+
+`creating → setup → ready → idle → stopping → stopped`, plus `failed` and
+`lost`. `ready` and `idle` are the states that keep a VM alive; the daemon
+counts bridge traffic and GPU load (≥ 10 % in the periodic probe) as use, and
+leases plus `cm extend` as explicit "keep it alive" signals.
+
+### Start pipeline
+
+`start_pod` resolves the GPU (single-GPU templates start automatically;
+multi-GPU templates require `--gpu`; a GPU the account is known not to be able
+to get fails before anything is created — there is **no fallback**), checks the
+spending limits, resolves the template's secrets from the keyring, records the
+session and spawns the pipeline:
+
+| Phase | What happens |
+|---|---|
+| 0 `allocation` | `colab new` with the chosen GPU; the endpoint is read from the CLI's sessions file. |
+| — | Watchdog bootstrap (idempotent, 3 retries per step): create `/content/cm`, upload the first heartbeat, verify it, start `vm_watchdog.py`. Then secrets are uploaded to `/content/cm/secrets.env` (mode `0600`). |
+| 1 `install` | `install.sh` runs on the fresh VM as root with `/content` writable, bounded by `install_timeout_secs`. |
+| 2 `restore` | If a local backup exists for this pod, it is uploaded and extracted over `/`. |
+| 3 `health_check` | `start.sh` must launch the service in the background and return within 120 s; then an SSH tunnel + local bridge are opened and `contract.health` is polled (60 × 2 s). |
+
+Each phase's duration is recorded (`typical_phases_secs` in the UI is the
+history of these), and the session becomes `ready` with an event in the history.
+Finally the VM is probed once for its resource bars.
+
+### Stop pipeline
+
+`stop_pod` (manual `cm down`/`cm pod stop`, idle timeout, budget cap, or the
+watchdog's aftermath) marks the session `stopping`, **backs up the user folders
+first** (a failed backup never blocks the stop — budget protection wins; the
+previous backup is kept), then closes bridge and tunnel, deletes the session's
+SSH key, calls `colab stop`, releases the session's leases and records the
+spend.
+
+### Session loss
+
+A daemon restart or a Colab preemption can orphan a session. `reconcile_sessions`
+compares the DB with `colab sessions`: a runtime that disappeared moves the
+session to `lost` (or recreates it when the template sets `on_lost: recreate`).
+`cm wait-ready` and `cm attach` surface `lost` explicitly; agents must not
+assume in-flight work survived it.
+
+## Connectivity: tunnel + bridge
+
+Colab allows **one SSH connection per runtime**, so the daemon owns it:
+
+1. At start it generates a per-session ed25519 key pair under
+   `~/.local/share/colab-manager/ssh/<session>/` (deleted when the session ends).
+2. `SshTunnel` spawns `ssh -N -L 127.0.0.1:<random>:127.0.0.1:<vm_port>` whose
+   `ProxyCommand` is `colab ssh --proxy-mode --force -i <key.pub> -s <session>`.
+   The master connection exposes a control socket so `cm ssh` can multiplex a
+   shell over the same slot. On Linux the child gets `PR_SET_PDEATHSIG` so a
+   dead daemon never leaves an orphan holding the runtime's SSH slot.
+3. `BridgeManager` listens on the pod's `local_port` and TCP-proxies every
+   connection to the tunnel, invoking a callback that resets the idle timer —
+   this is the main "is anybody using it?" signal.
+4. After a daemon restart, `reattach_active_tunnels` reopens the tunnels of
+   pods that are still `ready`/`idle` on Colab, retrying while Colab frees the
+   previous SSH slot (HTTP 429 for a few seconds).
+
+## The safety net
+
+Three independent mechanisms protect your CU:
+
+- **On-VM dead-man switch.** `vm_watchdog.py` (embedded in the binary) polls
+  `/content/cm/heartbeat.json` every 15 s; the daemon re-uploads it every 60 s
+  through `colab upload`. If the file is older than 300 s — your machine slept,
+  the daemon died, the network dropped — the watchdog releases the VM through
+  Colab's own unassign endpoint, the same call `colab stop` makes.
+- **Idle shutdown.** No bridge traffic, no GPU load, no lease and no extension
+  for `idle_minutes` ⇒ the supervisor stops the pod.
+- **Spending limits.** Checked before every start (`min_balance_cu`,
+  `daily_limit_cu`, optional `monthly_limit_cu` over a billing window anchored
+  at `month_start_day`) and continuously while running (per-session
+  `budget_per_session`, daily, monthly). Exceeding a cap stops the pod.
+
+Cost accounting is local: the daemon samples `colab usage` every 180 s and
+accrues `rate_cu_h × elapsed` per second into each session and into today/month
+totals, so history, forecasts ("hours left at this pace") and the UI stay in
+sync without polling Colab on every tick.
+
+## Persistence model
+
+The VM disk is disposable. What survives a stop:
+
+- **User folders** declared in the template (`user_folders`), tarred on the VM,
+  downloaded to `userdata/<pod>/latest.tar.gz` (+ `previous.tar.gz`), 200 MiB
+  limit, backed up on stop, every 10 min while ready/idle, and manually with
+  `cm backup`. These are configs/workflows, not outputs.
+- **Pod records** (name, GPU preference, port, saved-file bookkeeping) and
+  **history** in SQLite.
+
+Outputs (images, files) belong to the client: fetch them through the service API
+on the local port (e.g. ComfyUI `/view`) or `cm pull` before stopping. Anything
+not downloaded is lost when the VM dies.
+
+## The Web UI
+
+Server-rendered HTML (Topcoat) with progressive enhancement; no build step for
+the frontend beyond bundling `styles.css`/`app.js` beside the executable. Pages:
+
+- **Dashboard** — active/stopped pods, live credits, spending-right-now rate,
+  safety net status, per-VM usage bars, 14-day spend chart, month-by-template,
+  recent activity.
+- **Templates** — the blueprints with GPUs & cost, typical startup, auto-stop
+  rules, endpoints; deploy/edit inline.
+- **Secrets** — keyring-backed secret management with the redaction/injection
+  rules explained on-page.
+- **History** — spend per day and per template, forecast, and the event timeline
+  ("what happened"), filterable by automatic vs. problems.
+- **Settings** — spending limits, billing day, Colab account, sign out.
+
+The UI uses the same `/api/v1` endpoints as the CLI, so they can never disagree.
+
+## CLI contract (agents)
+
+- Every command accepts `--json` and returns stable exit codes: `0` ok, `2`
+  invalid arguments or not found, `3` blocked by spending limits, `4`
+  `wait-ready` timeout, `5` daemon unreachable or Colab failure.
+- `cm wait-ready <id> --timeout N` blocks until the health check passes so
+  agents do not poll.
+- `cm attach` is the scale-to-zero bridge for supervisors like llama-swap: it
+  prints the endpoint URL, renews a lease every `ttl/3`, exits `1` if the session
+  stops, and releases the lease (and optionally stops the VM) on SIGTERM/SIGINT.
+- `cm skill` prints `docs/SKILL.md`, the operator guide for coding agents, which
+  is compiled into the binary.
+
+## Testing
+
+`cm-web/tests/integration.rs` drives the daemon against `MockColabClient`
+(deterministic, in-memory): allocation failures, lost sessions, budget blocks,
+lease behaviour, backup/restore and pulls are all covered without touching
+Google. Unit tests cover the budget math, template loading, secret redaction
+and the CLI output parsers.
+
+## UI vocabulary
+
+The interface borrows a house metaphor so humans and agents share words:
+
+| In the interface | Means | Behind the scenes |
 |---|---|---|
-| Room | A machine rented right now | Colab VM (session) |
-| Room type | Recipe for a room: size, tools, rules | Template |
-| Open a room | Start a machine from a room type | `cm up <template>` |
-| Close the room | Stop the machine; it stops costing credits | `cm down`, Colab unassign |
-| Credits | What renting costs; 200 a month | Colab compute units (CU) |
-| Address | Where you or your tools reach the room | Local bridge port from the contract, e.g. `localhost:18188` |
-| Who's inside | People and agents using the room | Leases + recent traffic on the bridge |
+| Room / room type | A machine rented right now / its recipe | Colab VM (session) / template |
+| Open / close a room | Start / stop it | `cm up` / `cm down` (unassign) |
+| Credits | What renting costs | Colab compute units (CU) |
+| Address | Where you or your tools reach the room | Local bridge port |
+| Who's inside | Leases + recent traffic on the bridge | Leases + bridge activity |
 | Checks in | Your computer telling the room it is still there | Keepalive heartbeat |
 | Night guard | Closes the room if your computer goes quiet | VM watchdog, 5 min timeout |
-| Getting ready | The four steps before a room opens | Allocation, setup script, model download, health check |
-
-
+| Getting ready | The four steps before a room opens | Allocation, install, restore, health check |
