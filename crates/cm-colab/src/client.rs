@@ -362,8 +362,7 @@ impl ColabClient for CliColabClient {
                 args.push("--gpu");
                 args.push(flag);
             }
-            // v5e-1/v6e-1 have a single shape; --high-mem is ignored for them.
-            if high_mem && !gpu.is_tpu() {
+            if high_mem && gpu.offers_high_mem() {
                 args.push("--high-mem");
             }
             self.run_colab(&args, None, alloc_timeout).await?;

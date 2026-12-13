@@ -75,6 +75,13 @@ impl GpuTier {
         matches!(self, Self::V5E1 | Self::V6E1)
     }
 
+    /// Whether Colab offers a choice between Standard and High-RAM shapes.
+    /// Mirrors colab-cli's `HIGH_MEM_ONLY_ACCELERATORS`: L4 and the TPUs
+    /// come in a single shape, so a High-RAM request does not apply.
+    pub fn offers_high_mem(self) -> bool {
+        !matches!(self, Self::L4 | Self::V5E1 | Self::V6E1)
+    }
+
     /// TPU HBM in GiB, for display / fit warnings. `None` for GPU and CPU
     /// (GPU memory varies by assignment and is measured on a running VM).
     pub fn hbm_gb(self) -> Option<u64> {

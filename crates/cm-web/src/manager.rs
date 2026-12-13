@@ -998,9 +998,14 @@ impl ManagerState {
         self.append_log(
             &pod_id,
             format!(
-                "allocating {} ({})...",
+                "allocating {} ({}){}...",
                 gpu.display_name(),
-                gpu.friendly_label()
+                gpu.friendly_label(),
+                if template.high_mem && gpu.offers_high_mem() {
+                    ", High-RAM"
+                } else {
+                    ""
+                }
             ),
         );
         let alloc_timeout = Duration::from_secs(

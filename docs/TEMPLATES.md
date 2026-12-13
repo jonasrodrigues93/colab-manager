@@ -39,7 +39,7 @@ icon: image                 # UI icon: image | chat | term
 tint: warm                  # UI accent: warm | blue | sage
 hardware: [l4, a100, g4, t4]  # supported hardware, preference order; one or more of
                               # t4, l4, g4, a100, h100, v5e1, v6e1 (TPU), cpu
-high_mem: false             # request Colab's high-mem VM shape
+high_mem: false             # Colab High-RAM shape; off by default, n/a for L4 and TPUs
 user_folders:
   - /content/ComfyUI/user   # backed up per pod between sessions (≤ 200 MiB total)
 secrets:                    # names stored in the OS keyring, injected as env vars

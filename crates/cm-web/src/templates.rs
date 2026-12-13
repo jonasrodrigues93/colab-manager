@@ -38,6 +38,7 @@ pub struct TemplateDraft {
     pub cap_str: String,
     pub install_timeout_str: String,
     pub on_lost: String,
+    pub high_mem: bool,
     pub user_folders_text: String,
     pub secrets_csv: String,
     pub install_sh: String,
@@ -65,6 +66,7 @@ impl TemplateDraft {
             cap_str: format!("{:.0}", t.budget_per_session),
             install_timeout_str: t.install_timeout_secs.to_string(),
             on_lost: t.on_lost.as_str().to_owned(),
+            high_mem: t.high_mem,
             user_folders_text: t.user_folders.join("\n"),
             secrets_csv: t.secrets.join(","),
             install_sh,
@@ -94,6 +96,7 @@ impl TemplateDraft {
             cap_str: "5".to_owned(),
             install_timeout_str: "1800".to_owned(),
             on_lost: "notify".to_owned(),
+            high_mem: false,
             user_folders_text: String::new(),
             secrets_csv: String::new(),
             install_sh: "#!/usr/bin/env bash\nset -euo pipefail\n".to_owned(),
@@ -213,7 +216,7 @@ impl TemplateDraft {
             icon,
             tint,
             hardware,
-            high_mem: base.high_mem,
+            high_mem: self.high_mem,
             user_folders,
             secrets,
             contract: ServiceContract {
@@ -589,6 +592,7 @@ pub async fn page(cx: &Cx) -> Result<impl View> {
                                             cap_str: d.cap_str,
                                             install_timeout_str: d.install_timeout_str,
                                             on_lost: d.on_lost,
+                                            high_mem: d.high_mem,
                                             user_folders_text: d.user_folders_text,
                                             secrets_csv: d.secrets_csv,
                                             install_sh: d.install_sh,
@@ -621,6 +625,7 @@ pub async fn page(cx: &Cx) -> Result<impl View> {
                                             cap_str: d.cap_str,
                                             install_timeout_str: d.install_timeout_str,
                                             on_lost: d.on_lost,
+                                            high_mem: d.high_mem,
                                             user_folders_text: d.user_folders_text,
                                             secrets_csv: d.secrets_csv,
                                             install_sh: d.install_sh,
@@ -650,6 +655,7 @@ pub async fn page(cx: &Cx) -> Result<impl View> {
                                             cap_str: d.cap_str,
                                             install_timeout_str: d.install_timeout_str,
                                             on_lost: d.on_lost,
+                                            high_mem: d.high_mem,
                                             user_folders_text: d.user_folders_text,
                                             secrets_csv: d.secrets_csv,
                                             install_sh: d.install_sh,
@@ -673,6 +679,42 @@ pub async fn page(cx: &Cx) -> Result<impl View> {
                             draft: draft.clone(),
                             toast: toast.clone(),
                         )
+                        <div class="f" style="margin-top:12px">
+                            <label class="switch">
+                                <input
+                                    type="checkbox"
+                                    id="e-high-mem"
+                                    :checked=$(draft.read().high_mem.to_owned())
+                                    @change=$(|_e| {
+                                        let d = draft.get();
+                                        draft.set(TemplateDraft {
+                                            id: d.id,
+                                            name: d.name,
+                                            description: d.description,
+                                            hardware_csv: d.hardware_csv,
+                                            idle_str: d.idle_str,
+                                            cap_str: d.cap_str,
+                                            install_timeout_str: d.install_timeout_str,
+                                            on_lost: d.on_lost,
+                                            high_mem: !d.high_mem,
+                                            user_folders_text: d.user_folders_text,
+                                            secrets_csv: d.secrets_csv,
+                                            install_sh: d.install_sh,
+                                            start_sh: d.start_sh,
+                                            service: d.service,
+                                            local_port: d.local_port,
+                                            vm_port: d.vm_port,
+                                            health: d.health,
+                                        });
+                                    })
+                                >
+                                <i></i>
+                                <span>"High-RAM"</span>
+                            </label>
+                            <p class="hint">
+                                "Same as Colab's High-RAM option. Off by default. L4 and TPUs have a single machine shape, so it does not apply to them."
+                            </p>
+                        </div>
                     </div>
 
                     <div class="group">
@@ -701,6 +743,7 @@ pub async fn page(cx: &Cx) -> Result<impl View> {
                                         cap_str: d.cap_str,
                                         install_timeout_str: d.install_timeout_str,
                                         on_lost: d.on_lost,
+                                        high_mem: d.high_mem,
                                         user_folders_text: d.user_folders_text,
                                         secrets_csv: d.secrets_csv,
                                         install_sh: d.install_sh,
@@ -743,6 +786,7 @@ pub async fn page(cx: &Cx) -> Result<impl View> {
                                         cap_str: d.cap_str,
                                         install_timeout_str: d.install_timeout_str,
                                         on_lost: d.on_lost,
+                                        high_mem: d.high_mem,
                                         user_folders_text: e.target.value,
                                         secrets_csv: d.secrets_csv,
                                         install_sh: d.install_sh,
@@ -776,6 +820,7 @@ pub async fn page(cx: &Cx) -> Result<impl View> {
                                         cap_str: d.cap_str,
                                         install_timeout_str: d.install_timeout_str,
                                         on_lost: e.target.value,
+                                        high_mem: d.high_mem,
                                         user_folders_text: d.user_folders_text,
                                         secrets_csv: d.secrets_csv,
                                         install_sh: d.install_sh,
@@ -834,6 +879,7 @@ pub async fn page(cx: &Cx) -> Result<impl View> {
                                                 cap_str: d.cap_str,
                                                 install_timeout_str: d.install_timeout_str,
                                                 on_lost: d.on_lost,
+                                                high_mem: d.high_mem,
                                                 user_folders_text: d.user_folders_text,
                                                 secrets_csv: d.secrets_csv,
                                                 install_sh: d.install_sh,
@@ -870,6 +916,7 @@ pub async fn page(cx: &Cx) -> Result<impl View> {
                                                 cap_str: d.cap_str,
                                                 install_timeout_str: e.target.value,
                                                 on_lost: d.on_lost,
+                                                high_mem: d.high_mem,
                                                 user_folders_text: d.user_folders_text,
                                                 secrets_csv: d.secrets_csv,
                                                 install_sh: d.install_sh,
@@ -902,6 +949,7 @@ pub async fn page(cx: &Cx) -> Result<impl View> {
                                                 cap_str: d.cap_str,
                                                 install_timeout_str: d.install_timeout_str,
                                                 on_lost: d.on_lost,
+                                                high_mem: d.high_mem,
                                                 user_folders_text: d.user_folders_text,
                                                 secrets_csv: d.secrets_csv,
                                                 install_sh: d.install_sh,
@@ -932,6 +980,7 @@ pub async fn page(cx: &Cx) -> Result<impl View> {
                                                 cap_str: d.cap_str,
                                                 install_timeout_str: d.install_timeout_str,
                                                 on_lost: d.on_lost,
+                                                high_mem: d.high_mem,
                                                 user_folders_text: d.user_folders_text,
                                                 secrets_csv: d.secrets_csv,
                                                 install_sh: d.install_sh,
@@ -962,6 +1011,7 @@ pub async fn page(cx: &Cx) -> Result<impl View> {
                                                 cap_str: d.cap_str,
                                                 install_timeout_str: d.install_timeout_str,
                                                 on_lost: d.on_lost,
+                                                high_mem: d.high_mem,
                                                 user_folders_text: d.user_folders_text,
                                                 secrets_csv: d.secrets_csv,
                                                 install_sh: d.install_sh,
@@ -994,6 +1044,7 @@ pub async fn page(cx: &Cx) -> Result<impl View> {
                                             cap_str: d.cap_str,
                                             install_timeout_str: d.install_timeout_str,
                                             on_lost: d.on_lost,
+                                            high_mem: d.high_mem,
                                             user_folders_text: d.user_folders_text,
                                             secrets_csv: d.secrets_csv,
                                             install_sh: e.target.value,
@@ -1025,6 +1076,7 @@ pub async fn page(cx: &Cx) -> Result<impl View> {
                                             cap_str: d.cap_str,
                                             install_timeout_str: d.install_timeout_str,
                                             on_lost: d.on_lost,
+                                            high_mem: d.high_mem,
                                             user_folders_text: d.user_folders_text,
                                             secrets_csv: d.secrets_csv,
                                             install_sh: d.install_sh,
@@ -1404,6 +1456,7 @@ async fn hardware_picker(
                                     cap_str: d.cap_str,
                                     install_timeout_str: d.install_timeout_str,
                                     on_lost: d.on_lost,
+                                    high_mem: d.high_mem,
                                     user_folders_text: d.user_folders_text,
                                     secrets_csv: d.secrets_csv,
                                     install_sh: d.install_sh,
@@ -1498,6 +1551,7 @@ async fn secrets_picker(
                                 cap_str: d.cap_str,
                                 install_timeout_str: d.install_timeout_str,
                                 on_lost: d.on_lost,
+                                high_mem: d.high_mem,
                                 user_folders_text: d.user_folders_text,
                                 secrets_csv: next_csv.clone(),
                                 install_sh: d.install_sh,
@@ -1541,6 +1595,7 @@ async fn cap_stepper(cx: &Cx, cap_str: String, draft: Signal<TemplateDraft>) -> 
                         cap_str: cap_dec.clone(),
                         install_timeout_str: d.install_timeout_str,
                         on_lost: d.on_lost,
+                        high_mem: d.high_mem,
                         user_folders_text: d.user_folders_text,
                         secrets_csv: d.secrets_csv,
                         install_sh: d.install_sh,
@@ -1572,6 +1627,7 @@ async fn cap_stepper(cx: &Cx, cap_str: String, draft: Signal<TemplateDraft>) -> 
                             cap_str: e.target.value,
                             install_timeout_str: d.install_timeout_str,
                             on_lost: d.on_lost,
+                            high_mem: d.high_mem,
                             user_folders_text: d.user_folders_text,
                             secrets_csv: d.secrets_csv,
                             install_sh: d.install_sh,
@@ -1599,6 +1655,7 @@ async fn cap_stepper(cx: &Cx, cap_str: String, draft: Signal<TemplateDraft>) -> 
                         cap_str: cap_inc.clone(),
                         install_timeout_str: d.install_timeout_str,
                         on_lost: d.on_lost,
+                        high_mem: d.high_mem,
                         user_folders_text: d.user_folders_text,
                         secrets_csv: d.secrets_csv,
                         install_sh: d.install_sh,
