@@ -4,8 +4,15 @@ on:
   push:
     branches: [master]
     tags: ["v*"]
+    paths-ignore: ["**.md", "docs/**", "LICENSE", "deploy/**"]
   pull_request:
+    paths-ignore: ["**.md", "docs/**", "LICENSE", "deploy/**"]
   workflow_dispatch:
+
+# A newer push to the same branch supersedes a running build.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
 permissions:
   contents: read
@@ -52,7 +59,9 @@ jobs:
       - uses: docker/build-push-action@v6
         with:
           context: .
-          platforms: linux/amd64,linux/arm64
+          # Rust is cross-compiled (see Dockerfile); QEMU only runs the short
+          # runtime-stage steps. Pull requests build amd64 only.
+          platforms: ${{ github.event_name == 'pull_request' && 'linux/amd64' || 'linux/amd64,linux/arm64' }}
           push: ${{ github.event_name != 'pull_request' }}
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
